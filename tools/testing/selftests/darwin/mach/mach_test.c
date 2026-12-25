@@ -1345,6 +1345,8 @@ void workq_c(long self, long port, long stack, long item, long reuse, long zero,
 	event_name = port;
 	thread_trap(MACH_NR(33), item);
 	thread_trap(UNIX_NR(368), 4L, 0L, 0L, 0L, 0L, 0L);
+	/* It has been idle for too long */
+	thread_trap(UNIX_NR(361), 0L, 0L, port, 0L, 0L, 0L);
 }
 
 static long set_event(long kq, u32 set, int flags, struct kevent *got)
