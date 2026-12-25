@@ -53,6 +53,9 @@ s64 darwin_sys_sigreturn(struct darwin_call *call);
 #define KERN_INVALID_ADDRESS	1
 #define KERN_INVALID_ARGUMENT	4
 
+/* sysctl.c */
+s64 darwin_sysctl(struct darwin_call *call);
+
 /* Error numbers */
 #define DARWIN_EAGAIN		35
 #define DARWIN_ENOTSUP		45

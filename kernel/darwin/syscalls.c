@@ -685,6 +685,7 @@ static const struct darwin_sysent darwin_sysent[] = {
 	[199]	= HANDLER("iqi", darwin_lseek),
 	[200]	= HANDLER("pq", darwin_truncate),
 	[201]	= HANDLER("iq", darwin_ftruncate),
+	[202]	= HANDLER("pipppp", darwin_sysctl),
 	[327]	= HANDLER("", darwin_issetugid),
 	[329]	= HANDLER("ipp", darwin_sigprocmask),
 	[338]	= HANDLER("pp", darwin_stat64),
