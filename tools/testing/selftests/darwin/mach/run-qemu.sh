@@ -17,9 +17,10 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 mkdir "$tmp/root"
 
-cflags="-m32 -O1 -Wall -ffreestanding -fno-stack-protector -fno-pic -no-pie -nostdlib -static"
-gcc $cflags -o "$tmp/root/int81" "$src/mach_test.c" "$src/../trap.S"
-gcc $cflags -DSYSENTER -o "$tmp/root/sysenter" "$src/mach_test.c" "$src/../trap.S"
+cflags="-O1 -Wall -ffreestanding -fno-stack-protector -fno-pic -no-pie -nostdlib -static"
+gcc -m32 $cflags -o "$tmp/root/int81" "$src/mach_test.c" "$src/../trap.S"
+gcc -m32 $cflags -DSYSENTER -o "$tmp/root/sysenter" "$src/mach_test.c" "$src/../trap.S"
+gcc -m64 -mno-red-zone $cflags -o "$tmp/root/syscall" "$src/mach_test.c" "$src/../trap.S"
 gcc -O1 -Wall -static -o "$tmp/root/init" "$src/init.c"
 
 cp -r "$src/module" "$tmp/module"

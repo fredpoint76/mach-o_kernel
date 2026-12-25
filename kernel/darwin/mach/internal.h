@@ -13,6 +13,8 @@
 #include <linux/wait.h>
 #include <linux/xarray.h>
 
+#include <asm/syscall.h>
+
 #include "abi.h"
 
 struct pid;
@@ -23,6 +25,14 @@ struct signal_struct;
 /* Inline part of a message, and all of its out-of-line memory */
 #define MACH_MSG_SIZE_MAX	(1U << 20)
 #define MACH_MSG_OOL_MAX	(64U << 20)
+/* Ports in one array */
+#define MACH_MSG_PORTS_MAX	MACH_SPACE_MAX
+
+/* Is the current process a 64-bit program, going by how it made the trap? */
+static inline bool mach_is_64bit(void)
+{
+	return !in_ia32_syscall();
+}
 
 #define MACH_WAIT_STATE		(TASK_INTERRUPTIBLE | TASK_FREEZABLE)
 
@@ -50,7 +60,10 @@ struct mach_port {
 			struct mach_port	*transit;
 			struct list_head	messages;
 			unsigned int		nr_messages;
+			unsigned int		limit;
 			u32			seqno;
+			/* For the receiver, who gets it in trailers */
+			u64			context;
 			wait_queue_head_t	receivers;
 			wait_queue_head_t	senders;
 		};
@@ -107,13 +120,34 @@ struct mach_space {
 	unsigned int		nr_objects;
 	struct mach_port	*task;
 	struct mach_right	bootstrap;
+	struct mach_right	registered[TASK_PORT_REGISTER_MAX];
 };
 
 struct mach_descriptor {
-	struct mach_right	right;
-	void			*data;	/* Copy of out-of-line memory */
-	struct mach_msg_descriptor user;
+	struct mach_right	right;	/* Of a port descriptor */
+	struct mach_right	*ports;	/* Of an array of ports */
+	/* Copy of out-of-line memory. For an array of ports, their names. */
+	void			*data;
+	u64			address;	/* In user space */
+	u32			size;		/* In bytes, or a number of ports */
+	u32			name;
+	u8			deallocate;
+	u8			copy;
+	u8			disposition;
+	u8			type;
 };
+
+/* The rights in a descriptor, whatever its type is */
+static inline struct mach_right *mach_descriptor_rights(struct mach_descriptor *desc,
+							unsigned int *count)
+{
+	if (desc->type == MACH_MSG_PORT_DESCRIPTOR) {
+		*count = 1;
+		return &desc->right;
+	}
+	*count = desc->ports ? desc->size : 0;
+	return desc->ports;
+}
 
 struct mach_message {
 	struct list_head	node;
@@ -123,14 +157,18 @@ struct mach_message {
 	struct pid		*pid;
 	kuid_t			uid, euid;
 	kgid_t			gid, egid;
+	/* From the port, when it is received */
+	u32			seqno;
+	u64			context;
 	unsigned int		nr_descriptors;
 	struct mach_descriptor	*descriptors;
-	/* As in user space, header included. Names have no meaning in here. */
-	u32			size;
-	union {
-		struct mach_msg_header	header;
-		DECLARE_FLEX_ARRAY(u32, data);
-	};
+	/* Names and the size have no meaning in here */
+	struct mach_msg_header	header;
+	/* What follows the descriptors, which is the same for all programs */
+	u32			*body;
+	u32			body_size;
+	/* What followed the header in user space */
+	u32			data[];
 };
 
 /*
@@ -158,6 +196,7 @@ void mach_port_put(struct mach_port *port);	/* Lock not needed */
 struct mach_right mach_make_send(struct mach_port *port);
 void mach_right_drop(struct mach_right *right);
 void mach_message_drop(struct mach_message *msg);
+void mach_descriptor_drop(struct mach_descriptor *desc);
 
 struct mach_space *mach_space_current(void);
 struct mach_space *mach_space_find(struct signal_struct *key);
@@ -180,12 +219,13 @@ int mach_port_destroy(struct mach_space *space, u32 name);
 int mach_port_deallocate(struct mach_space *space, u32 name);
 int mach_port_type(struct mach_space *space, u32 name, u32 *type);
 int mach_port_get_refs(struct mach_space *space, u32 name, u32 right, u32 *refs);
+struct mach_port *mach_port_find_receive(struct mach_space *space, u32 name, int *err);
 int mach_port_mod_refs(struct mach_space *space, u32 name, u32 right, s32 delta);
 
 /* message.c */
-u32 mach_msg(struct mach_space *space, u32 __user *send, u32 option, u32 send_size,
-	     u32 rcv_size, u32 rcv_name, u32 timeout, u32 __user *rcv);
-struct mach_message *mach_message_alloc(u32 size, gfp_t gfp);
+u32 mach_msg(struct mach_space *space, void __user *send, u32 option, u32 send_size,
+	     u32 rcv_size, u32 rcv_name, u32 timeout, void __user *rcv);
+struct mach_message *mach_message_alloc(u32 body_size, gfp_t gfp);
 void mach_message_free(struct mach_message *msg);	/* Its rights are gone */
 void mach_message_queue(struct mach_message *msg);	/* Lock held */
 
@@ -193,10 +233,10 @@ void mach_message_queue(struct mach_message *msg);	/* Lock held */
 void mach_service(struct mach_space *space, struct mach_message *request);
 
 /* vm.c: on the current process */
-int mach_vm_allocate(u32 *address, u32 size, u32 flags);
-int mach_vm_deallocate(u32 address, u32 size);
-int mach_vm_protect(u32 address, u32 size, u32 prot);
-int mach_vm_map(u32 *address, u32 size, u32 mask, u32 flags, u32 prot, u32 inherit);
+int mach_vm_allocate(u64 *address, u64 size, u32 flags);
+int mach_vm_deallocate(u64 address, u64 size);
+int mach_vm_protect(u64 address, u64 size, u32 prot);
+int mach_vm_map(u64 *address, u64 size, u64 mask, u32 flags, u32 prot, u32 inherit);
 
 /* semaphore.c */
 void mach_semaphore_init(struct mach_port *port, int count);

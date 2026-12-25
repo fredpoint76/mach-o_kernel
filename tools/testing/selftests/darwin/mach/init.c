@@ -69,6 +69,7 @@ int main(void)
 	load("/darwin_enable.ko");
 	load("/mach.ko");
 	run("/int81");
+	run("/syscall");
 	leaks();
 	if (syscall(SYS_delete_module, "mach", O_NONBLOCK))
 		printf("not ok unloading\n");

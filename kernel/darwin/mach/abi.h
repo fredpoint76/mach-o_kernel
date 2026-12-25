@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
- * The Mach interface as i386 programs for Mac OS X see it. This restates the
- * documented user space ABI; no XNU source is included.
+ * The Mach interface as i386 and x86_64 programs for Mac OS X see it. This
+ * restates the documented user space ABI; no XNU source is included.
  */
 #ifndef _DARWIN_MACH_ABI_H
 #define _DARWIN_MACH_ABI_H
@@ -25,6 +25,7 @@
 #define KERN_UREFS_OVERFLOW		19
 #define KERN_INVALID_CAPABILITY		20
 #define KERN_RIGHT_EXISTS		21
+#define KERN_INVALID_POLICY		28
 #define KERN_TERMINATED			37
 #define KERN_NOT_SUPPORTED		46
 #define KERN_OPERATION_TIMED_OUT	49
@@ -86,6 +87,10 @@
 
 #define MACH_PORT_UREFS_MAX		0xffff
 #define MACH_PORT_QLIMIT_DEFAULT	5
+#define MACH_PORT_QLIMIT_MAX		1024
+
+/* mach_port_flavor_t */
+#define MACH_PORT_LIMITS_INFO		1
 
 /* mach_msg_type_name_t. A right that has been taken is one of the MOVE ones. */
 #define MACH_MSG_TYPE_MOVE_RECEIVE	16
@@ -112,20 +117,28 @@ struct mach_msg_header {
 
 #define MACH_MSG_PORT_DESCRIPTOR	0
 #define MACH_MSG_OOL_DESCRIPTOR		1
+#define MACH_MSG_OOL_PORTS_DESCRIPTOR	2
 #define MACH_MSG_OOL_VOLATILE_DESCRIPTOR 3
 
-/* In a complex message: a count after the header, then the descriptors */
+/*
+ * In a complex message: a count after the header, then the descriptors. The type
+ * is always in the upper byte of the third word. Descriptors of memory are longer
+ * in 64-bit programs, but not those of a port.
+ */
 struct mach_msg_descriptor {
-	union {
-		u32	name;
-		u32	address;
-	};
-	u32	size;
-	u8	deallocate;
-	u8	copy;
-	u8	disposition;
-	u8	type;
+	u32	address;	/* Or a port name */
+	u32	size;		/* In bytes, or a number of ports */
+	u32	flags;
 };
+
+struct mach_msg_descriptor64 {
+	u32	address[2];
+	u32	flags;
+	u32	size;
+};
+
+#define MACH_MSG_FLAGS(deallocate, copy, disposition, type) \
+	((deallocate) | (copy) << 8 | (disposition) << 16 | (u32)(type) << 24)
 
 /* The receiver chooses how much of the trailer it gets, from the start */
 struct mach_msg_trailer {
@@ -155,6 +168,13 @@ struct mig_ndr_record {
 #define TASK_KERNEL_PORT		1
 #define TASK_HOST_PORT			2
 #define TASK_BOOTSTRAP_PORT		4
+
+#define TASK_PORT_REGISTER_MAX		3
+
+/* policy_t */
+#define POLICY_TIMESHARE		1
+#define POLICY_RR			2
+#define POLICY_FIFO			4
 
 #define VM_FLAGS_ANYWHERE		0x0001
 #define VM_FLAGS_OVERWRITE		0x4000

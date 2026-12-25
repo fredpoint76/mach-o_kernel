@@ -17,8 +17,8 @@ config DARWIN_MACH
 	depends on DARWIN_SYSCALLS && IA32_EMULATION
 	help
 	  Ports, messages, semaphores and the requests to the kernel that the
-	  libraries of Mac OS X 10.4 to 10.6 depend on. Only 32-bit Intel
-	  programs can use them.
+	  libraries of Mac OS X 10.4 to 10.7 depend on. 32-bit and 64-bit
+	  Intel programs can use them.
 
 	  To compile this as a module, choose M here: the module will be
 	  called mach.
