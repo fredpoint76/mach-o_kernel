@@ -192,7 +192,7 @@ static bool is_send_disposition(unsigned int disposition)
 }
 
 /* Take the rights of the header. An error leaves them alone. */
-static u32 take_header_rights(struct mach_space *space, struct mach_message *msg)
+static u32 take_header_rights(struct mach_space *space, struct mach_message *msg, bool notify)
 {
 	unsigned int dest_type = MACH_MSGH_BITS_REMOTE(msg->header.bits);
 	unsigned int reply_type = MACH_MSGH_BITS_LOCAL(msg->header.bits);
@@ -218,6 +218,10 @@ static u32 take_header_rights(struct mach_space *space, struct mach_message *msg
 			return MACH_SEND_INVALID_REPLY;
 	}
 
+	if (notify && dest_type != MACH_MSG_TYPE_MOVE_SEND_ONCE &&
+	    dest_type != MACH_MSG_TYPE_MAKE_SEND_ONCE)
+		mach_arm_send_possible(dest);
+
 	/* Taking the last send right of a name can remove it: do that last */
 	if (dest_type == MACH_MSG_TYPE_MOVE_SEND) {
 		if (reply)
@@ -235,7 +239,7 @@ static u32 take_header_rights(struct mach_space *space, struct mach_message *msg
 }
 
 /* Would @port be queued, directly or not, in itself? Nothing would free it. */
-static bool is_circular(struct mach_port *port, struct mach_port *dest)
+bool mach_is_circular(struct mach_port *port, struct mach_port *dest)
 {
 	for (; dest && dest->kind == MACH_PORT_QUEUE; dest = dest->transit)
 		if (dest == port)
@@ -256,7 +260,7 @@ static u32 take_body_right(struct mach_space *space, struct mach_port *dest, u32
 	entry = mach_entry_find(space, name);
 	if (!entry || !mach_right_can_take(entry, type))
 		return MACH_SEND_INVALID_RIGHT;
-	if (type == MACH_MSG_TYPE_MOVE_RECEIVE && is_circular(entry->port, dest))
+	if (type == MACH_MSG_TYPE_MOVE_RECEIVE && mach_is_circular(entry->port, dest))
 		return MACH_SEND_INVALID_RIGHT;
 	*right = mach_right_take(space, entry, type);
 	if (type == MACH_MSG_TYPE_MOVE_RECEIVE)
@@ -319,7 +323,7 @@ static void deallocate_sent(struct mach_message *msg)
 	}
 }
 
-static u32 copy_in(struct mach_space *space, void __user *user, u32 size,
+static u32 copy_in(struct mach_space *space, void __user *user, u32 size, bool notify,
 		   struct mach_message **ret)
 {
 	const struct cred *cred = current_cred();
@@ -354,7 +358,7 @@ static u32 copy_in(struct mach_space *space, void __user *user, u32 size,
 	msg->egid = cred->egid;
 
 	mach_lock();
-	err = take_header_rights(space, msg);
+	err = take_header_rights(space, msg, notify);
 	if (err) {
 		mach_unlock();
 		goto free;
@@ -389,7 +393,7 @@ void mach_message_queue(struct mach_message *msg)
 	mach_wake_receivers(port);
 }
 
-static bool port_is_full(const struct mach_port *port)
+bool mach_port_is_full(const struct mach_port *port)
 {
 	return port->nr_messages >= port->limit;
 }
@@ -422,7 +426,7 @@ static u32 queue_message(struct mach_message *msg, ktime_t *deadline)
 	if (msg->dest.type == MACH_MSG_TYPE_MOVE_SEND) {
 		for (;;) {
 			prepare_to_wait_exclusive(&port->senders, &wait, MACH_WAIT_STATE);
-			if (port->dead || !port_is_full(port))
+			if (port->dead || !mach_port_is_full(port))
 				break;
 			if (expired) {
 				err = MACH_SEND_TIMED_OUT;
@@ -439,7 +443,7 @@ static u32 queue_message(struct mach_message *msg, ktime_t *deadline)
 	if (!err)
 		mach_message_queue(msg);
 	/* This task may have taken the wakeup of another */
-	if (!port_is_full(port))
+	if (!mach_port_is_full(port))
 		wake_up_interruptible(&port->senders);
 	mach_unlock();
 	mach_port_put(port);
@@ -602,12 +606,13 @@ static void return_message(struct mach_space *space, struct mach_message *msg,
 	mach_message_free(msg);
 }
 
-static u32 send(struct mach_space *space, void __user *user, u32 size, ktime_t *deadline)
+static u32 send(struct mach_space *space, void __user *user, u32 size, bool notify,
+		ktime_t *deadline)
 {
 	struct mach_message *msg;
 	u32 err;
 
-	err = copy_in(space, user, size, &msg);
+	err = copy_in(space, user, size, notify, &msg);
 	if (err)
 		return err;
 	if (msg->dest.port->kind != MACH_PORT_QUEUE) {
@@ -679,8 +684,10 @@ static u32 dequeue_message(struct mach_space *space, u32 name, u32 option, u32 *
 		*ret = msg;
 		if (from != port)
 			mach_set_rotate(port, from);
-		if (!port_is_full(from))
+		if (!mach_port_is_full(from)) {
 			wake_up_interruptible(&from->senders);
+			mach_notify_send_possible(from);
+		}
 	}
 	/* This task may have taken the wakeup of another */
 	if (port->dead)
@@ -718,8 +725,7 @@ static u32 receive(struct mach_space *space, void __user *user, u32 option, u32 
 
 	mach_lock();
 	/* Sending it has used the right */
-	mach_port_put(msg->dest.port);
-	msg->dest = (struct mach_right){};
+	mach_right_used(&msg->dest);
 	if (err) {
 		/* Only the header is left, if it fits at all */
 		if (size < sizeof(*header) + trailer_len) {
@@ -763,7 +769,7 @@ u32 mach_msg(struct mach_space *space, void __user *send_msg, u32 option, u32 se
 	/* The time given is for each part */
 	if (option & MACH_SEND_MSG) {
 		deadline = ktime_add_ms(ktime_get(), timeout);
-		err = send(space, send_msg, send_size,
+		err = send(space, send_msg, send_size, option & MACH_SEND_NOTIFY,
 			   option & MACH_SEND_TIMEOUT ? &deadline : NULL);
 		if (err)
 			return err;

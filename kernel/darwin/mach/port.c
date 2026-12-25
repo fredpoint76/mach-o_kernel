@@ -87,6 +87,7 @@ struct mach_port *mach_port_alloc(enum mach_port_kind kind)
 		return NULL;
 	refcount_set(&port->refs, 1);
 	port->kind = kind;
+	INIT_LIST_HEAD(&port->requests);
 	init_waitqueue_head(&port->receivers);
 	if (kind == MACH_PORT_QUEUE) {
 		INIT_LIST_HEAD(&port->messages);
@@ -136,6 +137,129 @@ static void leave_sets(struct mach_port *port)
 		member_remove(member);
 }
 
+/* Notifications. Each is sent with the send-once right given for it. */
+
+static struct mach_message *notification(struct mach_right *right, u32 id, unsigned int words)
+{
+	struct mach_message *msg = mach_message_alloc(words * sizeof(u32),
+						      GFP_KERNEL | __GFP_NOFAIL);
+
+	msg->header.id = id;
+	msg->dest = *right;
+	*right = (struct mach_right){};
+	return msg;
+}
+
+/* About a name, or a count. No right means that nobody asked for it. */
+static void notify_value(struct mach_right *right, u32 id, u32 value)
+{
+	static const struct mig_ndr_record ndr = { .int_rep = 1 };
+	struct mach_message *msg;
+
+	if (!mach_right_valid(right)) {
+		*right = (struct mach_right){};
+		return;
+	}
+	BUILD_BUG_ON(sizeof(ndr) != 2 * sizeof(u32));
+	msg = notification(right, id, 3);
+	memcpy(msg->body, &ndr, sizeof(ndr));
+	msg->body[2] = value;
+	mach_message_queue(msg);
+}
+
+/* The port has a new send right, not counting several ones of a name */
+static void send_right_added(struct mach_port *port)
+{
+	if (port->kind == MACH_PORT_QUEUE)
+		port->nr_send++;
+}
+
+static void send_right_removed(struct mach_port *port)
+{
+	if (port->kind != MACH_PORT_QUEUE || port->dead)
+		return;
+	if (WARN_ON_ONCE(!port->nr_send) || --port->nr_send)
+		return;
+	notify_value(&port->no_senders, MACH_NOTIFY_NO_SENDERS, port->make_send_count);
+}
+
+static struct mach_right entry_cancel_request(struct mach_entry *entry)
+{
+	struct mach_right notify = entry->notify;
+
+	list_del_init(&entry->request);
+	entry->notify = (struct mach_right){};
+	entry->send_possible = false;
+	entry->armed = false;
+	return notify;
+}
+
+/* The dead name has one more reference, for the notification */
+static void notify_dead_names(struct mach_port *port)
+{
+	struct mach_entry *entry, *next;
+	struct mach_right notify;
+
+	list_for_each_entry_safe(entry, next, &port->requests, request) {
+		notify = entry_cancel_request(entry);
+		if (entry->urefs < MACH_PORT_UREFS_MAX - 1)
+			entry->urefs++;
+		notify_value(&notify, MACH_NOTIFY_DEAD_NAME, entry->name);
+	}
+}
+
+/* The queue of the port has space again */
+void mach_notify_send_possible(struct mach_port *port)
+{
+	struct mach_entry *entry, *next;
+	struct mach_right notify;
+
+	mach_assert_locked();
+	list_for_each_entry_safe(entry, next, &port->requests, request) {
+		if (!entry->armed)
+			continue;
+		notify = entry_cancel_request(entry);
+		notify_value(&notify, MACH_NOTIFY_SEND_POSSIBLE, entry->name);
+	}
+}
+
+/* A message to the port may fail: tell when to try again, if this was asked for */
+void mach_arm_send_possible(struct mach_entry *entry)
+{
+	if (entry->send_possible && entry->port->kind == MACH_PORT_QUEUE &&
+	    mach_port_is_full(entry->port))
+		entry->armed = true;
+}
+
+/* Send the receive right to whoever wants it back. Returns false if nobody does. */
+static bool send_back(struct mach_port *port)
+{
+	struct mach_descriptor *desc;
+	struct mach_port *dest;
+	struct mach_message *msg;
+
+	if (port->kind != MACH_PORT_QUEUE || port->dead || !mach_right_valid(&port->destroyed))
+		return false;
+	dest = port->destroyed.port;
+	if (dest->dead || dest->kind != MACH_PORT_QUEUE || mach_is_circular(port, dest))
+		return false;
+
+	port->space = NULL;
+	leave_sets(port);
+	wake_up_all(&port->receivers);
+
+	desc = kvcalloc(1, sizeof(*desc), GFP_KERNEL_ACCOUNT | __GFP_NOFAIL);
+	desc->type = MACH_MSG_PORT_DESCRIPTOR;
+	desc->right = (struct mach_right){ mach_port_get(port), MACH_MSG_TYPE_MOVE_RECEIVE };
+	port->transit = dest;
+	msg = notification(&port->destroyed, MACH_NOTIFY_PORT_DESTROYED, 0);
+	msg->header.bits = MACH_MSGH_BITS_COMPLEX;
+	msg->descriptors = desc;
+	msg->nr_descriptors = 1;
+	mach_message_queue(msg);
+	return true;
+}
+
 /* All send rights become dead names, when somebody looks at them */
 static void port_kill(struct mach_port *port)
 {
@@ -146,6 +270,7 @@ static void port_kill(struct mach_port *port)
 		return;
 	port->dead = true;
 	port->space = NULL;
+	notify_dead_names(port);
 	if (port->kind == MACH_PORT_QUEUE) {
 		port->transit = NULL;
 		leave_sets(port);
@@ -155,6 +280,9 @@ static void port_kill(struct mach_port *port)
 		list_splice_tail_init(&port->messages, &dropped);
 		wake_up_all(&port->receivers);
 		wake_up_all(&port->senders);
+		/* Their holders get to know that they are dropped */
+		mach_right_drop(&port->no_senders);
+		mach_right_drop(&port->destroyed);
 	} else if (port->kind == MACH_PORT_SET) {
 		list_for_each_entry_safe(member, next, &port->members, in_set)
 			member_remove(member);
@@ -168,6 +296,7 @@ static void port_kill(struct mach_port *port)
 
 struct mach_right mach_make_send(struct mach_port *port)
 {
+	send_right_added(port);
 	return (struct mach_right){ mach_port_get(port), MACH_MSG_TYPE_MOVE_SEND };
 }
 
@@ -177,12 +306,18 @@ struct mach_right mach_make_send(struct mach_port *port)
  */
 static void notify_send_once(struct mach_right *right)
 {
-	struct mach_message *msg;
+	mach_message_queue(notification(right, MACH_NOTIFY_SEND_ONCE, 0));
+}
 
-	msg = mach_message_alloc(0, GFP_KERNEL | __GFP_NOFAIL);
-	msg->header.id = MACH_NOTIFY_SEND_ONCE;
-	msg->dest = *right;
-	mach_message_queue(msg);
+void mach_right_used(struct mach_right *right)
+{
+	struct mach_right old = *right;
+
+	mach_assert_locked();
+	*right = (struct mach_right){};
+	if (old.type == MACH_MSG_TYPE_MOVE_SEND)
+		send_right_removed(old.port);
+	mach_port_put(old.port);
 }
 
 void mach_right_drop(struct mach_right *right)
@@ -198,7 +333,9 @@ void mach_right_drop(struct mach_right *right)
 		notify_send_once(&old);
 		return;
 	}
-	if (old.type == MACH_MSG_TYPE_MOVE_RECEIVE)
+	if (old.type == MACH_MSG_TYPE_MOVE_SEND)
+		send_right_removed(old.port);
+	if (old.type == MACH_MSG_TYPE_MOVE_RECEIVE && !send_back(old.port))
 		port_kill(old.port);
 	mach_port_put(old.port);
 }
@@ -256,6 +393,7 @@ static int entry_add(struct mach_space *space, u32 name, struct mach_port *port,
 	entry->name = name;
 	entry->port = port;
 	entry->type = type;
+	INIT_LIST_HEAD(&entry->request);
 	err = xa_insert(&space->names, name, entry, GFP_KERNEL_ACCOUNT);
 	if (err) {
 		kfree(entry);
@@ -284,10 +422,14 @@ static u32 unused_name(struct mach_space *space)
 
 static void entry_remove(struct mach_space *space, struct mach_entry *entry)
 {
+	struct mach_right notify;
+
 	xa_erase(&space->names, entry->name);
 	if (entry_in_tree(entry))
 		rb_erase(&entry->node, &space->by_port);
 	space->nr_names--;
+	notify = entry_cancel_request(entry);
+	notify_value(&notify, MACH_NOTIFY_PORT_DELETED, entry->name);
 	if (entry->port)
 		mach_port_put(entry->port);
 	kfree(entry);
@@ -334,6 +476,8 @@ static void put_send(struct mach_space *space, struct mach_entry *entry, u32 cou
 	entry->urefs -= count;
 	if (entry->urefs)
 		return;
+	if (entry->type & MACH_PORT_TYPE_SEND)
+		send_right_removed(entry->port);
 	if (entry->type & MACH_PORT_TYPE_RECEIVE)
 		entry->type &= ~MACH_PORT_TYPE_SEND;
 	else
@@ -351,6 +495,8 @@ struct mach_right mach_right_take(struct mach_space *space, struct mach_entry *e
 	switch (disposition) {
 	case MACH_MSG_TYPE_MOVE_RECEIVE:
 		right.port->space = NULL;
+		right.port->make_send_count = 0;
+		right.port->seqno = 0;
 		leave_sets(right.port);
 		wake_up_all(&right.port->receivers);
 		if (entry->type & MACH_PORT_TYPE_SEND)
@@ -362,10 +508,17 @@ struct mach_right mach_right_take(struct mach_space *space, struct mach_entry *e
 		right.type = MACH_MSG_TYPE_MOVE_SEND_ONCE;
 		break;
 	case MACH_MSG_TYPE_MAKE_SEND:
+		right.port->make_send_count++;
+		fallthrough;
 	case MACH_MSG_TYPE_COPY_SEND:
 		right.type = MACH_MSG_TYPE_MOVE_SEND;
+		if (entry->port)
+			send_right_added(entry->port);
 		break;
 	case MACH_MSG_TYPE_MOVE_SEND:
+		if (entry->port)
+			send_right_added(entry->port);
+		fallthrough;
 	case MACH_MSG_TYPE_MOVE_SEND_ONCE:
 		if (entry->type & MACH_PORT_TYPE_SEND_ONCE)
 			entry_remove(space, entry);
@@ -385,6 +538,9 @@ static void entry_merge(struct mach_space *space, struct mach_entry *entry,
 		right->port->space = space;
 		right->port->transit = NULL;
 	} else {
+		/* The name counts for one */
+		if (entry->type & MACH_PORT_TYPE_SEND && entry->urefs)
+			send_right_removed(right->port);
 		entry->type |= MACH_PORT_TYPE_SEND;
 		/* Counting stops there, as in XNU */
 		if (entry->urefs < MACH_PORT_UREFS_MAX - 1)
@@ -509,6 +665,8 @@ static void entry_destroy(struct mach_space *space, struct mach_entry *entry)
 		right.type = MACH_MSG_TYPE_MOVE_SEND_ONCE;
 	if (right.type)
 		right.port = mach_port_get(entry->port);
+	if (entry->type & MACH_PORT_TYPE_SEND)
+		send_right_removed(entry->port);
 	entry_remove(space, entry);
 	mach_right_drop(&right);
 }
@@ -556,6 +714,12 @@ int mach_port_type(struct mach_space *space, u32 name, u32 *type)
 	if (!entry)
 		return KERN_INVALID_NAME;
 	*type = entry->type;
+	if (!list_empty(&entry->request))
+		*type |= MACH_PORT_TYPE_DNREQUEST;
+	if (entry->send_possible)
+		*type |= MACH_PORT_TYPE_SPREQUEST;
+	if (entry->send_possible && !entry->armed)
+		*type |= MACH_PORT_TYPE_SPREQUEST_DELAYED;
 	return KERN_SUCCESS;
 }
 
@@ -647,6 +811,93 @@ struct mach_port *mach_port_find_receive(struct mach_space *space, u32 name, int
 		return NULL;
 	*err = KERN_SUCCESS;
 	return entry->port;
+}
+
+/* For the death of a port, and for space in its queue if @send_possible */
+static int request_for_name(struct mach_space *space, u32 name, bool immediate,
+			    bool send_possible, struct mach_right *notify,
+			    struct mach_right *previous)
+{
+	struct mach_entry *entry;
+
+	if (name == MACH_PORT_NULL || name == MACH_PORT_DEAD)
+		return KERN_INVALID_ARGUMENT;
+	entry = mach_entry_find(space, name);
+	if (!entry)
+		return KERN_INVALID_NAME;
+	if (!notify->port && list_empty(&entry->request))
+		return KERN_SUCCESS;
+
+	if (entry->type & MACH_PORT_TYPE_DEAD_NAME) {
+		if (!immediate && !send_possible)
+			return KERN_INVALID_ARGUMENT;
+		if (entry->urefs >= MACH_PORT_UREFS_MAX - 1)
+			return KERN_UREFS_OVERFLOW;
+		entry->urefs++;
+		notify_value(notify, MACH_NOTIFY_DEAD_NAME, name);
+		return KERN_SUCCESS;
+	}
+	if (entry->type & MACH_PORT_TYPE_PORT_SET)
+		return KERN_INVALID_RIGHT;
+
+	if (!list_empty(&entry->request))
+		*previous = entry_cancel_request(entry);
+	if (!notify->port)
+		return KERN_SUCCESS;
+	if (send_possible && immediate &&
+	    (entry->type & MACH_PORT_TYPE_SEND_ONCE || entry->port->kind != MACH_PORT_QUEUE ||
+	     !mach_port_is_full(entry->port))) {
+		notify_value(notify, MACH_NOTIFY_SEND_POSSIBLE, name);
+		return KERN_SUCCESS;
+	}
+	swap(entry->notify, *notify);
+	entry->send_possible = send_possible;
+	entry->armed = send_possible && immediate;
+	list_add_tail(&entry->request, &entry->port->requests);
+	return KERN_SUCCESS;
+}
+
+/*
+ * @notify is a send-once right, or null to cancel a request. It is consumed only
+ * on success. @previous gets the one of the request that this replaces.
+ */
+int mach_port_request_notification(struct mach_space *space, u32 name, u32 id, u32 sync,
+				   struct mach_right *notify, struct mach_right *previous)
+{
+	struct mach_port *port;
+	int err;
+
+	switch (id) {
+	case MACH_NOTIFY_DEAD_NAME:
+	case MACH_NOTIFY_SEND_POSSIBLE:
+		return request_for_name(space, name, sync, id == MACH_NOTIFY_SEND_POSSIBLE,
+					notify, previous);
+	case MACH_NOTIFY_PORT_DESTROYED:
+		if (sync)
+			return KERN_INVALID_VALUE;
+		port = mach_port_find_receive(space, name, &err);
+		if (!port)
+			return err;
+		if (port->destroyed.port)
+			*previous = port->destroyed;
+		port->destroyed = *notify;
+		break;
+	case MACH_NOTIFY_NO_SENDERS:
+		port = mach_port_find_receive(space, name, &err);
+		if (!port)
+			return err;
+		if (port->no_senders.port)
+			*previous = port->no_senders;
+		port->no_senders = *notify;
+		/* Unless there were not yet as many as the caller knows of */
+		if (!port->nr_send && sync <= port->make_send_count)
+			notify_value(&port->no_senders, id, port->make_send_count);
+		break;
+	default:
+		return KERN_INVALID_VALUE;
+	}
+	*notify = (struct mach_right){};
+	return KERN_SUCCESS;
 }
 
 /* Port sets */

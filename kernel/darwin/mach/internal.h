@@ -48,6 +48,12 @@ enum mach_port_kind {
 	MACH_PORT_SEMAPHORE,
 };
 
+/* A right outside of any space. It owns a reference on the port. */
+struct mach_right {
+	struct mach_port	*port;	/* May be NULL or MACH_DEAD */
+	u8			type;	/* MACH_MSG_TYPE_MOVE_* or 0 */
+};
+
 struct mach_port {
 	refcount_t		refs;
 	enum mach_port_kind	kind;
@@ -55,6 +61,8 @@ struct mach_port {
 	bool			dead;
 	/* The holder of the receive right, or the owner of the kernel object */
 	struct mach_space	*space;
+	/* Names with a notification to send when it dies: struct mach_entry */
+	struct list_head	requests;
 	/* For the first two kinds */
 	wait_queue_head_t	receivers;
 
@@ -71,6 +79,13 @@ struct mach_port {
 			wait_queue_head_t	senders;
 			struct list_head	sets;		/* struct mach_member */
 			struct mach_timer	*timer;
+			/* Names with send rights, and such rights in transit */
+			unsigned int		nr_send;
+			/* Since the receiver got it */
+			u32			make_send_count;
+			/* Send-once rights, for when these events happen */
+			struct mach_right	no_senders;
+			struct mach_right	destroyed;
 		};
 		/* The first member is the next to be received from */
 		struct list_head	members;		/* struct mach_member */
@@ -98,12 +113,6 @@ struct mach_member {
 	struct list_head	in_set;
 };
 
-/* A right outside of any space. It owns a reference on the port. */
-struct mach_right {
-	struct mach_port	*port;	/* May be NULL or MACH_DEAD */
-	u8			type;	/* MACH_MSG_TYPE_MOVE_* or 0 */
-};
-
 #define MACH_DEAD	((struct mach_port *)ERR_PTR(-EPIPE))
 
 static inline bool mach_right_valid(const struct mach_right *right)
@@ -121,6 +130,12 @@ struct mach_entry {
 	u32			name;
 	u32			type;	/* MACH_PORT_TYPE_* */
 	u32			urefs;	/* Send rights or dead name */
+	/* A send-once right, for when the port dies or the name goes away */
+	struct mach_right	notify;
+	struct list_head	request;	/* In the port, if there is one */
+	/* It is also for when the queue is no longer full */
+	bool			send_possible;
+	bool			armed;
 };
 
 /* The port names of a process, and the kernel objects it owns */
@@ -211,6 +226,8 @@ struct mach_port *mach_port_get(struct mach_port *port);
 void mach_port_put(struct mach_port *port);	/* Lock not needed */
 struct mach_right mach_make_send(struct mach_port *port);
 void mach_right_drop(struct mach_right *right);
+/* For the destination of a message that is received */
+void mach_right_used(struct mach_right *right);
 void mach_message_drop(struct mach_message *msg);
 void mach_descriptor_drop(struct mach_descriptor *desc);
 
@@ -246,9 +263,15 @@ int mach_port_deallocate(struct mach_space *space, u32 name);
 int mach_port_type(struct mach_space *space, u32 name, u32 *type);
 int mach_port_get_refs(struct mach_space *space, u32 name, u32 right, u32 *refs);
 struct mach_port *mach_port_find_receive(struct mach_space *space, u32 name, int *err);
+int mach_port_request_notification(struct mach_space *space, u32 name, u32 id, u32 sync,
+				   struct mach_right *notify, struct mach_right *previous);
+void mach_arm_send_possible(struct mach_entry *entry);
+void mach_notify_send_possible(struct mach_port *port);
 int mach_port_mod_refs(struct mach_space *space, u32 name, u32 right, s32 delta);
 
 /* message.c */
+bool mach_is_circular(struct mach_port *port, struct mach_port *dest);
+bool mach_port_is_full(const struct mach_port *port);
 u32 mach_msg(struct mach_space *space, void __user *send, u32 option, u32 send_size,
 	     u32 rcv_size, u32 rcv_name, u32 timeout, void __user *rcv);
 struct mach_message *mach_message_alloc(u32 body_size, gfp_t gfp);
