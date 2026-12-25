@@ -34,7 +34,7 @@ for prog in "$@"; do
 done
 
 (cd "$tmp/root" && find . | cpio -o -H newc --quiet | gzip -1) >"$tmp/initrd"
-timeout "${TIMEOUT:-60}" qemu-system-x86_64 -cpu "${CPU:-Haswell}" -m 512 -nographic -no-reboot \
+timeout "${TIMEOUT:-180}" qemu-system-x86_64 -cpu "${CPU:-Haswell}" -m 512 -nographic -no-reboot \
 	-kernel "$build/arch/x86/boot/bzImage" -initrd "$tmp/initrd" \
 	-append "console=ttyS0 rdinit=/init panic=-1" </dev/null 2>/dev/null |
 	tr -d '\r' >"$tmp/out"

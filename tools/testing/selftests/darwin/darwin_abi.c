@@ -1385,10 +1385,10 @@ static volatile struct {
 } seen;
 static volatile u32 thread_count;
 
-/* Sleep until a thread has changed a value */
+/* Sleep until a thread has changed a value. An emulated processor can be slow. */
 static int wait_for(volatile u32 *value, u32 want)
 {
-	for (int i = 0; i < 1000 && *value != want; i++)
+	for (int i = 0; i < 30000 && *value != want; i++)
 		msleep(2);
 	return *value;
 }
