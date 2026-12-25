@@ -1,3 +1,4 @@
-font.c
-piggy.gz
+# SPDX-License-Identifier: GPL-2.0-only
+piggy_data
+vmlinux
 vmlinux.lds

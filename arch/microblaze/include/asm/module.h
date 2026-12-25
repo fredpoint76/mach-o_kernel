@@ -1,13 +1,12 @@
+/* SPDX-License-Identifier: GPL-2.0 */
 /*
  * Copyright (C) 2006 Atmark Techno, Inc.
- *
- * This file is subject to the terms and conditions of the GNU General Public
- * License. See the file "COPYING" in the main directory of this archive
- * for more details.
  */
 
 #ifndef _ASM_MICROBLAZE_MODULE_H
 #define _ASM_MICROBLAZE_MODULE_H
+
+#include <asm-generic/module.h>
 
 /* Microblaze Relocations */
 #define R_MICROBLAZE_NONE 0
@@ -23,14 +22,6 @@
 #define R_MICROBLAZE_32_SYM_OP_SYM 10
 /* Keep this the last entry. */
 #define R_MICROBLAZE_NUM 11
-
-struct mod_arch_specific {
-	int foo;
-};
-
-#define Elf_Shdr	Elf32_Shdr
-#define Elf_Sym		Elf32_Sym
-#define Elf_Ehdr	Elf32_Ehdr
 
 typedef struct { volatile int counter; } module_t;
 
