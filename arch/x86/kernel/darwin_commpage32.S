@@ -233,6 +233,12 @@ ENTRY_AT(0x1700)
 	int	$0x80
 	ret
 
+/* Not part of Darwin: a new thread of a work queue asks for its first item */
+ENTRY_AT(DARWIN_COMMPAGE_WORKQ_START)
+	movl	$DARWIN_COMMPAGE_WORKQ, %eax
+	int	$0x80
+	ud2
+
 ENTRY_AT(DARWIN_COMMPAGE_SIZE)
 	.code64
 	.section .note.GNU-stack, "", @progbits

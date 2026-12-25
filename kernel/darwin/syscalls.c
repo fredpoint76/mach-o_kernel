@@ -1003,7 +1003,13 @@ static const struct darwin_sysent darwin_sysent[] = {
 	[344]	= HANDLER("ippp", darwin_getdirentries64),
 	[345]	= HANDLER("pp", darwin_statfs64),
 	[346]	= HANDLER("ip", darwin_fstatfs64),
+	[360]	= HANDLER("ppppi", darwin_bsdthread_create),
+	[361]	= HANDLER("ppii", darwin_bsdthread_terminate),
 	[364]	= LINUX2("pii", lchown32, lchown),
+	/* Followed by arguments that Mac OS X 10.5 does not have */
+	[366]	= HANDLER("ppi", darwin_bsdthread_register),
+	[367]	= HANDLER("", darwin_workq_open),
+	[368]	= HANDLER("ipii", darwin_workq_kernreturn),
 	[372]	= LINUX("", gettid),
 	/* The _nocancel variants only differ by pthread cancellation */
 	[396]	= LINUX("ipp", read),
@@ -1054,7 +1060,7 @@ void darwin_mach_unregister(const struct darwin_mach_ops *ops)
 }
 EXPORT_SYMBOL_GPL(darwin_mach_unregister);
 
-static const struct darwin_mach_ops *mach_ops_get(void)
+const struct darwin_mach_ops *darwin_mach_ops_get(void)
 {
 	guard(spinlock)(&mach_ops_lock);
 	if (mach_ops && try_module_get(mach_ops->owner))
@@ -1064,7 +1070,7 @@ static const struct darwin_mach_ops *mach_ops_get(void)
 
 long darwin_mach_trap(unsigned int nr, struct pt_regs *regs)
 {
-	const struct darwin_mach_ops *ops = mach_ops_get();
+	const struct darwin_mach_ops *ops = darwin_mach_ops_get();
 	long ret;
 
 	if (!ops)
@@ -1077,7 +1083,7 @@ long darwin_mach_trap(unsigned int nr, struct pt_regs *regs)
 
 int darwin_mach_semwait(u32 wait, u32 signal, const ktime_t *timeout)
 {
-	const struct darwin_mach_ops *ops = mach_ops_get();
+	const struct darwin_mach_ops *ops = darwin_mach_ops_get();
 	int ret = KERN_INVALID_ARGUMENT;
 
 	if (!ops)
@@ -1088,9 +1094,20 @@ int darwin_mach_semwait(u32 wait, u32 signal, const ktime_t *timeout)
 	return ret;
 }
 
+void darwin_mach_thread_exit(u32 port, u32 sem)
+{
+	const struct darwin_mach_ops *ops = darwin_mach_ops_get();
+
+	if (!ops)
+		return;
+	if (ops->thread_exit)
+		ops->thread_exit(port, sem);
+	module_put(ops->owner);
+}
+
 void __darwin_fork(struct task_struct *child)
 {
-	const struct darwin_mach_ops *ops = mach_ops_get();
+	const struct darwin_mach_ops *ops = darwin_mach_ops_get();
 
 	if (!ops)
 		return;
@@ -1101,8 +1118,11 @@ void __darwin_fork(struct task_struct *child)
 
 void __darwin_release(void)
 {
-	const struct darwin_mach_ops *ops = mach_ops_get();
+	const struct darwin_mach_ops *ops;
 
+	darwin_process_release();
+
+	ops = darwin_mach_ops_get();
 	if (!ops)
 		return;
 	if (ops->release)

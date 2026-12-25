@@ -10,15 +10,21 @@
 
 #include <linux/build_bug.h>
 #include <linux/compiler.h>
+#include <linux/hashtable.h>
 #include <linux/ktime.h>
 #include <linux/limits.h>
+#include <linux/mutex.h>
+#include <linux/refcount.h>
 #include <linux/signal_types.h>
 #include <linux/stddef.h>
 #include <linux/types.h>
+#include <linux/workqueue.h>
 
+struct darwin_mach_ops;
 struct kstat;
 struct ktermios;
 struct rusage;
+struct task_struct;
 
 #define DARWIN_MAX_ARGS		6
 
@@ -47,12 +53,73 @@ struct darwin_sysent {
 const struct darwin_sysent *darwin_sysent_lookup(unsigned int nr);
 long darwin_mach_trap(unsigned int nr, struct pt_regs *regs);
 int darwin_mach_semwait(u32 wait, u32 signal, const ktime_t *timeout);
+void darwin_mach_thread_exit(u32 port, u32 sem);
+/* With a reference on the module, or NULL */
+const struct darwin_mach_ops *darwin_mach_ops_get(void);
+
+/* threads.c */
+#define WORKQ_PRIORITIES	4
+#define WORKQ_MAX_ITEMS		64
+
+struct darwin_workq_items {
+	unsigned int		first;
+	unsigned int		count;
+	u64			item[WORKQ_MAX_ITEMS];
+};
+
+struct darwin_workq {
+	bool			open;
+	spinlock_t		lock;
+	struct darwin_workq_items items[WORKQ_PRIORITIES];
+	unsigned int		concurrency[WORKQ_PRIORITIES];
+	unsigned int		nr_items;	/* sum of the ones above */
+	unsigned int		nr_threads;
+	unsigned int		nr_starting;	/* created, not idle yet */
+	unsigned int		nr_idle;
+	unsigned int		nr_active;	/* without the overcommitted ones */
+	struct list_head	idle;
+	DECLARE_HASHTABLE(threads, 6);
+	struct delayed_work	check;
+};
+
+/*
+ * State of a Darwin process, made when it first needs one. A child process starts
+ * without any.
+ */
+struct darwin_process {
+	refcount_t		ref;
+	struct mutex		lock;		/* protects the registration */
+	u64			thread_start;	/* 0 until registered */
+	u64			workq_start;
+	u32			pthread_size;
+	struct darwin_workq	workq;
+};
+
+struct darwin_process *darwin_process_get(void);
+void darwin_process_put(struct darwin_process *process);
+void darwin_process_release(void);
+s64 darwin_bsdthread_register(struct darwin_call *call);
+s64 darwin_bsdthread_create(struct darwin_call *call);
+s64 darwin_bsdthread_terminate(struct darwin_call *call);
+s64 darwin_workq_open(struct darwin_call *call);
+s64 darwin_workq_kernreturn(struct darwin_call *call);
+s64 darwin_workq_start(struct darwin_call *call);
 
 /* Provided by the architecture */
 s64 darwin_linux_syscall(bool abi32, unsigned int nr, const u64 *args);
 s64 darwin_arch_fork(void);
 int darwin_arch_setup_mm(void);
 s64 darwin_sys_sigreturn(struct darwin_call *call);
+
+/* Where a thread starts, with arguments in registers */
+struct darwin_thread_regs {
+	u64	ip;
+	u64	sp;		/* top of the stack */
+	u64	args[6];
+};
+
+void darwin_arch_start_thread(const struct darwin_thread_regs *start, bool abi32);
+void darwin_arch_start_workq(struct task_struct *task, bool abi32);
 
 /* Results of Mach traps and machine dependent calls */
 #define KERN_SUCCESS		0

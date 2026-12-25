@@ -254,6 +254,9 @@ struct signal_struct {
 						 * and may have inconsistent
 						 * permissions.
 						 */
+#ifdef CONFIG_DARWIN_SYSCALLS
+	struct darwin_process *darwin;	/* NULL unless a Darwin process needs it */
+#endif
 } __randomize_layout;
 
 /*

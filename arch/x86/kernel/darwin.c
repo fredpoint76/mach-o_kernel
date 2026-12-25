@@ -100,26 +100,51 @@ int darwin_arch_setup_mm(void)
 	return IS_ENABLED(CONFIG_X86_64) ? darwin_map_commpage() : 0;
 }
 
-/* System calls of the common page. Returns false if this is not one of them. */
-static bool commpage_syscall(unsigned int nr, bool abi32, struct pt_regs *regs)
+static void set_thread_start(struct pt_regs *regs, u64 ip, u64 sp, bool abi32)
 {
-	static const u64 no_args[DARWIN_MAX_ARGS];
-	u64 now;
+	regs->ip = ip;
+	/* Room for what a function may expect above or below its stack pointer */
+	regs->sp = sp - (abi32 ? 16 : 128);
+	regs->bp = 0;
+	regs->flags &= ~(X86_EFLAGS_CF | X86_EFLAGS_DF);
+	/* There is no system call to restart */
+	regs->orig_ax = -1;
+}
 
-	switch (nr) {
-	case DARWIN_COMMPAGE_TIME:
-		/* The unit is what mach_timebase_info() says: nanoseconds */
-		now = ktime_get_ns();
-		regs->ax = abi32 ? lower_32_bits(now) : now;
-		if (abi32)
-			regs->dx = upper_32_bits(now);
-		return true;
-	case DARWIN_COMMPAGE_YIELD:
-		darwin_linux_syscall(abi32, abi32 ? DARWIN_NR32(sched_yield) :
-						    DARWIN_NR64(sched_yield), no_args);
-		return true;
+/* The current thread goes to a function of Libc. The registers are the ABI. */
+void darwin_arch_start_thread(const struct darwin_thread_regs *start, bool abi32)
+{
+	struct pt_regs *regs = current_pt_regs();
+
+	set_thread_start(regs, start->ip, start->sp, abi32);
+	if (abi32) {
+		regs->ax = start->args[0];
+		regs->bx = start->args[1];
+		regs->cx = start->args[2];
+		regs->dx = start->args[3];
+		regs->di = start->args[4];
+		regs->si = start->args[5];
 	}
-	return false;
+#ifdef CONFIG_X86_64
+	if (!abi32) {
+		regs->ax = 0;
+		regs->di = start->args[0];
+		regs->si = start->args[1];
+		regs->dx = start->args[2];
+		regs->cx = start->args[3];
+		regs->r8 = start->args[4];
+		regs->r9 = start->args[5];
+	}
+#endif
+}
+
+/* A new thread, which has not run yet, starts with darwin_workq_start() */
+void darwin_arch_start_workq(struct task_struct *task, bool abi32)
+{
+	struct pt_regs *regs = task_pt_regs(task);
+
+	set_thread_start(regs, (abi32 ? DARWIN_COMMPAGE32 : DARWIN_COMMPAGE64) +
+			 DARWIN_COMMPAGE_WORKQ_START, regs->sp, abi32);
 }
 
 static int fetch_args32(struct pt_regs *regs, const char *types, u64 *args,
@@ -197,6 +222,32 @@ static void set_return(struct pt_regs *regs, struct darwin_call *call, s64 ret)
 		regs->ax = ret;
 		regs->dx = call->rval2;
 	}
+}
+
+/* System calls of the common page. Returns false if this is not one of them. */
+static bool commpage_syscall(unsigned int nr, bool abi32, struct pt_regs *regs)
+{
+	static const u64 no_args[DARWIN_MAX_ARGS];
+	struct darwin_call call = { .abi32 = abi32 };
+	u64 now;
+
+	switch (nr) {
+	case DARWIN_COMMPAGE_TIME:
+		/* The unit is what mach_timebase_info() says: nanoseconds */
+		now = ktime_get_ns();
+		regs->ax = abi32 ? lower_32_bits(now) : now;
+		if (abi32)
+			regs->dx = upper_32_bits(now);
+		return true;
+	case DARWIN_COMMPAGE_YIELD:
+		darwin_linux_syscall(abi32, abi32 ? DARWIN_NR32(sched_yield) :
+						    DARWIN_NR64(sched_yield), no_args);
+		return true;
+	case DARWIN_COMMPAGE_WORKQ:
+		set_return(regs, &call, darwin_workq_start(&call));
+		return true;
+	}
+	return false;
 }
 
 /*

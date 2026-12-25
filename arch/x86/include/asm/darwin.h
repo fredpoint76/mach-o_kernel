@@ -14,6 +14,10 @@
 /* System calls that only the common page does, out of the range of Darwin */
 #define DARWIN_COMMPAGE_TIME		0x7fff0000
 #define DARWIN_COMMPAGE_YIELD		0x7fff0001
+#define DARWIN_COMMPAGE_WORKQ		0x7fff0002
+
+/* Where the threads of work queues start, at the end of what Darwin uses */
+#define DARWIN_COMMPAGE_WORKQ_START	0x1f00
 
 #ifndef __ASSEMBLER__
 
