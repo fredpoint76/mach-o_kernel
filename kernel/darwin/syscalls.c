@@ -829,6 +829,67 @@ static s64 darwin_pthread_canceled(struct darwin_call *call)
 	return call->args[0] == 1 || call->args[0] == 2 ? 0 : -EINVAL;
 }
 
+/*
+ * Wait on a Mach semaphore, and signal another one unless it is 0. sleep(),
+ * nanosleep() and the condition variables of Libc do it since Mac OS X 10.5.
+ *
+ * The seconds were a time_t in 10.5, so an i386 program passes them in one
+ * stack slot, and in two since 10.6. Seconds come from a time_t in both cases:
+ * a second slot which is neither 0 nor a sign can only be the nanoseconds of
+ * 10.5. When it is 0, a 10.5 program did not pass the third slot, which can hold
+ * anything: ignore it unless it is valid. A wait of 10.5 for a whole number of
+ * seconds can then last up to one more second.
+ */
+static s64 darwin_semwait_signal(struct darwin_call *call)
+{
+	struct timespec64 now, ts = {
+		.tv_sec = call->args[4],
+		.tv_nsec = (s32)call->args[5],
+	};
+	ktime_t timeout;
+	int ret;
+
+	if (call->abi32) {
+		u32 high = upper_32_bits(call->args[4]);
+
+		if (high && high < NSEC_PER_SEC) {
+			ts.tv_sec = (s32)call->args[4];
+			ts.tv_nsec = high;
+		} else if (ts.tv_nsec < 0 || ts.tv_nsec >= NSEC_PER_SEC) {
+			ts.tv_nsec = 0;
+		}
+	}
+
+	if (call->args[2]) {
+		if (ts.tv_nsec < 0 || ts.tv_nsec >= NSEC_PER_SEC)
+			return -EINVAL;
+		if (!call->args[3]) {
+			ktime_get_real_ts64(&now);
+			if (timespec64_compare(&ts, &now) <= 0)
+				ts = (struct timespec64) {};
+			else
+				ts = timespec64_sub(ts, now);
+		}
+		if (ts.tv_sec < 0)
+			return -EINVAL;
+		timeout = timespec64_to_ktime(ts);
+	}
+
+	ret = darwin_mach_semwait(call->args[0], call->args[1],
+				  call->args[2] ? &timeout : NULL);
+	switch (ret) {
+	case KERN_SUCCESS:
+		return 0;
+	case KERN_ABORTED:
+		/* Never restarted: Libc computes the time that remains */
+		return -EINTR;
+	case KERN_OPERATION_TIMED_OUT:
+		return -ETIMEDOUT;
+	default:
+		return -EINVAL;
+	}
+}
+
 #define HANDLER(types, handler)	{ .args = types, .fn = handler }
 #define LINUX2(types, name32, name64) \
 	{ .args = types, .linux32 = DARWIN_NR32(name32), .linux64 = DARWIN_NR64(name64) }
@@ -935,6 +996,7 @@ static const struct darwin_sysent darwin_sysent[] = {
 	[329]	= HANDLER("ipp", darwin_sigprocmask),
 	[331]	= HANDLER("i", darwin_disable_threadsignal),
 	[333]	= HANDLER("i", darwin_pthread_canceled),
+	[334]	= HANDLER("iiiiqi", darwin_semwait_signal),
 	[338]	= HANDLER("pp", darwin_stat64),
 	[339]	= HANDLER("ip", darwin_fstat64),
 	[340]	= HANDLER("pp", darwin_lstat64),
@@ -959,6 +1021,7 @@ static const struct darwin_sysent darwin_sysent[] = {
 	[414]	= HANDLER("ippq", darwin_pread),
 	[415]	= HANDLER("ippq", darwin_pwrite),
 	[417]	= LINUX("pii", poll),
+	[423]	= HANDLER("iiiiqi", darwin_semwait_signal),
 };
 
 const struct darwin_sysent *darwin_sysent_lookup(unsigned int nr)

@@ -10,6 +10,7 @@
 
 #include <linux/build_bug.h>
 #include <linux/compiler.h>
+#include <linux/ktime.h>
 #include <linux/limits.h>
 #include <linux/signal_types.h>
 #include <linux/stddef.h>
@@ -54,8 +55,11 @@ int darwin_arch_setup_mm(void);
 s64 darwin_sys_sigreturn(struct darwin_call *call);
 
 /* Results of Mach traps and machine dependent calls */
+#define KERN_SUCCESS		0
 #define KERN_INVALID_ADDRESS	1
 #define KERN_INVALID_ARGUMENT	4
+#define KERN_ABORTED		14
+#define KERN_OPERATION_TIMED_OUT 49
 
 /* sysctl.c, ioctl.c and files.c */
 s64 darwin_sysctl(struct darwin_call *call);

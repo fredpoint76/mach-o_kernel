@@ -496,6 +496,45 @@ static void test_host(void)
 	check("bad request", RPC(task, 3204, 1, 2), -304);
 }
 
+/* Wait with __semwait_signal() and check how long it took */
+static void check_semwait(const char *name, u32 sem, long relative, long sec,
+			  long slot5, long slot6, u32 want, u32 min_ms, u32 max_ms)
+{
+	u32 start[2], end[2], ms;
+
+	UNIX(116, P(start), 0L);
+	check(name, UNIX(334, (long)sem, 0L, 1L, relative, sec, slot5, slot6), want);
+	UNIX(116, P(end), 0L);
+	ms = (end[0] - start[0]) * 1000 + end[1] / 1000 - start[1] / 1000;
+	check("time it took", ms + 1 >= min_ms && ms <= max_ms, 1);
+}
+
+/* The BSD call behind sleep(). Its errors are those of BSD. */
+static void test_semwait(void)
+{
+	u32 sem = new_semaphore(1), other = new_semaphore(0), now[2];
+
+	check("semwait", UNIX(334, (long)sem, 0L), 0);
+	/* As Mac OS X 10.6 does: 64-bit seconds, then nanoseconds */
+	check_semwait("semwait, 10.6", sem, 1, 0, 0, 20000000, 60, 20, 900);
+	check_semwait("semwait, 10.6, 1 s", sem, 1, 1, 0, 0, 60, 1000, 1900);
+	/* As 10.5 does: seconds, nanoseconds, and something unrelated */
+	check_semwait("semwait, 10.5", sem, 1, 0, 20000000, 0xbffff000, 60, 20, 900);
+	check_semwait("semwait, 10.5, 1 s", sem, 1, 1, 0, 0xbffff000, 60, 1000, 1900);
+
+	UNIX(116, P(now), 0L);
+	check_semwait("semwait, until", sem, 0, now[0] + 1, 0, now[1] * 1000L, 60, 900, 1900);
+	check_semwait("semwait, until the past", sem, 0, now[0] - 5, 0, 0, 60, 0, 500);
+	check("semwait, bad time", UNIX(334, (long)sem, 0L, 1L, 1L, -1L, -1L, 0L), 22);
+
+	check("signal", MACH(33, (long)sem), 0);
+	check("semwait, signalled", UNIX(423, (long)sem, (long)other, 1L, 1L, 5L, 0L, 0L), 0);
+	check("semwait, signals", MACH(36, (long)other), 0);
+	check("semwait, bad name", UNIX(334, 0x7777L, 0L), 22);
+	RPC(task, 3205, sem);
+	RPC(task, 3205, other);
+}
+
 static void test_semaphores(void)
 {
 	u32 sem = new_semaphore(1), other = new_semaphore(0);
@@ -621,9 +660,12 @@ static void test_processes(void)
 		if (receive(reply_port, 0, sizeof(in), 0) != 0x10004005)
 			do_exit(1);
 		send_simple(bootstrap(), COPY_SEND, 2, 0, 0);
-		do_exit(MACH(36, (long)name) == 14 ? 0 : 2);
+		if (MACH(36, (long)name) != 14)
+			do_exit(2);
+		send_simple(bootstrap(), COPY_SEND, 3, 0, 0);
+		do_exit(UNIX(334, (long)name, 0L) == 4 ? 0 : 3);
 	}
-	for (i = 1; i <= 2; i++) {
+	for (i = 1; i <= 3; i++) {
 		receive(port, 0, sizeof(in), 0);
 		msleep(50);
 		UNIX(37, (long)pid, 17L);
@@ -855,6 +897,7 @@ static void run(const char *name, long (*how)(long nr, ...))
 	test_memory();
 	test_host();
 	test_semaphores();
+	test_semwait();
 	test_thread();
 	test_processes();
 	test_load();
