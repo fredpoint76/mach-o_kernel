@@ -666,6 +666,7 @@ void spectre_v4_enable_task_mitigation(struct task_struct *tsk)
 
 	__update_pstate_ssbs(regs, ssbs);
 }
+EXPORT_SYMBOL_GPL(spectre_v4_enable_task_mitigation);
 
 /*
  * The Spectre-v4 mitigation can be controlled via a prctl() from userspace.
