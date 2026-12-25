@@ -28,13 +28,19 @@ struct call {
 	/* In the request: a right, or an array of them */
 	struct mach_right	*right;
 	unsigned int		nr_rights;
-	/* The reply has either results or a right, or an array and its size */
+	/* What the reply has, if there is no error */
+	enum {
+		REPLY_RESULTS,
+		REPLY_RIGHT,
+		REPLY_PORTS,	/* An array of rights, and its size */
+		REPLY_NAMES,	/* An array of names, and its size */
+	}			reply;
 	u32			results[MAX_RESULTS];
 	unsigned int		nr_results;
-	bool			has_right;
 	struct mach_right	result;
 	struct mach_right	*ports;
-	unsigned int		nr_ports;
+	u32			*names;
+	u32			count;
 };
 
 static void set_result(struct call *call, u32 value)
@@ -44,7 +50,7 @@ static void set_result(struct call *call, u32 value)
 
 static void set_right(struct call *call, struct mach_port *port)
 {
-	call->has_right = true;
+	call->reply = REPLY_RIGHT;
 	call->result = (struct mach_right){ .type = MACH_MSG_TYPE_MOVE_SEND };
 	if (port)
 		call->result = mach_make_send(port);
@@ -273,6 +279,47 @@ static int port_set_context(struct call *call)
 	return ret;
 }
 
+static int set_insert_member(struct call *call)
+{
+	int ret;
+
+	mach_lock();
+	ret = mach_set_insert(call->space, call->args[0], call->args[1]);
+	mach_unlock();
+	return ret;
+}
+
+static int set_extract_member(struct call *call)
+{
+	int ret;
+
+	mach_lock();
+	ret = mach_set_extract(call->space, call->args[0], call->args[1]);
+	mach_unlock();
+	return ret;
+}
+
+static int set_move_member(struct call *call)
+{
+	int ret;
+
+	mach_lock();
+	ret = mach_set_move(call->space, call->args[0], call->args[1]);
+	mach_unlock();
+	return ret;
+}
+
+static int set_get_status(struct call *call)
+{
+	int ret;
+
+	mach_lock();
+	ret = mach_set_members(call->space, call->args[0], &call->names, &call->count);
+	mach_unlock();
+	call->reply = REPLY_NAMES;
+	return ret;
+}
+
 static int port_insert_right(struct call *call)
 {
 	int ret;
@@ -313,7 +360,8 @@ static int ports_lookup(struct call *call)
 	call->ports = kvcalloc(TASK_PORT_REGISTER_MAX, sizeof(*call->ports), GFP_KERNEL_ACCOUNT);
 	if (!call->ports)
 		return KERN_RESOURCE_SHORTAGE;
-	call->nr_ports = TASK_PORT_REGISTER_MAX;
+	call->reply = REPLY_PORTS;
+	call->count = TASK_PORT_REGISTER_MAX;
 	mach_lock();
 	for (i = 0; i < TASK_PORT_REGISTER_MAX; i++)
 		if (mach_right_valid(&call->space->registered[i]))
@@ -540,9 +588,13 @@ static const struct service services[] = {
 	{ 3206,	MACH_PORT_TASK,		NO_RIGHT,	1, .handler = port_deallocate },
 	{ 3207,	MACH_PORT_TASK,		NO_RIGHT,	2, .handler = port_get_refs },
 	{ 3208,	MACH_PORT_TASK,		NO_RIGHT,	3, .handler = port_mod_refs },
+	{ 3211,	MACH_PORT_TASK,		NO_RIGHT,	1, .handler = set_get_status },
+	{ 3212,	MACH_PORT_TASK,		NO_RIGHT,	2, .handler = set_move_member },
 	{ 3214,	MACH_PORT_TASK,		ONE_RIGHT,	1, .handler = port_insert_right },
 	{ 3217,	MACH_PORT_TASK,		NO_RIGHT,	3, .handler = port_get_attributes },
 	{ 3218,	MACH_PORT_TASK,		NO_RIGHT,	3, 2, 10, port_set_attributes },
+	{ 3226,	MACH_PORT_TASK,		NO_RIGHT,	2, .handler = set_insert_member },
+	{ 3227,	MACH_PORT_TASK,		NO_RIGHT,	2, .handler = set_extract_member },
 	{ 3228,	MACH_PORT_TASK,		NO_RIGHT,	1, .handler = port_get_context },
 	{ 3229,	MACH_PORT_TASK,		NO_RIGHT,	3, .handler = port_set_context },
 	{ 3403,	MACH_PORT_TASK,		RIGHTS,		1, .handler = ports_register },
@@ -619,25 +671,25 @@ static struct mach_message *make_reply(struct call *call, u32 id, int ret)
 
 	if (ret) {
 		call->nr_results = 0;
-		call->has_right = false;
+		call->reply = REPLY_RESULTS;
 	}
-	if (call->has_right)
+	if (call->reply == REPLY_RIGHT)
 		words = 0;
-	else if (call->nr_ports)
-		words = NDR_WORDS + 1;
-	else
+	else if (call->reply == REPLY_RESULTS)
 		words = NDR_WORDS + 1 + call->nr_results;
+	else
+		words = NDR_WORDS + 1;
 
 	reply = mach_message_alloc(words * sizeof(u32), GFP_KERNEL | __GFP_NOFAIL);
 	reply->header.id = id;
 	data = reply->body;
-	if (call->has_right || call->nr_ports) {
+	if (call->reply != REPLY_RESULTS) {
 		desc = kvcalloc(1, sizeof(*desc), GFP_KERNEL_ACCOUNT | __GFP_NOFAIL);
 		reply->descriptors = desc;
 		reply->nr_descriptors = 1;
 		reply->header.bits = MACH_MSGH_BITS_COMPLEX;
 	}
-	if (call->has_right) {
+	if (call->reply == REPLY_RIGHT) {
 		desc->right = call->result;
 		desc->type = MACH_MSG_PORT_DESCRIPTOR;
 		return reply;
@@ -645,14 +697,21 @@ static struct mach_message *make_reply(struct call *call, u32 id, int ret)
 
 	memcpy(data, &ndr, sizeof(ndr));
 	data += NDR_WORDS;
-	if (call->nr_ports) {
+	if (call->reply == REPLY_PORTS) {
 		desc->ports = call->ports;
-		desc->data = kvcalloc(call->nr_ports, sizeof(u32),
+		desc->data = kvcalloc(call->count, sizeof(u32),
 				      GFP_KERNEL_ACCOUNT | __GFP_NOFAIL);
 		desc->type = MACH_MSG_OOL_PORTS_DESCRIPTOR;
 		desc->disposition = MACH_MSG_TYPE_MOVE_SEND;
-		desc->size = call->nr_ports;
-		*data = call->nr_ports;
+		desc->size = call->count;
+		*data = call->count;
+		return reply;
+	}
+	if (call->reply == REPLY_NAMES) {
+		desc->data = call->names;
+		desc->type = MACH_MSG_OOL_DESCRIPTOR;
+		desc->size = call->count * sizeof(u32);
+		*data = call->count;
 		return reply;
 	}
 	*data++ = ret;

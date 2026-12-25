@@ -719,6 +719,115 @@ static void test_semwait(void)
 	RPC(task, 3205, other);
 }
 
+static u32 insert_member(u32 port, u32 set)
+{
+	return RPC(task, 3226, port, set);
+}
+
+/* The names of the members, as a sum, and their number */
+static u32 members(u32 set, u32 *sum)
+{
+	const u32 *names;
+	u32 count, i;
+
+	*sum = 0;
+	if (RPC(task, 3211, set))
+		return ~0U;
+	count = reply.body[1 + OOL_WORDS + 2];
+	names = (const u32 *)OOL_ADDRESS(&reply.body[1]);
+	check("set status size", OOL_SIZE(&reply.body[1]), count * 4);
+	check("set status type", OOL_FLAGS(&reply.body[1]) >> 24, 1);
+	for (i = 0; i < count; i++)
+		*sum += names[i];
+	if (count)
+		check("free the names", RPC(task, VM_DEALLOCATE, ADDR(names), ADDR(count * 4)), 0);
+	return count;
+}
+
+static void test_port_sets(void)
+{
+	u32 a = new_port(), b = new_port(), set, other, sum, i;
+	struct msg msg;
+
+	check("allocate set", RPC(task, 3204, PORT_SET), 0);
+	set = RESULT(0);
+	RPC(task, 3204, PORT_SET);
+	other = RESULT(0);
+	check("type of set", port_type(set), TYPE(PORT_SET));
+	check("refs of set", port_refs(set, PORT_SET), 1);
+	check("empty set", members(set, &sum), 0);
+	check("insert member", insert_member(a, set), 0);
+	check("insert member again", insert_member(a, set), 11);
+	check("insert member, other set", insert_member(a, other), 0);
+	check("insert second member", insert_member(b, set), 0);
+	check("insert member, no name", insert_member(0x7777, set), 15);
+	check("insert member, no set", insert_member(a, 0x7777), 15);
+	check("insert member, null", insert_member(0, set), 17);
+	check("insert member, null set", insert_member(a, 0), 17);
+	check("insert member, set in set", insert_member(other, set), 17);
+	check("insert member, port as set", insert_member(a, b), 17);
+	check("members", members(set, &sum), 2);
+	check("names of members", sum, a + b);
+	check("status of a port", RPC(task, 3211, a), 17);
+
+	check("send to set", send_simple(set, MAKE_SEND, 1, 0, 0), 0x10000003);
+	check("deallocate set", RPC(task, 3206, set), 17);
+	check("insert right for set", RPC_RIGHT(task, 3214, MAKE_SEND, set, 0x5003), 0x1000000a);
+	/* The right to reply was dropped */
+	check("reply right", receive(reply_port, RCV_TIMEOUT, sizeof(in), 0), 0);
+	check("reply right notification", in.id, 71);
+	check("receive from empty set", receive(set, RCV_TIMEOUT, sizeof(in), 0), 0x10004003);
+
+	/* No member keeps the others waiting */
+	for (i = 0; i < 3; i++)
+		check("send to a", send_simple(a, MAKE_SEND, 100 + i, 0, 0), 0);
+	check("send to b", send_simple(b, MAKE_SEND, 200, 0, 0), 0);
+	check("receive from set", receive(set, 0, sizeof(in), 0), 0);
+	check("first is from a", in.local, a);
+	check("first of a", in.id, 100);
+	check("receive from set again", receive(set, 0, sizeof(in), 0), 0);
+	check("second is from b", in.local, b);
+	check("first of b", in.id, 200);
+	check("receive, too large", receive(set, RCV_LARGE, 8, 0), 0x10004004);
+	check("receive from other set", receive(other, 0, sizeof(in), 0), 0);
+	check("name in other set", in.local, a);
+	check("receive from member", receive(a, 0, sizeof(in), 0), 0);
+	check("last of a", in.id, 102);
+	check("set is empty", receive(set, RCV_TIMEOUT, sizeof(in), 10), 0x10004003);
+
+	/* Only the last set remains after a move */
+	check("move member", RPC(task, 3212, a, other), 0);
+	check("members after move", members(set, &sum), 1);
+	check("extract, not a member", RPC(task, 3227, a, set), 12);
+	check("extract member", RPC(task, 3227, a, other), 0);
+	check("move into set", RPC(task, 3212, a, set), 0);
+	check("move, bad set", RPC(task, 3212, a, 0xffffffff), 17);
+	check("move, no set", RPC(task, 3212, a, 0x7777), 15);
+	check("move out of all", RPC(task, 3212, a, 0), 0);
+	check("members after move out", members(set, &sum), 1);
+
+	/* The port leaves when its receive right goes elsewhere, or away */
+	insert_member(a, set);
+	msg = (struct msg){ .bits = COMPLEX | MAKE_SEND, .remote = b, .id = 1,
+			    .body = { 1, a, 0, MOVE_RECEIVE << 16 } };
+	check("send receive right", mach_msg(&msg, SEND_MSG, 40, 0, 0, 0), 0);
+	check("members after right left", members(set, &sum), 1);
+	check("get receive right back", receive(set, 0, sizeof(in), 0), 0);
+	a = in.body[1];
+	check("members after right came back", members(set, &sum), 1);
+	insert_member(a, set);
+	check("destroy member", RPC(task, 3205, a), 0);
+	check("members after destroy", members(set, &sum), 1);
+	check("name of last member", sum, b);
+
+	check("destroy set", RPC(task, 3205, set), 0);
+	check("mod_refs of set", RPC(task, 3208, other, PORT_SET, 1), 18);
+	check("destroy set by mod_refs", RPC(task, 3208, other, PORT_SET, -1), 0);
+	check("no more set", RPC(task, 3201, other), 15);
+	check("member of destroyed set", port_type(b), TYPE(RECEIVE));
+	RPC(task, 3205, b);
+}
+
 static void test_semaphores(void)
 {
 	u32 sem = new_semaphore(1), other = new_semaphore(0);
@@ -1043,6 +1152,24 @@ static void test_thread(void)
 	MACH(36, (long)thread_done);
 	check("port destroyed while waiting", thread_result, 0x10004009);
 
+	port = new_port();
+	RPC(task, 3204, PORT_SET);
+	other = RESULT(0);
+	start_waiting(other, 0);
+	check("send outside of the set", send_simple(port, MAKE_SEND, 1, 0, 0), 0);
+	insert_member(port, other);
+	MACH(36, (long)thread_done);
+	check("insert a port with a message", thread_result, 0);
+	start_waiting(other, 0);
+	check("send to a member", send_simple(port, MAKE_SEND, 1, 0, 0), 0);
+	MACH(36, (long)thread_done);
+	check("receive from a set in a thread", thread_result, 0);
+	start_waiting(other, 0);
+	check("destroy the set", RPC(task, 3205, other), 0);
+	MACH(36, (long)thread_done);
+	check("set destroyed while waiting", thread_result, 0x10004009);
+	RPC(task, 3205, port);
+
 	start_waiting(sem, 1);
 	MACH(34, (long)sem);
 	MACH(36, (long)thread_done);
@@ -1069,7 +1196,7 @@ static void test_random(void)
 {
 	static const u32 dispositions[] = { 0, 16, 17, 18, 19, 20, 21, 22, 255 };
 	static const u32 ids[] = { 200, 206, 1000, 3201, 3204, 3205, 3206, 3207, 3208, 3214,
-				   3217, 3218, 3228, 3229, 3403, 3404, 3409, 3410, 3418, 3419,
+				   3211, 3212, 3217, 3218, 3226, 3227, 3228, 3229, 3403, 3404, 3409, 3410, 3418, 3419,
 				   3616, VM_ALLOCATE, VM_PROTECT, VM_MAP };
 	u32 words[16], i, j, n;
 	struct msg msg;
@@ -1085,6 +1212,7 @@ static void test_random(void)
 			/* Never the address of anything in use */
 			for (j = 0; j < 10; j++)
 				words[j] = j < 6 ? new_port() : j;
+			words[4] = RPC(task, 3204, PORT_SET) ? 0 : RESULT(0);
 			words[10] = 0xffffffff;
 			words[11] = task;
 			words[12] = MACH(29);
@@ -1134,6 +1262,7 @@ static void run(const char *name, long (*how)(long nr, ...))
 	test_memory64();
 	test_overwrite();
 	test_host();
+	test_port_sets();
 	test_semaphores();
 	test_semwait();
 	test_thread();

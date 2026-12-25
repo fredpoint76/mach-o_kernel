@@ -386,7 +386,7 @@ void mach_message_queue(struct mach_message *msg)
 	}
 	list_add_tail(&msg->node, &port->messages);
 	port->nr_messages++;
-	wake_up_interruptible(&port->receivers);
+	mach_wake_receivers(port);
 }
 
 static bool port_is_full(const struct mach_port *port)
@@ -624,16 +624,16 @@ static u32 send(struct mach_space *space, void __user *user, u32 size, ktime_t *
 static u32 dequeue_message(struct mach_space *space, u32 name, u32 option, u32 *size,
 			   u32 trailer, ktime_t *deadline, struct mach_message **ret)
 {
+	struct mach_port *port, *from;
 	struct mach_message *msg;
 	struct mach_entry *entry;
-	struct mach_port *port;
 	bool expired = false;
 	DEFINE_WAIT(wait);
 	u32 err = 0;
 
 	mach_lock();
 	entry = mach_entry_find(space, name);
-	if (!entry || !(entry->type & MACH_PORT_TYPE_RECEIVE)) {
+	if (!entry || !(entry->type & (MACH_PORT_TYPE_RECEIVE | MACH_PORT_TYPE_PORT_SET))) {
 		mach_unlock();
 		return MACH_RCV_INVALID_NAME;
 	}
@@ -649,8 +649,8 @@ static u32 dequeue_message(struct mach_space *space, u32 name, u32 option, u32 *
 			err = MACH_RCV_PORT_CHANGED;
 			break;
 		}
-		msg = list_first_entry_or_null(&port->messages, struct mach_message, node);
-		if (msg)
+		from = port->kind == MACH_PORT_SET ? mach_set_next(port) : port;
+		if (from && !list_empty(&from->messages))
 			break;
 		if (expired) {
 			err = MACH_RCV_TIMED_OUT;
@@ -664,22 +664,31 @@ static u32 dequeue_message(struct mach_space *space, u32 name, u32 option, u32 *
 	}
 	finish_wait(&port->receivers, &wait);
 
+	if (!err)
+		msg = list_first_entry(&from->messages, struct mach_message, node);
 	if (!err && (u64)user_size(msg) + trailer > *size) {
 		err = MACH_RCV_TOO_LARGE;
 		*size = user_size(msg);
 	}
 	if (!err || (err == MACH_RCV_TOO_LARGE && !(option & MACH_RCV_LARGE))) {
 		list_del(&msg->node);
-		port->nr_messages--;
-		msg->seqno = port->seqno++;
-		msg->context = port->context;
+		from->nr_messages--;
+		msg->seqno = from->seqno++;
+		msg->context = from->context;
+		msg->name = from == port ? name : mach_port_name(space, from);
 		*ret = msg;
-		if (!port_is_full(port))
-			wake_up_interruptible(&port->senders);
+		if (from != port)
+			mach_set_rotate(port, from);
+		if (!port_is_full(from))
+			wake_up_interruptible(&from->senders);
 	}
 	/* This task may have taken the wakeup of another */
-	if (!port->dead && !list_empty(&port->messages))
-		wake_up_interruptible(&port->receivers);
+	if (port->dead)
+		from = NULL;
+	else
+		from = port->kind == MACH_PORT_SET ? mach_set_next(port) : port;
+	if (from && !list_empty(&from->messages))
+		mach_wake_receivers(from);
 	mach_unlock();
 	mach_port_put(port);
 	return err;
@@ -707,7 +716,7 @@ static u32 receive(struct mach_space *space, void __user *user, u32 option, u32 
 	header = &msg->header;
 	header->bits = (header->bits & MACH_MSGH_BITS_COMPLEX) |
 		       MACH_MSGH_BITS(msg->reply.type, msg->dest.type);
-	header->local_port = name;
+	header->local_port = msg->name;
 
 	mach_lock();
 	/* Sending it has used the right */

@@ -38,6 +38,7 @@ static inline bool mach_is_64bit(void)
 
 enum mach_port_kind {
 	MACH_PORT_QUEUE,	/* Receive right in user space, or in transit */
+	MACH_PORT_SET,		/* Receives what comes to its members */
 	/* Kernel objects. A message sent to one is a request to the kernel. */
 	MACH_PORT_TASK,
 	MACH_PORT_THREAD,
@@ -53,6 +54,8 @@ struct mach_port {
 	bool			dead;
 	/* The holder of the receive right, or the owner of the kernel object */
 	struct mach_space	*space;
+	/* For the first two kinds */
+	wait_queue_head_t	receivers;
 
 	union {
 		struct {
@@ -64,9 +67,11 @@ struct mach_port {
 			u32			seqno;
 			/* For the receiver, who gets it in trailers */
 			u64			context;
-			wait_queue_head_t	receivers;
 			wait_queue_head_t	senders;
+			struct list_head	sets;		/* struct mach_member */
 		};
+		/* The first member is the next to be received from */
+		struct list_head	members;		/* struct mach_member */
 		struct {
 			struct list_head	object;	/* In the space */
 			union {
@@ -81,6 +86,14 @@ struct mach_port {
 			};
 		};
 	};
+};
+
+/* That a port is in a set. It goes away with either of them. */
+struct mach_member {
+	struct mach_port	*port;
+	struct mach_port	*set;
+	struct list_head	in_port;
+	struct list_head	in_set;
 };
 
 /* A right outside of any space. It owns a reference on the port. */
@@ -158,6 +171,7 @@ struct mach_message {
 	kuid_t			uid, euid;
 	kgid_t			gid, egid;
 	/* From the port, when it is received */
+	u32			name;
 	u32			seqno;
 	u64			context;
 	unsigned int		nr_descriptors;
@@ -213,6 +227,15 @@ struct mach_right mach_right_take(struct mach_space *space, struct mach_entry *e
 /* These consume the right only on success */
 int mach_right_insert(struct mach_space *space, struct mach_right *right, u32 *name);
 int mach_right_insert_at(struct mach_space *space, struct mach_right *right, u32 name);
+
+void mach_wake_receivers(struct mach_port *port);
+struct mach_port *mach_set_next(struct mach_port *set);
+void mach_set_rotate(struct mach_port *set, struct mach_port *port);
+int mach_set_insert(struct mach_space *space, u32 name, u32 set_name);
+int mach_set_extract(struct mach_space *space, u32 name, u32 set_name);
+int mach_set_move(struct mach_space *space, u32 name, u32 set_name);
+int mach_set_members(struct mach_space *space, u32 set_name, u32 **names, u32 *count);
+u32 mach_port_name(struct mach_space *space, struct mach_port *port);
 
 int mach_port_allocate(struct mach_space *space, u32 right, u32 *name);
 int mach_port_destroy(struct mach_space *space, u32 name);
