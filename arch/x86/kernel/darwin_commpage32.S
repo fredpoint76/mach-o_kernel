@@ -233,6 +233,6 @@ ENTRY_AT(0x1700)
 	int	$0x80
 	ret
 
-ENTRY_AT(DARWIN_COMMPAGE32_SIZE)
+ENTRY_AT(DARWIN_COMMPAGE_SIZE)
 	.code64
 	.section .note.GNU-stack, "", @progbits

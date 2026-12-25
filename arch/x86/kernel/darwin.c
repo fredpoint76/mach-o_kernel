@@ -97,15 +97,11 @@ s64 darwin_arch_fork(void)
  */
 int darwin_arch_setup_mm(void)
 {
-#ifdef CONFIG_IA32_EMULATION
-	if (test_thread_flag(TIF_ADDR32))
-		return darwin_map_commpage32();
-#endif
-	return 0;
+	return IS_ENABLED(CONFIG_X86_64) ? darwin_map_commpage() : 0;
 }
 
 /* System calls of the common page. Returns false if this is not one of them. */
-static bool commpage_syscall32(unsigned int nr, struct pt_regs *regs)
+static bool commpage_syscall(unsigned int nr, bool abi32, struct pt_regs *regs)
 {
 	static const u64 no_args[DARWIN_MAX_ARGS];
 	u64 now;
@@ -114,11 +110,13 @@ static bool commpage_syscall32(unsigned int nr, struct pt_regs *regs)
 	case DARWIN_COMMPAGE_TIME:
 		/* The unit is what mach_timebase_info() says: nanoseconds */
 		now = ktime_get_ns();
-		regs->ax = lower_32_bits(now);
-		regs->dx = upper_32_bits(now);
+		regs->ax = abi32 ? lower_32_bits(now) : now;
+		if (abi32)
+			regs->dx = upper_32_bits(now);
 		return true;
 	case DARWIN_COMMPAGE_YIELD:
-		darwin_linux_syscall(true, DARWIN_NR32(sched_yield), no_args);
+		darwin_linux_syscall(abi32, abi32 ? DARWIN_NR32(sched_yield) :
+						    DARWIN_NR64(sched_yield), no_args);
 		return true;
 	}
 	return false;
@@ -302,12 +300,14 @@ void darwin_syscall_enter(struct pt_regs *regs)
 			regs->ax = (u32)darwin_mach_trap(-(u32)nr, regs);
 			return;
 		}
-		if (commpage_syscall32(nr, regs))
+		if (commpage_syscall(nr, true, regs))
 			return;
 		call.nr = nr & 0xffff;
 	} else {
 		unsigned int nr = regs->orig_ax;
 
+		if (commpage_syscall(nr, false, regs))
+			return;
 		if (SYSCALL_CLASS(nr) == SYSCALL_CLASS_MACH) {
 			regs->ax = darwin_mach_trap(SYSCALL_NUMBER(nr), regs);
 			return;

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * Common page of i386 Darwin processes.
+ * Common page of Darwin processes.
  *
  * XNU maps it in every process, at the end of the address space. libSystem and
  * dyld call their memory copies, atomic operations and locks in it.
@@ -31,15 +31,23 @@ struct commpage_data {
 	u32	capabilities;
 	u16	unused;
 	u16	cache_line_size;
-	u8	reserved1[40];
+	u8	reserved1[12];
+	/* Since Mac OS X 10.7, unused before */
+	u8	active_cpus;
+	u8	physical_cpus;
+	u8	logical_cpus;
+	u8	unused2;
+	u64	memory_size;
+	u8	reserved2[16];
 	/* ns_base + ((TSC - tsc_base) * scale >> 32) is mach_absolute_time() */
 	u64	tsc_base;
 	u32	scale;
 	u32	shift;		/* for processors below 1 GHz, unused */
 	u64	ns_base;
 	u32	generation;	/* 0 during an update */
-	u8	reserved2[DARWIN_COMMPAGE_DATA_SIZE - 108];
+	u8	reserved3[DARWIN_COMMPAGE_DATA_SIZE - 108];
 };
+static_assert(offsetof(struct commpage_data, active_cpus) == 0x34);
 static_assert(offsetof(struct commpage_data, tsc_base) == 0x50);
 static_assert(offsetof(struct commpage_data, generation) == 0x68);
 static_assert(sizeof(struct commpage_data) == DARWIN_COMMPAGE_DATA_SIZE);
@@ -61,15 +69,31 @@ static_assert(sizeof(struct commpage_data) == DARWIN_COMMPAGE_DATA_SIZE);
 #define UNIPROCESSOR		0x00008000
 #define NR_CPUS_SHIFT		16
 
-static struct page *commpage_pages[DARWIN_COMMPAGE32_SIZE / PAGE_SIZE + 1] __ro_after_init;
-
-static const struct vm_special_mapping commpage_mapping = {
-	.name	= "[commpage]",
-	.pages	= commpage_pages,
+struct commpage {
+	unsigned long			address;
+	/* The image is read-only once the kernel has started: a writable alias */
+	struct commpage_data		*data;
+	struct page			*pages[DARWIN_COMMPAGE_SIZE / PAGE_SIZE + 1];
+	struct vm_special_mapping	mapping;
 };
 
-/* The image is read-only once the kernel has started: this is a writable alias */
-static struct commpage_data *commpage_time __ro_after_init;
+enum { COMMPAGE64, COMMPAGE32, NR_COMMPAGES };
+
+static struct commpage commpages[NR_COMMPAGES] __ro_after_init;
+
+static void commpage_set_time(struct commpage_data *data, u64 tsc, u32 scale, u64 ns)
+{
+	u32 generation = data->generation + 1;
+
+	/* User space reads the generation before and after the rest */
+	WRITE_ONCE(data->generation, 0);
+	smp_wmb();
+	data->tsc_base = tsc;
+	data->scale = scale;
+	data->ns_base = ns;
+	smp_wmb();
+	WRITE_ONCE(data->generation, generation ?: 1);
+}
 
 /*
  * dyld and libSystem of Mac OS X 10.7 compute mach_absolute_time() by
@@ -82,7 +106,6 @@ static int commpage_update_time(struct notifier_block *nb, unsigned long was_set
 	const struct timekeeper *tk = arg;
 	const struct tk_read_base *tkr = &tk->tkr_mono;
 	u64 tsc, ns = tkr->xtime_nsec, scale = 0;
-	u32 generation = commpage_time->generation + 1;
 
 	if (tk->cs_id == CSID_X86_TSC || tk->cs_id == CSID_X86_TSC_EARLY) {
 		tsc = tkr->cycle_last;
@@ -100,13 +123,11 @@ static int commpage_update_time(struct notifier_block *nb, unsigned long was_set
 			scale = div_u64((u64)NSEC_PER_MSEC << 32, tsc_khz);
 	}
 
-	WRITE_ONCE(commpage_time->generation, 0);
-	smp_wmb();
-	commpage_time->tsc_base = tsc;
-	commpage_time->scale = min_t(u64, scale, U32_MAX);
-	commpage_time->ns_base = ktime_to_ns(tkr->base) + (ns >> tkr->shift);
-	smp_wmb();
-	WRITE_ONCE(commpage_time->generation, generation ?: 1);
+	scale = min_t(u64, scale, U32_MAX);
+	ns = ktime_to_ns(tkr->base) + (ns >> tkr->shift);
+	for (int i = 0; i < NR_COMMPAGES; i++)
+		if (commpages[i].data)
+			commpage_set_time(commpages[i].data, tsc, scale, ns);
 	return NOTIFY_OK;
 }
 
@@ -120,35 +141,38 @@ static void commpage_start_time(void)
 	pvclock_gtod_register_notifier(&commpage_time_nb);
 }
 
-int darwin_map_commpage32(void)
+int darwin_map_commpage(void)
 {
+	const struct commpage *page =
+		&commpages[test_thread_flag(TIF_ADDR32) ? COMMPAGE32 : COMMPAGE64];
 	struct mm_struct *mm = current->mm;
 	struct vm_area_struct *vma;
 
-	if (!commpage_time)
+	if (!page->data)
 		return -ENOMEM;
 	DO_ONCE_SLEEPABLE(commpage_start_time);
 
 	if (mmap_write_lock_killable(mm))
 		return -EINTR;
 
-	vma = find_vma_intersection(mm, DARWIN_COMMPAGE32,
-				    DARWIN_COMMPAGE32 + DARWIN_COMMPAGE32_SIZE);
+	vma = find_vma_intersection(mm, page->address,
+				    page->address + DARWIN_COMMPAGE_SIZE);
 	/* It may already be there, when another thread has done this */
-	if (vma && !vma_is_special_mapping(vma, &commpage_mapping))
+	if (vma && !vma_is_special_mapping(vma, &page->mapping))
 		vma = ERR_PTR(-EEXIST);
 	else if (!vma)
-		vma = _install_special_mapping(mm, DARWIN_COMMPAGE32,
-					       DARWIN_COMMPAGE32_SIZE,
+		vma = _install_special_mapping(mm, page->address,
+					       DARWIN_COMMPAGE_SIZE,
 					       VM_READ | VM_EXEC | VM_MAYREAD |
 					       VM_MAYWRITE | VM_MAYEXEC,
-					       &commpage_mapping);
+					       &page->mapping);
 
 	mmap_write_unlock(mm);
 	return PTR_ERR_OR_ZERO(vma);
 }
 
-static int __init commpage_init(void)
+static int __init commpage_setup(struct commpage *page, unsigned long address,
+				 char *image, const char *signature)
 {
 	static const struct {
 		int feature;
@@ -164,11 +188,11 @@ static int __init commpage_init(void)
 		{ X86_FEATURE_AES,	HAS_AES },
 		{ X86_FEATURE_LM,	HAS_64BIT },
 	};
-	struct commpage_data *data = (void *)darwin_commpage32_image;
+	struct commpage_data *data = (void *)image;
 	unsigned int cpus = num_present_cpus();
 	unsigned int line = cache_line_size();
 
-	strscpy(data->signature, "commpage 32-bit");
+	strscpy(data->signature, signature);
 	data->version = COMMPAGE_VERSION;
 	data->cache_line_size = line;
 
@@ -180,10 +204,29 @@ static int __init commpage_init(void)
 		if (boot_cpu_has(map[i].feature))
 			data->capabilities |= map[i].flag;
 
-	for (int i = 0; i < DARWIN_COMMPAGE32_SIZE / PAGE_SIZE; i++)
-		commpage_pages[i] = virt_to_page(darwin_commpage32_image + i * PAGE_SIZE);
+	data->active_cpus = min(cpus, 255U);
+	data->physical_cpus = min(cpus, 255U);
+	data->logical_cpus = min(cpus, 255U);
+	data->memory_size = (u64)totalram_pages() << PAGE_SHIFT;
 
-	commpage_time = vmap(commpage_pages, 1, VM_MAP, PAGE_KERNEL);
-	return commpage_time ? 0 : -ENOMEM;
+	for (int i = 0; i < DARWIN_COMMPAGE_SIZE / PAGE_SIZE; i++)
+		page->pages[i] = virt_to_page(image + i * PAGE_SIZE);
+	page->address = address;
+	page->mapping.name = "[commpage]";
+	page->mapping.pages = page->pages;
+	page->data = vmap(page->pages, 1, VM_MAP, PAGE_KERNEL);
+	return page->data ? 0 : -ENOMEM;
+}
+
+static int __init commpage_init(void)
+{
+	int ret;
+
+	ret = commpage_setup(&commpages[COMMPAGE64], DARWIN_COMMPAGE64,
+			     darwin_commpage64_image, "commpage 64-bit");
+	if (!ret && IS_ENABLED(CONFIG_IA32_EMULATION))
+		ret = commpage_setup(&commpages[COMMPAGE32], DARWIN_COMMPAGE32,
+				     darwin_commpage32_image, "commpage 32-bit");
+	return ret;
 }
 subsys_initcall(commpage_init);
