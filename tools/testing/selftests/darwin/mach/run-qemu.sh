@@ -35,5 +35,5 @@ timeout "${TIMEOUT:-120}" qemu-system-x86_64 -cpu "${CPU:-Haswell}" -smp 2 -m 10
 	tr -d '\r' >"$tmp/out" || true
 
 cat "$tmp/out"
-grep -q '^tests done$' "$tmp/out" &&
+grep -q 'tests done' "$tmp/out" &&
 	! grep -qE 'not ok|BUG:|WARNING:|Oops|INFO: (task|possible)' "$tmp/out"

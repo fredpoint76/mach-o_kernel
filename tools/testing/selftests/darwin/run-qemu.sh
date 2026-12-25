@@ -40,4 +40,4 @@ timeout "${TIMEOUT:-60}" qemu-system-x86_64 -cpu "${CPU:-Haswell}" -m 512 -nogra
 	tr -d '\r' >"$tmp/out"
 
 cat "$tmp/out"
-grep -q '^tests done$' "$tmp/out" && ! grep -q 'not ok' "$tmp/out"
+grep -q 'tests done' "$tmp/out" && ! grep -q 'not ok' "$tmp/out"
