@@ -21,7 +21,7 @@ mkdir "$tmp/root" "$tmp/root/macho"
 
 cflags="-O1 -Wall -ffreestanding -fno-stack-protector -fno-pic -no-pie -nostdlib -static"
 gcc -m32 $cflags -o "$tmp/root/abi32" "$src/darwin_abi.c" "$src/trap.S"
-gcc -m64 $cflags -o "$tmp/root/abi64" "$src/darwin_abi.c" "$src/trap.S"
+gcc -m64 -mno-red-zone $cflags -o "$tmp/root/abi64" "$src/darwin_abi.c" "$src/trap.S"
 gcc -nostdlib -static -o "$tmp/root/native" "$src/native.S"
 gcc -O1 -Wall -static -o "$tmp/root/init" "$src/init.c"
 

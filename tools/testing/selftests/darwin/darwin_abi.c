@@ -956,8 +956,13 @@ static void test_limits(void)
 	FAIL("pthread_canceled", 22, 333, 0L);
 }
 
-#if defined(__i386__)
+#ifdef __i386__
 #define COMMPAGE(offset)	(0xffff0000UL + (offset))
+#define COMMPAGE_SIGNATURE	"commpage 32-bit"
+#else
+#define COMMPAGE(offset)	(0x7fffffe00000UL + (offset))
+#define COMMPAGE_SIGNATURE	"commpage 64-bit"
+#endif
 #define ROUTINE(offset, type)	((type)COMMPAGE(offset))
 
 /* mach_absolute_time() as dyld of Mac OS X 10.7 does it */
@@ -966,13 +971,13 @@ static u64 commpage_time(void)
 	volatile u32 *generation = (u32 *)COMMPAGE(0x68);
 	volatile u64 *tsc_base = (u64 *)COMMPAGE(0x50), *ns_base = (u64 *)COMMPAGE(0x60);
 	volatile u32 *scale = (u32 *)COMMPAGE(0x58);
+	u32 start, low, high;
 	u64 tsc, ns;
-	u32 start;
 
 	do {
 		start = *generation;
-		asm volatile("lfence; rdtsc; lfence" : "=A" (tsc));
-		tsc -= *tsc_base;
+		asm volatile("lfence; rdtsc; lfence" : "=a" (low), "=d" (high));
+		tsc = ((u64)high << 32 | low) - *tsc_base;
 		ns = (tsc >> 32) * *scale + ((tsc & ~0U) * *scale >> 32) + *ns_base;
 	} while (!start || start != *generation);
 	return ns;
@@ -1003,22 +1008,14 @@ static void test_commpage_time(void)
 	check("updates of the time", *(volatile u32 *)COMMPAGE(0x68) != generation, 1);
 }
 
-/* Everything that libSystem calls there, with its register conventions */
-static void test_commpage(void)
+#ifdef __i386__
+/* Atomic operations take registers, and go through a pointer on i386 */
+static void test_commpage_atomic(void)
 {
-	static char src[70], dst[70], want[70];
-	u32 caps = *(u32 *)COMMPAGE(0x20);
-	u32 word = 5, old, pattern[4] = { 1, 2, 3, 4 };
-	u64 wide = 0x100000002ULL, before, after;
+	u64 wide = 0x100000002ULL;
+	u32 word = 5, old;
 	u8 ok;
 
-	check("signature", same((char *)COMMPAGE(0), "commpage 32-bit"), 1);
-	check("version", *(u16 *)COMMPAGE(0x1e), 11);
-	check("SSE2", caps & 4, 4);
-	check("processors", caps >> 16 & 0xff, 1);
-	check("line", *(u16 *)COMMPAGE(0x26) >= 32, 1);
-
-	/* Atomic operations go through a pointer */
 	asm volatile("call *0xffff0080; sete %1" : "=a" (old), "=q" (ok)
 		     : "a" (5), "d" (9), "c" (&word) : "memory", "cc");
 	check("cas32", ok && word == 9, 1);
@@ -1038,6 +1035,57 @@ static void test_commpage(void)
 	asm volatile("call *0xffff05f0; setc %0" : "=q" (ok)
 		     : "a" (0), "d" (&word) : "memory", "cc");
 	check("btc", ok && word == 6, 1);
+}
+#else
+static void test_commpage_atomic(void)
+{
+	u64 wide = 0x100000002ULL, amount = 1ULL << 40, rax;
+	u32 word = 5, old, count = -4;
+	u8 ok;
+
+	asm volatile("call *%4; sete %1" : "=&a" (old), "=q" (ok)
+		     : "D" (5), "S" (9), "c" (COMMPAGE(0x80)), "d" (&word) : "memory", "cc");
+	check("cas32", ok && word == 9, 1);
+	asm volatile("call *%4; sete %1" : "=&a" (old), "=q" (ok)
+		     : "D" (5), "S" (1), "c" (COMMPAGE(0x80)), "d" (&word) : "memory", "cc");
+	check("cas32 fails", !ok && old == 9 && word == 9, 1);
+	asm volatile("call *%4; sete %1" : "=&a" (rax), "=q" (ok)
+		     : "D" (wide), "S" (0x400000003ULL), "c" (COMMPAGE(0xc0)), "d" (&wide)
+		     : "memory", "cc");
+	check("cas64", ok && wide == 0x400000003ULL, 1);
+	/* Libc has the amount in EAX too, and returns the sum of both */
+	asm volatile("call *%3" : "+D" (count), "=a" (old)
+		     : "S" (&word), "c" (COMMPAGE(0x1a0)), "1" (-4) : "memory", "cc");
+	check("add32", count + old == 5 && word == 5, 1);
+	asm volatile("call *%3" : "+D" (amount), "=a" (rax)
+		     : "S" (&wide), "c" (COMMPAGE(0x1c0)), "1" (amount) : "memory", "cc");
+	check("add64", amount + rax == wide && wide == 0x10400000003ULL, 1);
+	asm volatile("call *%1; setc %0" : "=q" (ok)
+		     : "c" (COMMPAGE(0x5e0)), "D" (1), "S" (&word) : "memory", "cc");
+	check("bts", !ok && word == 7, 1);
+	asm volatile("call *%1; setc %0" : "=q" (ok)
+		     : "c" (COMMPAGE(0x5f0)), "D" (0), "S" (&word) : "memory", "cc");
+	check("btc", ok && word == 6, 1);
+}
+#endif
+
+/* Everything that libSystem calls there */
+static void test_commpage(void)
+{
+	static char src[70], dst[70], want[70];
+	u32 caps = *(u32 *)COMMPAGE(0x20);
+	u32 word, pattern[4] = { 1, 2, 3, 4 };
+	u64 before, after;
+
+	check("signature", same((char *)COMMPAGE(0), COMMPAGE_SIGNATURE), 1);
+	check("version", *(u16 *)COMMPAGE(0x1e), 11);
+	check("SSE2", caps & 4, 4);
+	check("processors", caps >> 16 & 0xff, 1);
+	check("active processors", *(u8 *)COMMPAGE(0x34), 1);
+	check("memory", *(u64 *)COMMPAGE(0x38) >> 20 > 200, 1);
+	check("line", *(u16 *)COMMPAGE(0x26) >= 32, 1);
+
+	test_commpage_atomic();
 	ROUTINE(0x180, void (*)(void))();
 
 	word = 0;
@@ -1088,7 +1136,7 @@ static void test_commpage(void)
 
 		for (int i = 0; i < 70; i++)
 			src[i] = 99;
-		asm volatile("movups %5, %%xmm0; call *%%eax"
+		asm volatile("movups %5, %%xmm0; call *%4"
 			     : "+D" (di), "+d" (dx), "=S" (si), "=c" (cx), "=a" (ax)
 			     : "m" (pattern), "4" (COMMPAGE(0x1000))
 			     : "memory", "cc");
@@ -1097,7 +1145,6 @@ static void test_commpage(void)
 		check("memset pattern", bad, 0);
 	}
 }
-#endif
 
 static void run(const char *name, long (*fn)(long nr, ...))
 {
@@ -1137,11 +1184,9 @@ static void run(const char *name, long (*fn)(long nr, ...))
 	test_time();
 	section("limits");
 	test_limits();
-#ifdef __i386__
 	section("common page");
 	test_commpage();
 	test_commpage_time();
-#endif
 	if (failures == before) {
 		put("ok ");
 		put(name);
