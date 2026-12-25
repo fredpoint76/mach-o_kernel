@@ -1298,6 +1298,115 @@ static void test_thread(void)
 	check("semaphore destroyed while waiting", thread_result, 37);
 }
 
+/*
+ * The BSD calls that use ports
+ */
+struct kevent {
+	unsigned long	ident;
+	short		filter;
+	unsigned short	flags;
+	u32		fflags;
+	long		data;
+	unsigned long	udata;
+};
+
+long thread_trap(long nr, ...);
+void thread_entry(void);
+void workq_entry(void);
+
+static volatile u32 event_port, event_name;
+
+__attribute__((used))
+void thread_c(long self, long port, long func, long arg, long stack, long flags, long sp)
+{
+	static struct msg msg;
+
+	event_name = port;
+	if (func) {
+		/* Let the first thread wait */
+		long tv[2] = { 0, 20000 };
+
+		msg.bits = MAKE_SEND;
+		msg.remote = event_port;
+		thread_trap(UNIX_NR(93), 0L, 0L, 0L, 0L, P(tv), 0L);
+		thread_trap(MACH_NR(31), P(&msg), (long)SEND_MSG, 28L, 0L, 0L, 0L, 0L);
+	}
+	/* Free the stack, give up the port, signal the semaphore */
+	thread_trap(UNIX_NR(361), self - stack - 0x1000, stack + 0x2000, port, arg);
+}
+
+/* An item is a semaphore */
+__attribute__((used))
+void workq_c(long self, long port, long stack, long item, long reuse, long zero, long sp)
+{
+	event_name = port;
+	thread_trap(MACH_NR(33), item);
+	thread_trap(UNIX_NR(368), 4L, 0L, 0L, 0L, 0L, 0L);
+}
+
+static long set_event(long kq, u32 set, int flags, struct kevent *got)
+{
+	struct kevent change = { set, -8, flags, 0, 0, 5 };
+
+	return UNIX(363, kq, P(&change), 1L, P(got), got ? 1L : 0L, 0L);
+}
+
+static void test_kevent(void)
+{
+	static const long no_time[2];
+	u32 a = new_port(), b = new_port(), done = new_semaphore(0), set;
+	struct kevent got = {};
+	long kq = UNIX(362, 0L);
+
+	RPC(task, 3204, PORT_SET);
+	set = RESULT(0);
+	insert_member(a, set);
+	insert_member(b, set);
+
+	check("watch a port", set_event(kq, a, 1, &got), 1);
+	check("watch a port, error", got.data, 45);
+	check("watch nothing", set_event(kq, 0x7777, 1, &got), 1);
+	check("watch nothing, error", got.data, 2);
+	check("watch", set_event(kq, set, 1, 0), 0);
+	check("no message", UNIX(363, kq, 0L, 0L, P(&got), 1L, P(no_time)), 0);
+	check("send", send_simple(b, MAKE_SEND, 1, 0, 0), 0);
+	check("message", UNIX(363, kq, 0L, 0L, P(&got), 1L, 0L), 1);
+	check("message ident", got.ident, set);
+	check("message data", got.data, b);
+	check("message udata", got.udata, 5);
+	check("still there", UNIX(363, kq, 0L, 0L, P(&got), 1L, P(no_time)), 1);
+	check("receive", receive(set, 0, sizeof(in), 0), 0);
+	check("no more", UNIX(363, kq, 0L, 0L, P(&got), 1L, P(no_time)), 0);
+
+	/* Threads, that can only be registered once */
+	UNIX(366, P(thread_entry), P(workq_entry), 0x1000L);
+	event_port = a;
+	check("thread", UNIX(360, 1L, (long)done, 0x10000L, 0L, 0L) != 0, 1);
+	check("message from a thread", UNIX(363, kq, 0L, 0L, P(&got), 1L, 0L), 1);
+	check("its port", got.data, a);
+	check("receive", receive(set, 0, sizeof(in), 0), 0);
+	check("thread ends", MACH(36, (long)done), 0);
+	check("port of the thread", port_type(event_name), 0);
+
+	UNIX(367, 0L);
+	event_name = 0;
+	check("item", UNIX(368, 1L, (long)done, 0L, 0L), 0);
+	check("item runs", MACH(36, (long)done), 0);
+	check("port of the item", port_type(event_name), TYPE(SEND));
+
+	check("destroy the set", RPC(task, 3205, set), 0);
+	check("destroyed set", UNIX(363, kq, 0L, 0L, P(&got), 1L, 0L), 1);
+	check("destroyed set flags", got.flags, 0x8011);
+	check("destroyed set once", UNIX(363, kq, 0L, 0L, P(&got), 1L, P(no_time)), 0);
+
+	/* Left as it is for the end of the process */
+	RPC(task, 3204, PORT_SET);
+	set_event(kq, RESULT(0), 1, 0);
+	RPC(task, 3205, a);
+	RPC(task, 3205, b);
+	RPC(task, 3205, done);
+}
+
 static u32 rand_state = 1;
 
 static u32 rand(u32 n)
@@ -1387,6 +1496,7 @@ static void run(const char *name, long (*how)(long nr, ...))
 	test_semaphores();
 	test_semwait();
 	test_thread();
+	test_kevent();
 	test_processes();
 	test_load();
 	test_random();
