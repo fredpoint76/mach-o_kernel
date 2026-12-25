@@ -121,6 +121,9 @@ s64 darwin_psynch_cvbroad(struct darwin_call *call);
 s64 darwin_psynch_cvsignal(struct darwin_call *call);
 s64 darwin_psynch_cvwait(struct darwin_call *call);
 s64 darwin_psynch_cvclrprepost(struct darwin_call *call);
+s64 darwin_psynch_rw_rdlock(struct darwin_call *call);
+s64 darwin_psynch_rw_wrlock(struct darwin_call *call);
+s64 darwin_psynch_rw_unlock(struct darwin_call *call);
 
 /* kqueue.c */
 s64 darwin_kqueue(struct darwin_call *call);
