@@ -339,6 +339,15 @@ static void test_processes(void)
 	check("signal status", status, 30);
 	FAIL("kill SIGINFO", 22, 37, CARG(pid), 29L);
 
+	/* The kernel looks for SYSENTER when it gets an invalid instruction */
+	pid = do_fork();
+	if (!pid) {
+		asm volatile("ud2");
+		do_exit(1);
+	}
+	OK("wait4", pid, 7, CARG(pid), P(&status), 0L, 0L);
+	check("invalid instruction", status & 0x7f, 4);
+
 	/* A Linux program goes back to Linux system calls */
 	pid = do_fork();
 	if (!pid) {

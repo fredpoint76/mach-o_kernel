@@ -2,6 +2,8 @@
 #ifndef _ASM_X86_DARWIN_H
 #define _ASM_X86_DARWIN_H
 
+#include <linux/types.h>
+
 #include <asm/unistd.h>
 
 /* Linux system call numbers for i386 and x86_64 callers */
@@ -21,5 +23,14 @@
 struct pt_regs;
 long darwin_ia32_syscall(const struct pt_regs *regs, unsigned int nr);
 long darwin_x64_syscall(const struct pt_regs *regs, unsigned int nr);
+
+#if defined(CONFIG_DARWIN_SYSCALLS) && defined(CONFIG_IA32_EMULATION)
+bool darwin_emulate_sysenter(struct pt_regs *regs);
+#else
+static inline bool darwin_emulate_sysenter(struct pt_regs *regs)
+{
+	return false;
+}
+#endif
 
 #endif /* _ASM_X86_DARWIN_H */

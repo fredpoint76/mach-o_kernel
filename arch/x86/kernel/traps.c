@@ -27,6 +27,7 @@
 #include <linux/uprobes.h>
 #include <linux/string.h>
 #include <linux/delay.h>
+#include <linux/entry-common.h>
 #include <linux/errno.h>
 #include <linux/kexec.h>
 #include <linux/sched.h>
@@ -47,6 +48,7 @@
 
 #include <asm/stacktrace.h>
 #include <asm/processor.h>
+#include <asm/darwin.h>
 #include <asm/debugreg.h>
 #include <asm/realmode.h>
 #include <asm/text-patching.h>
@@ -492,6 +494,11 @@ DEFINE_IDTENTRY_RAW(exc_invalid_op)
 
 	state = irqentry_enter(regs);
 	instrumentation_begin();
+	if (user_mode(regs) && unlikely(darwin_emulate_sysenter(regs))) {
+		instrumentation_end();
+		syscall_exit_to_user_mode(regs);
+		return;
+	}
 	handle_invalid_op(regs);
 	instrumentation_end();
 	irqentry_exit(regs, state);

@@ -349,7 +349,7 @@ long darwin_ia32_syscall(const struct pt_regs *regs, unsigned int nr)
  * Darwin does not go through the vDSO: it passes the return address in EDX and
  * the stack pointer in ECX. EBP is just a preserved register.
  */
-static noinstr void do_darwin_SYSENTER_32(struct pt_regs *regs)
+static void darwin_sysenter(struct pt_regs *regs)
 {
 	long nr = syscall_32_enter(regs);
 
@@ -357,9 +357,8 @@ static noinstr void do_darwin_SYSENTER_32(struct pt_regs *regs)
 	regs->sp = (u32)regs->cx;
 
 	/* The Darwin ABI bit is set, so this always handles the call itself */
-	syscall_enter_from_user_mode_randomize_stack(regs, &nr);
+	syscall_enter_from_user_mode_work(regs, &nr);
 
-	instrumentation_begin();
 	/*
 	 * System call restarting moves EIP back by two bytes, the size of
 	 * INT $0x80. Here EIP is after the five byte CALL to the function
@@ -372,10 +371,48 @@ static noinstr void do_darwin_SYSENTER_32(struct pt_regs *regs)
 		regs->ip -= 5 - 2;
 		break;
 	}
+}
+
+static noinstr void do_darwin_SYSENTER_32(struct pt_regs *regs)
+{
+	enter_from_user_mode_randomize_stack(regs);
+
+	instrumentation_begin();
+	local_irq_enable();
+	darwin_sysenter(regs);
 	instrumentation_end();
 
 	syscall_exit_to_user_mode(regs);
 }
+
+#ifdef CONFIG_IA32_EMULATION
+/*
+ * AMD processors do not have SYSENTER in long mode, even for 32-bit programs:
+ * it raises #UD. Called from there, with interrupts disabled. If this returns
+ * true, the system call is done, interrupts are enabled and the caller has to
+ * leave through syscall_exit_to_user_mode().
+ */
+bool darwin_emulate_sysenter(struct pt_regs *regs)
+{
+	u16 insn;
+
+	if (!darwin_abi_enabled() || regs->cs != __USER32_CS)
+		return false;
+
+	local_irq_enable();
+	if (get_user(insn, (u16 __user *)regs->ip) || insn != 0x340f) {
+		local_irq_disable();
+		return false;
+	}
+
+	/* Same state as after a system call instruction */
+	regs->flags &= ~X86_EFLAGS_RF;
+	regs->orig_ax = (u32)regs->ax;
+	regs->ax = -ENOSYS;
+	darwin_sysenter(regs);
+	return true;
+}
+#endif
 #endif
 
 /* Returns true to return using SYSEXIT/SYSRETL, or false to use IRET */
