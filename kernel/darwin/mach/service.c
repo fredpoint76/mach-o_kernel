@@ -331,6 +331,22 @@ static int port_insert_right(struct call *call)
 	return ret;
 }
 
+/* name, id of the notification, sync */
+static int port_request_notification(struct call *call)
+{
+	int ret;
+
+	if (call->right->port && call->right->type != MACH_MSG_TYPE_MOVE_SEND_ONCE)
+		return call->right->port == MACH_DEAD ? KERN_INVALID_CAPABILITY : MIG_BAD_ARGUMENTS;
+	call->result = (struct mach_right){ .type = MACH_MSG_TYPE_MOVE_SEND_ONCE };
+	mach_lock();
+	ret = mach_port_request_notification(call->space, call->args[0], call->args[1],
+					     call->args[2], call->right, &call->result);
+	mach_unlock();
+	call->reply = REPLY_RIGHT;
+	return ret;
+}
+
 /* Task and thread */
 
 /* Send rights that a task keeps for its children */
@@ -601,6 +617,7 @@ static const struct service services[] = {
 	{ 3208,	MACH_PORT_TASK,		NO_RIGHT,	3, .handler = port_mod_refs },
 	{ 3211,	MACH_PORT_TASK,		NO_RIGHT,	1, .handler = set_get_status },
 	{ 3212,	MACH_PORT_TASK,		NO_RIGHT,	2, .handler = set_move_member },
+	{ 3213,	MACH_PORT_TASK,		ONE_RIGHT,	3, .handler = port_request_notification },
 	{ 3214,	MACH_PORT_TASK,		ONE_RIGHT,	1, .handler = port_insert_right },
 	{ 3217,	MACH_PORT_TASK,		NO_RIGHT,	3, .handler = port_get_attributes },
 	{ 3218,	MACH_PORT_TASK,		NO_RIGHT,	3, 2, 10, port_set_attributes },

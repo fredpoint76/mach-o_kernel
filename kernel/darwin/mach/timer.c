@@ -102,6 +102,8 @@ u32 mach_timer_create(struct mach_space *space)
 	if (!err) {
 		timer->port = mach_port_find_receive(space, name, &err);
 		timer->port->timer = timer;
+		/* The timer sends to it as long as it is there */
+		timer->port->nr_send++;
 	}
 	mach_unlock();
 	if (err) {

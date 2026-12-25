@@ -65,6 +65,7 @@
 #define MACH_RCV_MSG			0x00000002
 #define MACH_RCV_LARGE			0x00000004
 #define MACH_SEND_TIMEOUT		0x00000010
+#define MACH_SEND_NOTIFY		0x00000080
 #define MACH_RCV_TIMEOUT		0x00000100
 #define MACH_RCV_TRAILER_ELEMENTS(opt)	(((opt) >> 24) & 0xf)
 
@@ -86,6 +87,8 @@
 #define MACH_PORT_TYPE_SEND_ONCE	MACH_PORT_TYPE(MACH_PORT_RIGHT_SEND_ONCE)
 #define MACH_PORT_TYPE_PORT_SET		MACH_PORT_TYPE(MACH_PORT_RIGHT_PORT_SET)
 #define MACH_PORT_TYPE_DEAD_NAME	MACH_PORT_TYPE(MACH_PORT_RIGHT_DEAD_NAME)
+/* Not a right: that a name has a request for a notification */
+#define MACH_PORT_TYPE_DNREQUEST	0x80000000
 
 #define MACH_PORT_UREFS_MAX		0xffff
 #define MACH_PORT_QLIMIT_DEFAULT	5
@@ -171,7 +174,13 @@ struct mig_ndr_record {
 	u8	reserved2;
 };
 
+/* Ids of the messages about a port, which use the send-once right given for it */
+#define MACH_NOTIFY_PORT_DELETED	65
+#define MACH_NOTIFY_SEND_POSSIBLE	66
+#define MACH_NOTIFY_PORT_DESTROYED	69
+#define MACH_NOTIFY_NO_SENDERS		70
 #define MACH_NOTIFY_SEND_ONCE		71
+#define MACH_NOTIFY_DEAD_NAME		72
 
 /* mach_port_t of task_get_special_port() */
 #define TASK_KERNEL_PORT		1

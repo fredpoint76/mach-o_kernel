@@ -739,6 +739,197 @@ static void test_semwait(void)
 	RPC(task, 3205, other);
 }
 
+/*
+ * Ask for a message to @notify. The right of the previous request, if any, is
+ * in RESULT_PORT.
+ */
+static u32 request(u32 name, u32 id, u32 sync, u32 notify)
+{
+	return RPC_RIGHT(task, 3213, MAKE_SEND_ONCE, notify, name, id, sync);
+}
+
+enum { PORT_DELETED = 65, SEND_POSSIBLE, PORT_DESTROYED = 69, NO_SENDERS, SEND_ONCE_GONE,
+       DEAD_NAME_ID };
+
+static void check_notification(const char *name, u32 port, u32 id, u32 value)
+{
+	check(name, receive(port, RCV_TIMEOUT, sizeof(in), 0), 0);
+	check(name, in.id, id);
+	check(name, in.bits, MOVE_SEND_ONCE << 8);
+	check(name, in.size, 36);
+	check(name, in.body[2], value);
+}
+
+static u32 bootstrap(void);
+
+static void test_notifications(void)
+{
+	u32 to = new_port(), port = new_port(), other = new_port(), sem, right, i;
+	struct msg msg;
+
+#define NONE(name) check(name, receive(to, RCV_TIMEOUT, sizeof(in), 0), 0x10004003)
+	/* No more senders */
+	check("no senders at once", request(port, NO_SENDERS, 0, to), 0);
+	check_notification("no senders at once", to, NO_SENDERS, 0);
+	check("no senders, later", request(port, NO_SENDERS, 1, to), 0);
+	check("no senders, no previous", RESULT_PORT, 0);
+	NONE("no senders, later");
+	RPC_RIGHT(task, 3214, MAKE_SEND, port, port);
+	RPC_RIGHT(task, 3214, MAKE_SEND, port, port);
+	RPC(task, 3206, port);
+	NONE("one sender left");
+	send_simple(port, COPY_SEND, 1, 0, 0);
+	RPC(task, 3206, port);
+	NONE("a message left");
+	receive(port, 0, sizeof(in), 0);
+	check_notification("no senders", to, NO_SENDERS, 2);
+
+	/* A right that is in a message, then in another process, counts */
+	RPC_RIGHT(task, 3214, MAKE_SEND, port, port);
+	request(port, NO_SENDERS, 0, to);
+	msg = (struct msg){ .bits = COMPLEX | MAKE_SEND, .remote = other, .id = 1,
+			    .body = { 1, port, 0, MOVE_SEND << 16 } };
+	check("send the send right", mach_msg(&msg, SEND_MSG, 40, 0, 0, 0), 0);
+	NONE("send right in a message");
+	receive(other, 0, sizeof(in), 0);
+	NONE("send right received");
+	RPC(task, 3205, other);
+	NONE("other port");
+	RPC(task, 3208, port, SEND, -1);
+	check_notification("no senders after a message", to, NO_SENDERS, 3);
+
+	/* Replacing and cancelling a request gives the right back */
+	RPC_RIGHT(task, 3214, MAKE_SEND, port, port);
+	request(port, NO_SENDERS, 0, to);
+	check("replace a request", request(port, NO_SENDERS, 0, to), 0);
+	right = RESULT_PORT;
+	check("previous request", port_type(right), TYPE(SEND_ONCE));
+	RPC(task, 3205, right);
+	receive(to, RCV_TIMEOUT, sizeof(in), 0);
+	check("previous right dropped", in.id, SEND_ONCE_GONE);
+	check("cancel a request", RPC_RIGHT(task, 3213, MAKE_SEND_ONCE, 0, port, NO_SENDERS, 0), 0);
+	right = RESULT_PORT;
+	check("cancelled request", port_type(right), TYPE(SEND_ONCE));
+	RPC(task, 3205, right);
+	receive(to, RCV_TIMEOUT, sizeof(in), 0);
+	request(port, NO_SENDERS, 0, to);
+	RPC(task, 3205, port);
+	check_notification("request of a destroyed port", to, NO_SENDERS, 4);
+	/* It never had any */
+	port = new_port();
+	request(port, NO_SENDERS, 1, to);
+	RPC(task, 3205, port);
+	receive(to, RCV_TIMEOUT, sizeof(in), 0);
+	check("request of a destroyed port, dropped", in.id, SEND_ONCE_GONE);
+
+	/* Dead names */
+	port = new_port();
+	RPC_RIGHT(task, 3214, MAKE_SEND, port, port);
+	check("dead name request", request(port, DEAD_NAME_ID, 0, to), 0);
+	check("type with a request", port_type(port), TYPE(SEND) | TYPE(RECEIVE) | 0x80000000);
+	RPC(task, 3208, port, RECEIVE, -1);
+	check_notification("dead name", to, DEAD_NAME_ID, port);
+	check("dead name type", port_type(port), TYPE(DEAD_NAME));
+	check("dead name refs", port_refs(port, DEAD_NAME), 2);
+	check("dead already", request(port, DEAD_NAME_ID, 0, to), 4);
+	receive(to, RCV_TIMEOUT, sizeof(in), 0);
+	check("dead already, right dropped", in.id, SEND_ONCE_GONE);
+	check("dead already, at once", request(port, DEAD_NAME_ID, 1, to), 0);
+	check_notification("dead already, at once", to, DEAD_NAME_ID, port);
+	check("dead name refs again", port_refs(port, DEAD_NAME), 3);
+	RPC(task, 3205, port);
+	sem = new_semaphore(0);
+	check("dead semaphore request", request(sem, DEAD_NAME_ID, 1, to), 0);
+	NONE("semaphore lives");
+	RPC_RIGHT(task, 3419, COPY_SEND, sem);
+	check_notification("dead semaphore", to, DEAD_NAME_ID, sem);
+	RPC(task, 3205, sem);
+	port = new_port();
+	request(port, DEAD_NAME_ID, 0, to);
+	RPC(task, 3205, port);
+	check_notification("name deleted", to, PORT_DELETED, port);
+
+	/* Space in the queue */
+	port = new_port();
+	RPC_RIGHT(task, 3214, MAKE_SEND, port, port);
+	check("send possible", request(port, SEND_POSSIBLE, 1, to), 0);
+	check_notification("send possible at once", to, SEND_POSSIBLE, port);
+	check("send possible, not armed", request(port, SEND_POSSIBLE, 0, to), 0);
+	check("type, not armed", port_type(port), TYPE(SEND) | TYPE(RECEIVE) | 0x80000000);
+	for (i = 0; i < 5; i++)
+		send_simple(port, COPY_SEND, i, SEND_TIMEOUT, 0);
+	receive(port, 0, sizeof(in), 0);
+	NONE("not armed");
+	send_simple(port, COPY_SEND, i, SEND_TIMEOUT, 0);
+	/* 0x80 is MACH_SEND_NOTIFY */
+	check("send that arms", send_simple(port, COPY_SEND, i, SEND_TIMEOUT | 0x80, 0), 0x10000004);
+	check("type, armed", port_type(port), TYPE(SEND) | TYPE(RECEIVE) | 0x80000000);
+	NONE("still full");
+	receive(port, 0, sizeof(in), 0);
+	check_notification("send possible", to, SEND_POSSIBLE, port);
+	send_simple(port, COPY_SEND, i, SEND_TIMEOUT, 0);
+	check("send possible, full", request(port, SEND_POSSIBLE, 1, to), 0);
+	NONE("full");
+	RPC(task, 3208, port, RECEIVE, -1);
+	check_notification("send possible, dead", to, DEAD_NAME_ID, port);
+	RPC(task, 3205, port);
+
+	/* The receive right comes back, with its messages */
+	port = new_port();
+	RPC_RIGHT(task, 3214, MAKE_SEND, port, port);
+	send_simple(port, COPY_SEND, 77, 0, 0);
+	check("port destroyed, sync", request(port, PORT_DESTROYED, 1, to), 18);
+	receive(to, 0, sizeof(in), 0);
+	check("port destroyed", request(port, PORT_DESTROYED, 0, to), 0);
+	RPC(task, 3208, port, RECEIVE, -1);
+	check("not dead", port_type(port), TYPE(SEND));
+	check("get port back", receive(to, RCV_TIMEOUT, sizeof(in), 0), 0);
+	check("port back, id", in.id, PORT_DESTROYED);
+	check("port back, size", in.size, 40);
+	check("port back, name", in.body[1], port);
+	check("port back, kind", in.body[3], MOVE_RECEIVE << 16);
+	check("port back, message", receive(port, RCV_TIMEOUT, sizeof(in), 0), 0);
+	check("port back, message id", in.id, 77);
+	/* To itself, and in a circle: this must not leak */
+	check("port destroyed, itself", request(port, PORT_DESTROYED, 0, port), 0);
+	RPC(task, 3205, port);
+	port = new_port();
+	other = new_port();
+	request(port, PORT_DESTROYED, 0, other);
+	request(other, PORT_DESTROYED, 0, port);
+	request(port, NO_SENDERS, 1, port);
+	request(port, DEAD_NAME_ID, 1, port);
+	RPC(task, 3205, port);
+	RPC(task, 3205, other);
+
+	/* When the process that has the send right ends */
+	port = new_port();
+	RPC_RIGHT(task, 3214, MAKE_SEND, port, port);
+	check("set bootstrap", RPC_RIGHT(task, 3410, MOVE_SEND, port, 4), 0);
+	request(port, NO_SENDERS, 0, to);
+	if (!do_fork()) {
+		start_task();
+		bootstrap();
+		msleep(100);
+		do_exit(0);
+	}
+	RPC_RIGHT(task, 3410, MOVE_SEND, 0, 4);
+	NONE("child has the send right");
+	wait_for(-1);
+	check("child ended", receive(to, RCV_TIMEOUT, sizeof(in), 1000), 0);
+	check("child ended, id", in.id, NO_SENDERS);
+	RPC(task, 3205, port);
+
+	check("request, bad id", request(to, 99, 0, to), 18);
+	check("request, bad name", request(0x7777, NO_SENDERS, 0, to), 15);
+	check("request, no name", request(0, NO_SENDERS, 0, to), 17);
+	check("request, null", request(0, DEAD_NAME_ID, 0, to), 4);
+	check("request, no receive right", request(task, NO_SENDERS, 0, to), 17);
+	check("request, send right to notify",
+	      RPC_RIGHT(task, 3213, COPY_SEND, task, to, NO_SENDERS, 0) == -304, 1);
+	RPC(task, 3205, to);
+}
+
 static u32 insert_member(u32 port, u32 set)
 {
 	return RPC(task, 3226, port, set);
@@ -1345,6 +1536,8 @@ void workq_c(long self, long port, long stack, long item, long reuse, long zero,
 	event_name = port;
 	thread_trap(MACH_NR(33), item);
 	thread_trap(UNIX_NR(368), 4L, 0L, 0L, 0L, 0L, 0L);
+	/* It has been idle for too long */
+	thread_trap(UNIX_NR(361), 0L, 0L, port, 0L, 0L, 0L);
 }
 
 static long set_event(long kq, u32 set, int flags, struct kevent *got)
@@ -1427,7 +1620,7 @@ static void test_random(void)
 {
 	static const u32 dispositions[] = { 0, 16, 17, 18, 19, 20, 21, 22, 255 };
 	static const u32 ids[] = { 200, 206, 1000, 3201, 3204, 3205, 3206, 3207, 3208, 3214,
-				   3211, 3212, 3217, 3218, 3226, 3227, 3228, 3229, 3403, 3404, 3409, 3410, 3414, 3418, 3419,
+				   3211, 3212, 3213, 3213, 3213, 3217, 3218, 3226, 3227, 3228, 3229, 3403, 3404, 3409, 3410, 3414, 3418, 3419,
 				   3616, VM_ALLOCATE, VM_PROTECT, VM_MAP };
 	u32 words[16], i, j, n;
 	struct msg msg;
@@ -1449,8 +1642,8 @@ static void test_random(void)
 			words[11] = task;
 			words[12] = MACH(29);
 			words[13] = new_semaphore(1);
-			words[14] = 0x80000000;
 			words[15] = 0x12345678;
+			words[14] = 65 + rand(8);
 		}
 #define DISPOSITION dispositions[rand(ARRAY_SIZE(dispositions))]
 		msg.bits = DISPOSITION | DISPOSITION << 8 | (rand(2) ? COMPLEX : 0);
@@ -1495,6 +1688,7 @@ static void run(const char *name, long (*how)(long nr, ...))
 	test_memory64();
 	test_overwrite();
 	test_host();
+	test_notifications();
 	test_port_sets();
 	test_timers();
 	test_semaphores();
