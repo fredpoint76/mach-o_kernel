@@ -385,6 +385,10 @@ static s64 darwin_ftruncate(struct darwin_call *call)
 	return ksys_ftruncate(call->args[0], call->args[1], FTRUNCATE_LFS);
 }
 
+/*
+ * XNU of the time of Mac OS X 10.4 to 10.6 returns the time in registers, which
+ * the libSystem stub stores. Later versions write it. Do both.
+ */
 static s64 darwin_gettimeofday(struct darwin_call *call)
 {
 	struct timespec64 ts;
@@ -409,7 +413,10 @@ static s64 darwin_gettimeofday(struct darwin_call *call)
 	if (call->args[1] &&
 	    copy_to_user(user_ptr(call->args[1]), &sys_tz, sizeof(sys_tz)))
 		return -EFAULT;
-	return 0;
+	if (!call->args[0])
+		return 0;
+	call->rval2 = ts.tv_nsec / NSEC_PER_USEC;
+	return ts.tv_sec;
 }
 
 static s64 darwin_sigprocmask(struct darwin_call *call)

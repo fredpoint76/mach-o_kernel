@@ -469,7 +469,7 @@ static void test_memory(void)
 
 static void test_host(void)
 {
-	u32 host = MACH(29), clock, sec, now[2] = {};
+	u32 host = MACH(29), clock, sec, time, now[2] = {};
 
 	check("host_info", RPC(host, 200, 1, 12), 0);
 	check("host_info count", RESULT(0), 12);
@@ -486,7 +486,9 @@ static void test_host(void)
 	clock = RESULT_PORT;
 	check("clock_get_time", rpc_port(clock, 1000, 0, 0, 0, 0), 0);
 	sec = RESULT(0);
-	check("gettimeofday", UNIX(116, P(now), 0L), 0);
+	/* The result is the time itself, for the stub of libSystem */
+	time = UNIX(116, P(now), 0L);
+	check("gettimeofday", time, now[0]);
 	check("clock_get_time, now", now[0] - sec <= 1, 1);
 	check("host_get_clock_service, bad", RPC(host, 206, 2), 4);
 	check("wrong port", RPC(host, 3204, 1), 4);
