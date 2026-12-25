@@ -1,0 +1,629 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * mach_msg(): send a message to a port, receive one from a port, or both.
+ *
+ * Everything is copied, out-of-line memory included. The rights in a message
+ * leave the sender when the message does.
+ */
+#include <linux/compat.h>
+#include <linux/cred.h>
+#include <linux/mm.h>
+#include <linux/mman.h>
+#include <linux/pid.h>
+#include <linux/sched/signal.h>
+#include <linux/slab.h>
+#include <linux/uaccess.h>
+
+#include "internal.h"
+
+/* @size includes the header, and is a multiple of 4 */
+struct mach_message *mach_message_alloc(u32 size, gfp_t gfp)
+{
+	struct mach_message *msg;
+
+	msg = kvzalloc(max(struct_size(msg, data, size / sizeof(u32)), sizeof(*msg)),
+		       gfp | __GFP_ACCOUNT);
+	if (!msg)
+		return NULL;
+	msg->size = size;
+	msg->header.size = size;
+	return msg;
+}
+
+void mach_message_free(struct mach_message *msg)
+{
+	unsigned int i;
+
+	for (i = 0; i < msg->nr_descriptors; i++)
+		kvfree(msg->descriptors[i].data);
+	kvfree(msg->descriptors);
+	put_pid(msg->pid);
+	kvfree(msg);
+}
+
+/* Right after the header and the number of descriptors */
+static struct mach_msg_descriptor *user_descriptors(struct mach_message *msg)
+{
+	return (void *)&msg->data[sizeof(msg->header) / sizeof(u32) + 1];
+}
+
+/* Sending */
+
+static u32 copy_in_descriptors(struct mach_message *msg)
+{
+	struct mach_descriptor *desc;
+	u32 total = 0, body, count;
+	unsigned int i;
+
+	body = msg->size - sizeof(msg->header);
+	if (body < sizeof(u32))
+		return MACH_SEND_MSG_TOO_SMALL;
+	count = msg->data[sizeof(msg->header) / sizeof(u32)];
+	if (count > (body - sizeof(u32)) / sizeof(struct mach_msg_descriptor))
+		return MACH_SEND_MSG_TOO_SMALL;
+	if (!count)
+		return 0;
+
+	msg->descriptors = kvcalloc(count, sizeof(*desc), GFP_KERNEL_ACCOUNT);
+	if (!msg->descriptors)
+		return MACH_SEND_NO_BUFFER;
+	msg->nr_descriptors = count;
+
+	for (i = 0; i < count; i++) {
+		desc = &msg->descriptors[i];
+		desc->user = user_descriptors(msg)[i];
+		switch (desc->user.type) {
+		case MACH_MSG_PORT_DESCRIPTOR:
+			break;
+		case MACH_MSG_OOL_DESCRIPTOR:
+		case MACH_MSG_OOL_VOLATILE_DESCRIPTOR:
+			if (!desc->user.size)
+				break;
+			if (desc->user.size > MACH_MSG_OOL_MAX - total)
+				return MACH_SEND_NO_BUFFER;
+			total += desc->user.size;
+			desc->data = kvmalloc(desc->user.size, GFP_KERNEL_ACCOUNT);
+			if (!desc->data)
+				return MACH_SEND_NO_BUFFER;
+			if (copy_from_user(desc->data, compat_ptr(desc->user.address),
+					   desc->user.size))
+				return MACH_SEND_INVALID_MEMORY;
+			break;
+		default:	/* Arrays of ports are not supported */
+			return MACH_SEND_INVALID_TYPE;
+		}
+	}
+	return 0;
+}
+
+static bool is_send_disposition(unsigned int disposition)
+{
+	return disposition >= MACH_MSG_TYPE_MOVE_SEND &&
+	       disposition <= MACH_MSG_TYPE_MAKE_SEND_ONCE;
+}
+
+/* Take the rights of the header. An error leaves them alone. */
+static u32 take_header_rights(struct mach_space *space, struct mach_message *msg)
+{
+	unsigned int dest_type = MACH_MSGH_BITS_REMOTE(msg->header.bits);
+	unsigned int reply_type = MACH_MSGH_BITS_LOCAL(msg->header.bits);
+	u32 dest_name = msg->header.remote_port, reply_name = msg->header.local_port;
+	struct mach_entry *dest, *reply = NULL;
+
+	if (!is_send_disposition(dest_type) ||
+	    (reply_type ? !is_send_disposition(reply_type) : reply_name != MACH_PORT_NULL))
+		return MACH_SEND_INVALID_HEADER;
+
+	/* Null and dead names are not in the space */
+	dest = mach_entry_find(space, dest_name);
+	if (!dest || !dest->port || !mach_right_can_take(dest, dest_type))
+		return MACH_SEND_INVALID_DEST;
+	if (reply_name != MACH_PORT_NULL && reply_name != MACH_PORT_DEAD) {
+		reply = mach_entry_find(space, reply_name);
+		if (!reply || !mach_right_can_take(reply, reply_type))
+			return MACH_SEND_INVALID_REPLY;
+		if (reply == dest && dest_type == MACH_MSG_TYPE_MOVE_SEND &&
+		    reply_type == MACH_MSG_TYPE_MOVE_SEND && dest->urefs < 2)
+			return MACH_SEND_INVALID_REPLY;
+		if (reply == dest && dest->type & MACH_PORT_TYPE_SEND_ONCE)
+			return MACH_SEND_INVALID_REPLY;
+	}
+
+	/* Taking the last send right of a name can remove it: do that last */
+	if (dest_type == MACH_MSG_TYPE_MOVE_SEND) {
+		if (reply)
+			msg->reply = mach_right_take(space, reply, reply_type);
+		/* The reply can have been another right of the same name */
+		msg->dest = mach_right_take(space, dest, dest_type);
+	} else {
+		msg->dest = mach_right_take(space, dest, dest_type);
+		if (reply)
+			msg->reply = mach_right_take(space, reply, reply_type);
+	}
+	if (reply_name == MACH_PORT_DEAD)
+		msg->reply = (struct mach_right){ MACH_DEAD, MACH_MSG_TYPE_MOVE_SEND };
+	return 0;
+}
+
+/* Would @port be queued, directly or not, in itself? Nothing would free it. */
+static bool is_circular(struct mach_port *port, struct mach_port *dest)
+{
+	for (; dest && dest->kind == MACH_PORT_QUEUE; dest = dest->transit)
+		if (dest == port)
+			return true;
+	return false;
+}
+
+static u32 take_body_rights(struct mach_space *space, struct mach_message *msg)
+{
+	struct mach_descriptor *desc;
+	struct mach_entry *entry;
+	unsigned int i, type;
+	u32 name;
+
+	for (i = 0; i < msg->nr_descriptors; i++) {
+		desc = &msg->descriptors[i];
+		if (desc->user.type != MACH_MSG_PORT_DESCRIPTOR)
+			continue;
+		name = desc->user.name;
+		type = desc->user.disposition;
+		if (type < MACH_MSG_TYPE_MOVE_RECEIVE || type > MACH_MSG_TYPE_MAKE_SEND_ONCE)
+			return MACH_SEND_INVALID_TYPE;
+		if (name == MACH_PORT_NULL || name == MACH_PORT_DEAD) {
+			desc->right.port = name ? MACH_DEAD : NULL;
+			desc->right.type = MACH_MSG_TYPE_MOVE_SEND;
+			continue;
+		}
+		entry = mach_entry_find(space, name);
+		if (!entry || !mach_right_can_take(entry, type))
+			return MACH_SEND_INVALID_RIGHT;
+		if (type == MACH_MSG_TYPE_MOVE_RECEIVE &&
+		    is_circular(entry->port, msg->dest.port))
+			return MACH_SEND_INVALID_RIGHT;
+		desc->right = mach_right_take(space, entry, type);
+		if (type == MACH_MSG_TYPE_MOVE_RECEIVE)
+			desc->right.port->transit = msg->dest.port;
+	}
+	return 0;
+}
+
+/* The sender asked for memory it sent to be unmapped */
+static void deallocate_sent(struct mach_message *msg)
+{
+	struct mach_descriptor *desc;
+	unsigned int i;
+
+	for (i = 0; i < msg->nr_descriptors; i++) {
+		desc = &msg->descriptors[i];
+		if (desc->data && desc->user.deallocate)
+			mach_vm_deallocate(desc->user.address, desc->user.size);
+	}
+}
+
+static u32 copy_in(struct mach_space *space, u32 __user *user, u32 size,
+		   struct mach_message **ret)
+{
+	const struct cred *cred = current_cred();
+	struct mach_message *msg;
+	u32 err;
+
+	if (size < sizeof(struct mach_msg_header) || size % sizeof(u32))
+		return MACH_SEND_MSG_TOO_SMALL;
+	if (size > MACH_MSG_SIZE_MAX)
+		return MACH_SEND_TOO_LARGE;
+	msg = mach_message_alloc(size, GFP_KERNEL);
+	if (!msg)
+		return MACH_SEND_NO_BUFFER;
+
+	err = MACH_SEND_INVALID_DATA;
+	if (copy_from_user(msg->data, user, size))
+		goto free;
+	msg->header.size = size;
+	msg->header.reserved = 0;
+	err = MACH_SEND_INVALID_HEADER;
+	if (msg->header.bits & ~MACH_MSGH_BITS_USER)
+		goto free;
+	if (msg->header.bits & MACH_MSGH_BITS_COMPLEX) {
+		err = copy_in_descriptors(msg);
+		if (err)
+			goto free;
+	}
+	msg->pid = get_pid(task_tgid(current));
+	msg->uid = cred->uid;
+	msg->euid = cred->euid;
+	msg->gid = cred->gid;
+	msg->egid = cred->egid;
+
+	mach_lock();
+	err = take_header_rights(space, msg);
+	if (err) {
+		mach_unlock();
+		goto free;
+	}
+	/* From there on, an error destroys the rights taken, as in XNU */
+	err = take_body_rights(space, msg);
+	if (err)
+		mach_message_drop(msg);
+	mach_unlock();
+	if (err)
+		return err;
+	deallocate_sent(msg);
+	*ret = msg;
+	return 0;
+free:
+	mach_message_free(msg);
+	return err;
+}
+
+/* Whatever the limit is: for the kernel, and for send-once rights */
+void mach_message_queue(struct mach_message *msg)
+{
+	struct mach_port *port = msg->dest.port;
+
+	mach_assert_locked();
+	if (port->dead) {
+		mach_message_drop(msg);
+		return;
+	}
+	list_add_tail(&msg->node, &port->messages);
+	port->nr_messages++;
+	wake_up_interruptible(&port->receivers);
+}
+
+static bool port_is_full(const struct mach_port *port)
+{
+	return port->nr_messages >= MACH_PORT_QLIMIT_DEFAULT;
+}
+
+/*
+ * Sleep between two looks at a port, without the lock. Returns true if the
+ * deadline is over.
+ */
+static bool sleep_unlocked(ktime_t *deadline)
+{
+	bool expired;
+
+	mach_unlock_to_sleep();
+	expired = !schedule_hrtimeout_range(deadline, 0, HRTIMER_MODE_ABS);
+	mach_lock();
+	return expired;
+}
+
+/* A message sent on a dead port is lost, which is not an error */
+static u32 queue_message(struct mach_message *msg, ktime_t *deadline)
+{
+	struct mach_port *port = msg->dest.port;
+	bool expired = false;
+	DEFINE_WAIT(wait);
+	u32 err = 0;
+
+	mach_lock();
+	/* Once queued, the message can go away, and the right in it */
+	mach_port_get(port);
+	if (msg->dest.type == MACH_MSG_TYPE_MOVE_SEND) {
+		for (;;) {
+			prepare_to_wait_exclusive(&port->senders, &wait, MACH_WAIT_STATE);
+			if (port->dead || !port_is_full(port))
+				break;
+			if (expired) {
+				err = MACH_SEND_TIMED_OUT;
+				break;
+			}
+			if (signal_pending(current)) {
+				err = MACH_SEND_INTERRUPTED;
+				break;
+			}
+			expired = sleep_unlocked(deadline);
+		}
+		finish_wait(&port->senders, &wait);
+	}
+	if (!err)
+		mach_message_queue(msg);
+	/* This task may have taken the wakeup of another */
+	if (!port_is_full(port))
+		wake_up_interruptible(&port->senders);
+	mach_unlock();
+	mach_port_put(port);
+	return err;
+}
+
+/* Receiving */
+
+/* Give the rights of a message to the receiver: names replace them */
+static u32 insert_rights(struct mach_space *space, struct mach_message *msg)
+{
+	struct mach_descriptor *desc;
+	u32 err = 0, name;
+	unsigned int i;
+
+	for (i = 0; i < msg->nr_descriptors; i++) {
+		desc = &msg->descriptors[i];
+		if (desc->user.type != MACH_MSG_PORT_DESCRIPTOR)
+			continue;
+		desc->user.disposition = desc->right.type;
+		if (mach_right_insert(space, &desc->right, &name)) {
+			mach_right_drop(&desc->right);
+			name = MACH_PORT_NULL;
+			err = MACH_RCV_BODY_ERROR | MACH_MSG_IPC_SPACE;
+		}
+		desc->user.name = name;
+	}
+	return err;
+}
+
+static u32 map_out_of_line(struct mach_message *msg)
+{
+	struct mach_descriptor *desc;
+	unsigned long address;
+	unsigned int i;
+	u32 err = 0;
+
+	for (i = 0; i < msg->nr_descriptors; i++) {
+		desc = &msg->descriptors[i];
+		if (desc->user.type == MACH_MSG_PORT_DESCRIPTOR)
+			continue;
+		address = 0;
+		if (desc->data) {
+			address = vm_mmap(NULL, 0, desc->user.size, PROT_READ | PROT_WRITE,
+					  MAP_PRIVATE | MAP_ANONYMOUS, 0);
+			if (IS_ERR_VALUE(address)) {
+				address = 0;
+			} else if (copy_to_user((void __user *)address, desc->data,
+						desc->user.size)) {
+				vm_munmap(address, desc->user.size);
+				address = 0;
+			}
+			if (!address) {
+				desc->user.size = 0;
+				err = MACH_RCV_BODY_ERROR | MACH_MSG_VM_SPACE;
+			}
+		}
+		desc->user.address = address;
+	}
+	return err;
+}
+
+/* How much of the trailer the receiver asks for, 0 if this is not valid */
+static u32 trailer_size(u32 option)
+{
+	switch (MACH_RCV_TRAILER_ELEMENTS(option)) {
+	case 0:
+		return offsetof(struct mach_msg_trailer, seqno);
+	case 1:
+		return offsetof(struct mach_msg_trailer, sender);
+	case 2:
+		return offsetof(struct mach_msg_trailer, audit);
+	case 3:
+		return offsetof(struct mach_msg_trailer, context);
+	case 4:
+		return sizeof(struct mach_msg_trailer);
+	}
+	return 0;
+}
+
+static void fill_trailer(struct mach_msg_trailer *trailer, const struct mach_message *msg,
+			 u32 seqno, u32 size)
+{
+	struct user_namespace *ns = current_user_ns();
+
+	*trailer = (struct mach_msg_trailer){ .size = size, .seqno = seqno };
+	if (!msg->pid) {
+		/* The security token of the kernel */
+		trailer->sender[1] = 1;
+		return;
+	}
+	trailer->sender[0] = from_kuid_munged(ns, msg->euid);
+	trailer->sender[1] = from_kgid_munged(ns, msg->egid);
+	/* There is no audit user id nor session: -1 and 0 */
+	trailer->audit[0] = -1;
+	trailer->audit[1] = trailer->sender[0];
+	trailer->audit[2] = trailer->sender[1];
+	trailer->audit[3] = from_kuid_munged(ns, msg->uid);
+	trailer->audit[4] = from_kgid_munged(ns, msg->gid);
+	trailer->audit[5] = pid_vnr(msg->pid);
+}
+
+static u32 copy_out(struct mach_message *msg, u32 __user *user,
+		    const struct mach_msg_trailer *trailer)
+{
+	unsigned int i;
+
+	for (i = 0; i < msg->nr_descriptors; i++)
+		user_descriptors(msg)[i] = msg->descriptors[i].user;
+	if (copy_to_user(user, msg->data, msg->size) ||
+	    (trailer && copy_to_user((void __user *)user + msg->size, trailer, trailer->size)))
+		return MACH_RCV_INVALID_DATA;
+	return 0;
+}
+
+/*
+ * A message that could not be sent goes back to its sender, who can send it
+ * again: the rights and the memory in it may have new names and addresses.
+ */
+static void return_message(struct mach_space *space, struct mach_message *msg,
+			   u32 __user *user)
+{
+	struct mach_msg_header *header = &msg->header;
+
+	mach_lock();
+	header->bits = (header->bits & MACH_MSGH_BITS_COMPLEX) |
+		       MACH_MSGH_BITS(msg->dest.type, msg->reply.type);
+	if (mach_right_insert(space, &msg->dest, &header->remote_port))
+		header->remote_port = MACH_PORT_NULL;
+	if (mach_right_insert(space, &msg->reply, &header->local_port))
+		header->local_port = MACH_PORT_NULL;
+	insert_rights(space, msg);
+	mach_right_drop(&msg->dest);
+	mach_right_drop(&msg->reply);
+	mach_unlock();
+
+	map_out_of_line(msg);
+	copy_out(msg, user, NULL);
+	mach_message_free(msg);
+}
+
+static u32 send(struct mach_space *space, u32 __user *user, u32 size, ktime_t *deadline)
+{
+	struct mach_message *msg;
+	u32 err;
+
+	err = copy_in(space, user, size, &msg);
+	if (err)
+		return err;
+	if (msg->dest.port->kind != MACH_PORT_QUEUE) {
+		mach_service(space, msg);
+		return 0;
+	}
+	err = queue_message(msg, deadline);
+	if (err)
+		return_message(space, msg, user);
+	return err;
+}
+
+/* Wait for a message that fits. If it does not, *@size gets the size it needs. */
+static u32 dequeue_message(struct mach_space *space, u32 name, u32 option, u32 *size,
+			   u32 trailer, ktime_t *deadline, struct mach_message **ret,
+			   u32 *seqno)
+{
+	struct mach_message *msg;
+	struct mach_entry *entry;
+	struct mach_port *port;
+	bool expired = false;
+	DEFINE_WAIT(wait);
+	u32 err = 0;
+
+	mach_lock();
+	entry = mach_entry_find(space, name);
+	if (!entry || !(entry->type & MACH_PORT_TYPE_RECEIVE)) {
+		mach_unlock();
+		return MACH_RCV_INVALID_NAME;
+	}
+	port = mach_port_get(entry->port);
+
+	for (;;) {
+		prepare_to_wait_exclusive(&port->receivers, &wait, MACH_WAIT_STATE);
+		if (port->dead) {
+			err = MACH_RCV_PORT_DIED;
+			break;
+		}
+		if (port->space != space) {
+			err = MACH_RCV_PORT_CHANGED;
+			break;
+		}
+		msg = list_first_entry_or_null(&port->messages, struct mach_message, node);
+		if (msg)
+			break;
+		if (expired) {
+			err = MACH_RCV_TIMED_OUT;
+			break;
+		}
+		if (signal_pending(current)) {
+			err = MACH_RCV_INTERRUPTED;
+			break;
+		}
+		expired = sleep_unlocked(deadline);
+	}
+	finish_wait(&port->receivers, &wait);
+
+	if (!err && (u64)msg->size + trailer > *size) {
+		err = MACH_RCV_TOO_LARGE;
+		*size = msg->size;
+	}
+	if (!err || (err == MACH_RCV_TOO_LARGE && !(option & MACH_RCV_LARGE))) {
+		list_del(&msg->node);
+		port->nr_messages--;
+		*seqno = port->seqno++;
+		*ret = msg;
+		if (!port_is_full(port))
+			wake_up_interruptible(&port->senders);
+	}
+	/* This task may have taken the wakeup of another */
+	if (!port->dead && !list_empty(&port->messages))
+		wake_up_interruptible(&port->receivers);
+	mach_unlock();
+	mach_port_put(port);
+	return err;
+}
+
+static u32 receive(struct mach_space *space, u32 __user *user, u32 option, u32 size,
+		   u32 name, ktime_t *deadline)
+{
+	struct mach_message *msg = NULL;
+	struct mach_msg_trailer trailer;
+	struct mach_msg_header *header;
+	u32 err, err2, trailer_len = trailer_size(option), needed = size, seqno;
+
+	if (!trailer_len)
+		return MACH_RCV_INVALID_TRAILER;
+	err = dequeue_message(space, name, option, &needed, trailer_len, deadline, &msg, &seqno);
+	if (!msg) {
+		/* The message is still there, for a second try with more space */
+		if (err == MACH_RCV_TOO_LARGE &&
+		    put_user(needed, &user[offsetof(struct mach_msg_header, size) / sizeof(u32)]))
+			return MACH_RCV_INVALID_DATA;
+		return err;
+	}
+
+	header = &msg->header;
+	header->bits = (header->bits & MACH_MSGH_BITS_COMPLEX) |
+		       MACH_MSGH_BITS(msg->reply.type, msg->dest.type);
+	header->local_port = name;
+
+	mach_lock();
+	/* Sending it has used the right */
+	mach_port_put(msg->dest.port);
+	msg->dest = (struct mach_right){};
+	if (err) {
+		/* Only the header is left, if it fits at all */
+		if (size < sizeof(*header) + trailer_len) {
+			mach_message_drop(msg);
+			mach_unlock();
+			return err;
+		}
+		for (unsigned int i = 0; i < msg->nr_descriptors; i++) {
+			mach_right_drop(&msg->descriptors[i].right);
+			kvfree(msg->descriptors[i].data);
+		}
+		msg->nr_descriptors = 0;
+		msg->size = header->size = sizeof(*header);
+		header->bits &= ~MACH_MSGH_BITS_COMPLEX;
+	}
+	if (mach_right_insert(space, &msg->reply, &header->remote_port)) {
+		mach_right_drop(&msg->reply);
+		header->remote_port = MACH_PORT_NULL;
+		err = err ?: MACH_RCV_BODY_ERROR | MACH_MSG_IPC_SPACE;
+	}
+	err2 = insert_rights(space, msg);
+	err = err ?: err2;
+	mach_unlock();
+
+	err2 = map_out_of_line(msg);
+	err = err ?: err2;
+	fill_trailer(&trailer, msg, seqno, trailer_len);
+	if (copy_out(msg, user, &trailer))
+		err = MACH_RCV_INVALID_DATA;
+	mach_message_free(msg);
+	return err;
+}
+
+u32 mach_msg(struct mach_space *space, u32 __user *send_msg, u32 option, u32 send_size,
+	     u32 rcv_size, u32 rcv_name, u32 timeout, u32 __user *rcv_msg)
+{
+	ktime_t deadline;
+	u32 err;
+
+	/* The time given is for each part */
+	if (option & MACH_SEND_MSG) {
+		deadline = ktime_add_ms(ktime_get(), timeout);
+		err = send(space, send_msg, send_size,
+			   option & MACH_SEND_TIMEOUT ? &deadline : NULL);
+		if (err)
+			return err;
+	}
+	if (option & MACH_RCV_MSG) {
+		deadline = ktime_add_ms(ktime_get(), timeout);
+		return receive(space, rcv_msg, option, rcv_size, rcv_name,
+			       option & MACH_RCV_TIMEOUT ? &deadline : NULL);
+	}
+	return MACH_MSG_SUCCESS;
+}

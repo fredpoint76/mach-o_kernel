@@ -1,0 +1,717 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Ports, rights on them, and the names that processes give to these rights.
+ */
+#include <linux/hashtable.h>
+#include <linux/mutex.h>
+#include <linux/pid.h>
+#include <linux/rbtree.h>
+#include <linux/sched/signal.h>
+#include <linux/slab.h>
+
+#include "internal.h"
+
+/* As XNU, never give out small names: some programs take these as errors */
+#define FIRST_NAME	0x103
+#define NAME_STEP	4
+
+static DEFINE_MUTEX(mutex);
+/* Messages to free, whose rights are still to be dropped */
+static LIST_HEAD(dropped);
+static DEFINE_HASHTABLE(spaces, 8);
+
+struct mach_port *mach_host_port;
+struct mach_port *mach_clock_ports[2];
+
+void mach_lock(void)
+{
+	mutex_lock(&mutex);
+}
+
+static void free_dropped(void)
+{
+	struct mach_message *msg;
+	unsigned int i;
+
+	/* Dropping a receive right can add to the list */
+	while ((msg = list_first_entry_or_null(&dropped, struct mach_message, node))) {
+		list_del(&msg->node);
+		mach_right_drop(&msg->dest);
+		mach_right_drop(&msg->reply);
+		for (i = 0; i < msg->nr_descriptors; i++)
+			mach_right_drop(&msg->descriptors[i].right);
+		mach_message_free(msg);
+		cond_resched();
+	}
+}
+
+void mach_unlock(void)
+{
+	free_dropped();
+	mutex_unlock(&mutex);
+}
+
+void mach_unlock_to_sleep(void)
+{
+	WARN_ON_ONCE(!list_empty(&dropped));
+	mutex_unlock(&mutex);
+}
+
+void mach_assert_locked(void)
+{
+	lockdep_assert_held(&mutex);
+}
+
+void mach_message_drop(struct mach_message *msg)
+{
+	mach_assert_locked();
+	list_add_tail(&msg->node, &dropped);
+}
+
+/* Ports */
+
+struct mach_port *mach_port_alloc(enum mach_port_kind kind)
+{
+	struct mach_port *port = kzalloc_obj(*port, GFP_KERNEL_ACCOUNT);
+
+	if (!port)
+		return NULL;
+	refcount_set(&port->refs, 1);
+	port->kind = kind;
+	if (kind == MACH_PORT_QUEUE) {
+		INIT_LIST_HEAD(&port->messages);
+		init_waitqueue_head(&port->receivers);
+		init_waitqueue_head(&port->senders);
+	} else {
+		INIT_LIST_HEAD(&port->object);
+	}
+	return port;
+}
+
+struct mach_port *mach_port_get(struct mach_port *port)
+{
+	refcount_inc(&port->refs);
+	return port;
+}
+
+void mach_port_put(struct mach_port *port)
+{
+	if (!refcount_dec_and_test(&port->refs))
+		return;
+	/* The receive right owns a reference: it went away, and the messages too */
+	if (port->kind == MACH_PORT_QUEUE)
+		WARN_ON_ONCE(!list_empty(&port->messages));
+	if (port->kind == MACH_PORT_THREAD)
+		put_pid(port->thread);
+	kfree(port);
+}
+
+/* All send rights become dead names, when somebody looks at them */
+static void port_kill(struct mach_port *port)
+{
+	mach_assert_locked();
+	if (port->dead)
+		return;
+	port->dead = true;
+	port->space = NULL;
+	if (port->kind == MACH_PORT_QUEUE) {
+		port->transit = NULL;
+		port->nr_messages = 0;
+		list_splice_tail_init(&port->messages, &dropped);
+		wake_up_all(&port->receivers);
+		wake_up_all(&port->senders);
+	} else if (port->kind == MACH_PORT_SEMAPHORE) {
+		mach_semaphore_terminate(port);
+	}
+}
+
+/* Rights */
+
+struct mach_right mach_make_send(struct mach_port *port)
+{
+	return (struct mach_right){ mach_port_get(port), MACH_MSG_TYPE_MOVE_SEND };
+}
+
+/*
+ * Whoever waits for the answer to a request would wait forever if the
+ * send-once right for it is dropped: a message says so.
+ */
+static void notify_send_once(struct mach_right *right)
+{
+	struct mach_message *msg;
+
+	msg = mach_message_alloc(sizeof(struct mach_msg_header), GFP_KERNEL | __GFP_NOFAIL);
+	msg->header.id = MACH_NOTIFY_SEND_ONCE;
+	msg->dest = *right;
+	mach_message_queue(msg);
+}
+
+void mach_right_drop(struct mach_right *right)
+{
+	struct mach_right old = *right;
+
+	mach_assert_locked();
+	*right = (struct mach_right){};
+	if (!mach_right_valid(&old))
+		return;
+	if (old.type == MACH_MSG_TYPE_MOVE_SEND_ONCE && !old.port->dead &&
+	    old.port->kind == MACH_PORT_QUEUE) {
+		notify_send_once(&old);
+		return;
+	}
+	if (old.type == MACH_MSG_TYPE_MOVE_RECEIVE)
+		port_kill(old.port);
+	mach_port_put(old.port);
+}
+
+/* Names */
+
+static int entry_cmp(const struct mach_port *port, const struct mach_entry *entry)
+{
+	return port < entry->port ? -1 : port > entry->port;
+}
+
+static int entry_find_cmp(const void *key, const struct rb_node *node)
+{
+	return entry_cmp(key, rb_entry(node, struct mach_entry, node));
+}
+
+static bool entry_less(struct rb_node *a, const struct rb_node *b)
+{
+	return entry_cmp(rb_entry(a, struct mach_entry, node)->port,
+			 rb_entry(b, struct mach_entry, node)) < 0;
+}
+
+static bool entry_in_tree(const struct mach_entry *entry)
+{
+	return entry->type & (MACH_PORT_TYPE_SEND | MACH_PORT_TYPE_RECEIVE);
+}
+
+/* The name for send and receive rights on a port */
+static struct mach_entry *entry_by_port(struct mach_space *space, struct mach_port *port)
+{
+	return rb_entry_safe(rb_find(port, &space->by_port, entry_find_cmp),
+			     struct mach_entry, node);
+}
+
+/* Takes over the reference on the port */
+static int entry_add(struct mach_space *space, u32 name, struct mach_port *port,
+		     u32 type, struct mach_entry **ret)
+{
+	struct mach_entry *entry;
+	int err;
+
+	if (space->nr_names >= MACH_SPACE_MAX)
+		return KERN_NO_SPACE;
+	entry = kzalloc_obj(*entry, GFP_KERNEL_ACCOUNT);
+	if (!entry)
+		return KERN_RESOURCE_SHORTAGE;
+	entry->name = name;
+	entry->port = port;
+	entry->type = type;
+	err = xa_insert(&space->names, name, entry, GFP_KERNEL_ACCOUNT);
+	if (err) {
+		kfree(entry);
+		return err == -EBUSY ? KERN_NAME_EXISTS : KERN_RESOURCE_SHORTAGE;
+	}
+	if (entry_in_tree(entry))
+		rb_add(&entry->node, &space->by_port, entry_less);
+	space->nr_names++;
+	*ret = entry;
+	return KERN_SUCCESS;
+}
+
+/* A name is not used again soon, so that using a stale one is an error */
+static u32 unused_name(struct mach_space *space)
+{
+	u32 name = space->last_name;
+
+	do {
+		name += NAME_STEP;
+		if (name < FIRST_NAME || name == MACH_PORT_DEAD)
+			name = FIRST_NAME;
+	} while (xa_load(&space->names, name));
+	space->last_name = name;
+	return name;
+}
+
+static void entry_remove(struct mach_space *space, struct mach_entry *entry)
+{
+	xa_erase(&space->names, entry->name);
+	if (entry_in_tree(entry))
+		rb_erase(&entry->node, &space->by_port);
+	space->nr_names--;
+	if (entry->port)
+		mach_port_put(entry->port);
+	kfree(entry);
+}
+
+static void entry_set_dead(struct mach_space *space, struct mach_entry *entry)
+{
+	if (entry_in_tree(entry))
+		rb_erase(&entry->node, &space->by_port);
+	mach_port_put(entry->port);
+	entry->port = NULL;
+	entry->type = MACH_PORT_TYPE_DEAD_NAME;
+}
+
+struct mach_entry *mach_entry_find(struct mach_space *space, u32 name)
+{
+	struct mach_entry *entry = xa_load(&space->names, name);
+
+	mach_assert_locked();
+	if (entry && entry->port && entry->port->dead)
+		entry_set_dead(space, entry);
+	return entry;
+}
+
+/* Can a right be made out of the ones of a name? */
+bool mach_right_can_take(const struct mach_entry *entry, unsigned int disposition)
+{
+	switch (disposition) {
+	case MACH_MSG_TYPE_MOVE_RECEIVE:
+	case MACH_MSG_TYPE_MAKE_SEND:
+	case MACH_MSG_TYPE_MAKE_SEND_ONCE:
+		return entry->type & MACH_PORT_TYPE_RECEIVE;
+	case MACH_MSG_TYPE_MOVE_SEND:
+	case MACH_MSG_TYPE_COPY_SEND:
+		return entry->type & (MACH_PORT_TYPE_SEND | MACH_PORT_TYPE_DEAD_NAME);
+	case MACH_MSG_TYPE_MOVE_SEND_ONCE:
+		return entry->type & (MACH_PORT_TYPE_SEND_ONCE | MACH_PORT_TYPE_DEAD_NAME);
+	}
+	return false;
+}
+
+static void put_send(struct mach_space *space, struct mach_entry *entry, u32 count)
+{
+	entry->urefs -= count;
+	if (entry->urefs)
+		return;
+	if (entry->type & MACH_PORT_TYPE_RECEIVE)
+		entry->type &= ~MACH_PORT_TYPE_SEND;
+	else
+		entry_remove(space, entry);
+}
+
+struct mach_right mach_right_take(struct mach_space *space, struct mach_entry *entry,
+				  unsigned int disposition)
+{
+	struct mach_right right = { MACH_DEAD, disposition };
+
+	if (entry->port)
+		right.port = mach_port_get(entry->port);
+
+	switch (disposition) {
+	case MACH_MSG_TYPE_MOVE_RECEIVE:
+		right.port->space = NULL;
+		wake_up_all(&right.port->receivers);
+		if (entry->type & MACH_PORT_TYPE_SEND)
+			entry->type &= ~MACH_PORT_TYPE_RECEIVE;
+		else
+			entry_remove(space, entry);
+		break;
+	case MACH_MSG_TYPE_MAKE_SEND_ONCE:
+		right.type = MACH_MSG_TYPE_MOVE_SEND_ONCE;
+		break;
+	case MACH_MSG_TYPE_MAKE_SEND:
+	case MACH_MSG_TYPE_COPY_SEND:
+		right.type = MACH_MSG_TYPE_MOVE_SEND;
+		break;
+	case MACH_MSG_TYPE_MOVE_SEND:
+	case MACH_MSG_TYPE_MOVE_SEND_ONCE:
+		if (entry->type & MACH_PORT_TYPE_SEND_ONCE)
+			entry_remove(space, entry);
+		else
+			put_send(space, entry, 1);
+		break;
+	}
+	return right;
+}
+
+/* Add a right to a name that already stands for its port */
+static void entry_merge(struct mach_space *space, struct mach_entry *entry,
+			struct mach_right *right)
+{
+	if (right->type == MACH_MSG_TYPE_MOVE_RECEIVE) {
+		entry->type |= MACH_PORT_TYPE_RECEIVE;
+		right->port->space = space;
+		right->port->transit = NULL;
+	} else {
+		entry->type |= MACH_PORT_TYPE_SEND;
+		/* Counting stops there, as in XNU */
+		if (entry->urefs < MACH_PORT_UREFS_MAX - 1)
+			entry->urefs++;
+	}
+}
+
+/* @name is MACH_PORT_NULL to get any name */
+static int right_insert(struct mach_space *space, struct mach_right *right, u32 name,
+			u32 *ret_name)
+{
+	struct mach_entry *entry = NULL;
+	u32 type;
+	int ret;
+
+	mach_assert_locked();
+	switch (right->type) {
+	case MACH_MSG_TYPE_MOVE_RECEIVE:
+		type = MACH_PORT_TYPE_RECEIVE;
+		break;
+	case MACH_MSG_TYPE_MOVE_SEND:
+		type = MACH_PORT_TYPE_SEND;
+		break;
+	default:
+		type = MACH_PORT_TYPE_SEND_ONCE;
+		break;
+	}
+
+	if (type != MACH_PORT_TYPE_SEND_ONCE)
+		entry = entry_by_port(space, right->port);
+	if (entry) {
+		if (name && name != entry->name)
+			return KERN_RIGHT_EXISTS;
+		/* The name has a reference already */
+		mach_port_put(right->port);
+	} else {
+		ret = entry_add(space, name ?: unused_name(space), right->port, type, &entry);
+		if (ret)
+			return ret;
+	}
+	if (type == MACH_PORT_TYPE_SEND_ONCE)
+		entry->urefs = 1;
+	else
+		entry_merge(space, entry, right);
+	*ret_name = entry->name;
+	*right = (struct mach_right){};
+	return KERN_SUCCESS;
+}
+
+int mach_right_insert(struct mach_space *space, struct mach_right *right, u32 *name)
+{
+	if (!right->port) {
+		*name = MACH_PORT_NULL;
+		return KERN_SUCCESS;
+	}
+	if (IS_ERR(right->port) || right->port->dead) {
+		mach_right_drop(right);
+		*name = MACH_PORT_DEAD;
+		return KERN_SUCCESS;
+	}
+	return right_insert(space, right, MACH_PORT_NULL, name);
+}
+
+int mach_right_insert_at(struct mach_space *space, struct mach_right *right, u32 name)
+{
+	if (name == MACH_PORT_NULL || name == MACH_PORT_DEAD)
+		return KERN_INVALID_VALUE;
+	if (!mach_right_valid(right) || right->port->dead)
+		return KERN_INVALID_CAPABILITY;
+	/* So that a dead name is seen as such */
+	mach_entry_find(space, name);
+	return right_insert(space, right, name, &name);
+}
+
+/* Operations on names. Null and dead names are never in a space. */
+
+int mach_port_allocate(struct mach_space *space, u32 right, u32 *name)
+{
+	struct mach_right receive = { .type = MACH_MSG_TYPE_MOVE_RECEIVE };
+	struct mach_entry *entry;
+	int ret;
+
+	switch (right) {
+	case MACH_PORT_RIGHT_RECEIVE:
+		receive.port = mach_port_alloc(MACH_PORT_QUEUE);
+		if (!receive.port)
+			return KERN_RESOURCE_SHORTAGE;
+		ret = mach_right_insert(space, &receive, name);
+		mach_right_drop(&receive);
+		return ret;
+	case MACH_PORT_RIGHT_DEAD_NAME:
+		*name = unused_name(space);
+		ret = entry_add(space, *name, NULL, MACH_PORT_TYPE_DEAD_NAME, &entry);
+		if (!ret)
+			entry->urefs = 1;
+		return ret;
+	case MACH_PORT_RIGHT_PORT_SET:
+		return KERN_NOT_SUPPORTED;
+	default:
+		return KERN_INVALID_VALUE;
+	}
+}
+
+/* Forget a name, whatever its rights are */
+static void entry_destroy(struct mach_space *space, struct mach_entry *entry)
+{
+	struct mach_right right = {};
+
+	if (entry->type & MACH_PORT_TYPE_RECEIVE)
+		right.type = MACH_MSG_TYPE_MOVE_RECEIVE;
+	else if (entry->type & MACH_PORT_TYPE_SEND_ONCE)
+		right.type = MACH_MSG_TYPE_MOVE_SEND_ONCE;
+	if (right.type)
+		right.port = mach_port_get(entry->port);
+	entry_remove(space, entry);
+	mach_right_drop(&right);
+}
+
+int mach_port_destroy(struct mach_space *space, u32 name)
+{
+	struct mach_entry *entry;
+
+	if (name == MACH_PORT_NULL || name == MACH_PORT_DEAD)
+		return KERN_SUCCESS;
+	entry = mach_entry_find(space, name);
+	if (!entry)
+		return KERN_INVALID_NAME;
+	entry_destroy(space, entry);
+	return KERN_SUCCESS;
+}
+
+int mach_port_deallocate(struct mach_space *space, u32 name)
+{
+	struct mach_entry *entry;
+
+	if (name == MACH_PORT_NULL || name == MACH_PORT_DEAD)
+		return KERN_SUCCESS;
+	entry = mach_entry_find(space, name);
+	if (!entry)
+		return KERN_INVALID_NAME;
+	if (entry->type & (MACH_PORT_TYPE_SEND | MACH_PORT_TYPE_DEAD_NAME))
+		put_send(space, entry, 1);
+	else if (entry->type & MACH_PORT_TYPE_SEND_ONCE)
+		entry_destroy(space, entry);
+	else
+		return KERN_INVALID_RIGHT;
+	return KERN_SUCCESS;
+}
+
+int mach_port_type(struct mach_space *space, u32 name, u32 *type)
+{
+	struct mach_entry *entry;
+
+	if (name == MACH_PORT_DEAD) {
+		*type = MACH_PORT_TYPE_DEAD_NAME;
+		return KERN_SUCCESS;
+	}
+	entry = mach_entry_find(space, name);
+	if (!entry)
+		return KERN_INVALID_NAME;
+	*type = entry->type;
+	return KERN_SUCCESS;
+}
+
+int mach_port_get_refs(struct mach_space *space, u32 name, u32 right, u32 *refs)
+{
+	struct mach_entry *entry;
+
+	if (right >= MACH_PORT_RIGHT_NUMBER)
+		return KERN_INVALID_VALUE;
+	if (name == MACH_PORT_NULL || name == MACH_PORT_DEAD) {
+		if (right != MACH_PORT_RIGHT_SEND && right != MACH_PORT_RIGHT_SEND_ONCE)
+			return KERN_INVALID_NAME;
+		*refs = 1;
+		return KERN_SUCCESS;
+	}
+	entry = mach_entry_find(space, name);
+	if (!entry)
+		return KERN_INVALID_NAME;
+	if (!(entry->type & MACH_PORT_TYPE(right)))
+		*refs = 0;
+	else if (right == MACH_PORT_RIGHT_RECEIVE)
+		*refs = 1;
+	else
+		*refs = entry->urefs;
+	return KERN_SUCCESS;
+}
+
+int mach_port_mod_refs(struct mach_space *space, u32 name, u32 right, s32 delta)
+{
+	struct mach_entry *entry;
+	struct mach_right receive;
+	s64 urefs;
+
+	if (right >= MACH_PORT_RIGHT_NUMBER)
+		return KERN_INVALID_VALUE;
+	if (name == MACH_PORT_NULL || name == MACH_PORT_DEAD) {
+		if (right == MACH_PORT_RIGHT_SEND || right == MACH_PORT_RIGHT_SEND_ONCE)
+			return KERN_SUCCESS;
+		return KERN_INVALID_NAME;
+	}
+	entry = mach_entry_find(space, name);
+	if (!entry)
+		return KERN_INVALID_NAME;
+	if (!(entry->type & MACH_PORT_TYPE(right)))
+		return KERN_INVALID_RIGHT;
+
+	switch (right) {
+	case MACH_PORT_RIGHT_RECEIVE:
+	case MACH_PORT_RIGHT_SEND_ONCE:
+		if (!delta)
+			return KERN_SUCCESS;
+		if (delta != -1)
+			return KERN_INVALID_VALUE;
+		if (right == MACH_PORT_RIGHT_SEND_ONCE) {
+			entry_destroy(space, entry);
+			return KERN_SUCCESS;
+		}
+		/* If there are send rights, the name becomes a dead one */
+		receive = mach_right_take(space, entry, MACH_MSG_TYPE_MOVE_RECEIVE);
+		mach_right_drop(&receive);
+		return KERN_SUCCESS;
+	default:
+		urefs = (s64)entry->urefs + delta;
+		if (urefs < 0)
+			return KERN_INVALID_VALUE;
+		if (urefs >= MACH_PORT_UREFS_MAX)
+			return KERN_UREFS_OVERFLOW;
+		if (urefs)
+			entry->urefs = urefs;
+		else
+			put_send(space, entry, entry->urefs);
+		return KERN_SUCCESS;
+	}
+}
+
+/* Kernel objects of a process */
+
+struct mach_port *mach_object_create(struct mach_space *space, enum mach_port_kind kind)
+{
+	struct mach_port *port;
+
+	mach_assert_locked();
+	if (space->nr_objects >= MACH_SPACE_MAX)
+		return NULL;
+	port = mach_port_alloc(kind);
+	if (!port)
+		return NULL;
+	port->space = space;
+	list_add_tail(&port->object, &space->objects);
+	space->nr_objects++;
+	return port;
+}
+
+void mach_object_destroy(struct mach_port *port)
+{
+	mach_assert_locked();
+	list_del_init(&port->object);
+	port->space->nr_objects--;
+	port_kill(port);
+	mach_port_put(port);
+}
+
+/* The port of the current thread. Those of threads that have exited go away. */
+struct mach_port *mach_thread_port(struct mach_space *space)
+{
+	struct pid *pid = task_pid(current);
+	struct mach_port *port, *next;
+
+	list_for_each_entry(port, &space->objects, object)
+		if (port->kind == MACH_PORT_THREAD && port->thread == pid)
+			return port;
+
+	list_for_each_entry_safe(port, next, &space->objects, object)
+		if (port->kind == MACH_PORT_THREAD && !pid_has_task(port->thread, PIDTYPE_PID))
+			mach_object_destroy(port);
+
+	port = mach_object_create(space, MACH_PORT_THREAD);
+	if (port)
+		port->thread = get_pid(pid);
+	return port;
+}
+
+/* Spaces */
+
+struct mach_space *mach_space_find(struct signal_struct *key)
+{
+	struct mach_space *space;
+
+	mach_assert_locked();
+	hash_for_each_possible(spaces, space, hash, (unsigned long)key)
+		if (space->key == key)
+			return space;
+	return NULL;
+}
+
+struct mach_space *mach_space_create(struct signal_struct *key)
+{
+	struct mach_space *space = kzalloc_obj(*space, GFP_KERNEL_ACCOUNT);
+
+	mach_assert_locked();
+	if (!space)
+		return NULL;
+	space->key = key;
+	xa_init_flags(&space->names, XA_FLAGS_ACCOUNT);
+	space->by_port = RB_ROOT;
+	INIT_LIST_HEAD(&space->objects);
+	space->task = mach_object_create(space, MACH_PORT_TASK);
+	if (!space->task) {
+		kfree(space);
+		return NULL;
+	}
+	hash_add(spaces, &space->hash, (unsigned long)key);
+	return space;
+}
+
+/* Made at the first trap of a process */
+struct mach_space *mach_space_current(void)
+{
+	return mach_space_find(current->signal) ?: mach_space_create(current->signal);
+}
+
+void mach_space_free(struct mach_space *space)
+{
+	struct mach_port *port, *next;
+	struct mach_entry *entry;
+	unsigned long name;
+
+	mach_assert_locked();
+	hash_del(&space->hash);
+	xa_for_each(&space->names, name, entry) {
+		entry_destroy(space, entry);
+		cond_resched();
+	}
+	list_for_each_entry_safe(port, next, &space->objects, object) {
+		mach_object_destroy(port);
+		cond_resched();
+	}
+	mach_right_drop(&space->bootstrap);
+	xa_destroy(&space->names);
+	kfree(space);
+}
+
+int __init mach_port_init(void)
+{
+	unsigned int i;
+
+	mach_host_port = mach_port_alloc(MACH_PORT_HOST);
+	if (!mach_host_port)
+		return -ENOMEM;
+	for (i = 0; i < ARRAY_SIZE(mach_clock_ports); i++) {
+		mach_clock_ports[i] = mach_port_alloc(MACH_PORT_CLOCK);
+		if (!mach_clock_ports[i]) {
+			mach_port_exit();
+			return -ENOMEM;
+		}
+		mach_clock_ports[i]->clock = i;
+	}
+	return 0;
+}
+
+void mach_port_exit(void)
+{
+	struct hlist_node *next;
+	struct mach_space *space;
+	unsigned int i;
+
+	/* Processes can still be there: they lose their rights */
+	mach_lock();
+	hash_for_each_safe(spaces, i, next, space, hash)
+		mach_space_free(space);
+	mach_unlock();
+
+	for (i = 0; i < ARRAY_SIZE(mach_clock_ports); i++)
+		if (mach_clock_ports[i])
+			mach_port_put(mach_clock_ports[i]);
+	mach_port_put(mach_host_port);
+}

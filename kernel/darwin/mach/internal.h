@@ -1,0 +1,209 @@
+/* SPDX-License-Identifier: GPL-2.0 */
+#ifndef _DARWIN_MACH_INTERNAL_H
+#define _DARWIN_MACH_INTERNAL_H
+
+#include <linux/init.h>
+#include <linux/ktime.h>
+#include <linux/list.h>
+#include <linux/rbtree.h>
+#include <linux/refcount.h>
+#include <linux/sched.h>
+#include <linux/spinlock.h>
+#include <linux/uidgid.h>
+#include <linux/wait.h>
+#include <linux/xarray.h>
+
+#include "abi.h"
+
+struct pid;
+struct signal_struct;
+
+/* Names in a space, and kernel objects a space owns: a limit on each */
+#define MACH_SPACE_MAX		65536
+/* Inline part of a message, and all of its out-of-line memory */
+#define MACH_MSG_SIZE_MAX	(1U << 20)
+#define MACH_MSG_OOL_MAX	(64U << 20)
+
+#define MACH_WAIT_STATE		(TASK_INTERRUPTIBLE | TASK_FREEZABLE)
+
+enum mach_port_kind {
+	MACH_PORT_QUEUE,	/* Receive right in user space, or in transit */
+	/* Kernel objects. A message sent to one is a request to the kernel. */
+	MACH_PORT_TASK,
+	MACH_PORT_THREAD,
+	MACH_PORT_HOST,
+	MACH_PORT_CLOCK,
+	MACH_PORT_SEMAPHORE,
+};
+
+struct mach_port {
+	refcount_t		refs;
+	enum mach_port_kind	kind;
+	/* The receive right or the kernel object is gone. Never reset. */
+	bool			dead;
+	/* The holder of the receive right, or the owner of the kernel object */
+	struct mach_space	*space;
+
+	union {
+		struct {
+			/* Where the message carrying the receive right goes */
+			struct mach_port	*transit;
+			struct list_head	messages;
+			unsigned int		nr_messages;
+			u32			seqno;
+			wait_queue_head_t	receivers;
+			wait_queue_head_t	senders;
+		};
+		struct {
+			struct list_head	object;	/* In the space */
+			union {
+				struct pid	*thread;
+				unsigned int	clock;
+				struct {
+					spinlock_t		lock;
+					bool			terminated;
+					int			count;
+					struct list_head	waiters;
+				} sem;
+			};
+		};
+	};
+};
+
+/* A right outside of any space. It owns a reference on the port. */
+struct mach_right {
+	struct mach_port	*port;	/* May be NULL or MACH_DEAD */
+	u8			type;	/* MACH_MSG_TYPE_MOVE_* or 0 */
+};
+
+#define MACH_DEAD	((struct mach_port *)ERR_PTR(-EPIPE))
+
+static inline bool mach_right_valid(const struct mach_right *right)
+{
+	return !IS_ERR_OR_NULL(right->port);
+}
+
+/*
+ * What a name stands for. A process has a single name for the receive right
+ * and the send rights of a port, and one for each send-once right.
+ */
+struct mach_entry {
+	struct rb_node		node;	/* Not for send-once rights, dead names */
+	struct mach_port	*port;	/* NULL for a dead name */
+	u32			name;
+	u32			type;	/* MACH_PORT_TYPE_* */
+	u32			urefs;	/* Send rights or dead name */
+};
+
+/* The port names of a process, and the kernel objects it owns */
+struct mach_space {
+	struct hlist_node	hash;
+	struct signal_struct	*key;
+	struct xarray		names;
+	struct rb_root		by_port;
+	unsigned int		nr_names;
+	u32			last_name;
+	struct list_head	objects;
+	unsigned int		nr_objects;
+	struct mach_port	*task;
+	struct mach_right	bootstrap;
+};
+
+struct mach_descriptor {
+	struct mach_right	right;
+	void			*data;	/* Copy of out-of-line memory */
+	struct mach_msg_descriptor user;
+};
+
+struct mach_message {
+	struct list_head	node;
+	struct mach_right	dest;
+	struct mach_right	reply;
+	/* Sender, if not the kernel */
+	struct pid		*pid;
+	kuid_t			uid, euid;
+	kgid_t			gid, egid;
+	unsigned int		nr_descriptors;
+	struct mach_descriptor	*descriptors;
+	/* As in user space, header included. Names have no meaning in here. */
+	u32			size;
+	union {
+		struct mach_msg_header	header;
+		DECLARE_FLEX_ARRAY(u32, data);
+	};
+};
+
+/*
+ * One lock for all spaces, ports, rights and queues. Dropping rights or a port
+ * only puts the messages that go with them aside: mach_unlock() frees them, so
+ * that ports queued in ports do not turn into recursion.
+ *
+ * It is not held across accesses to user memory or changes of mappings.
+ */
+void mach_lock(void);
+void mach_unlock(void);
+void mach_assert_locked(void);
+/* mach_unlock() for a task about to sleep, when nothing can have been dropped */
+void mach_unlock_to_sleep(void);
+
+/* port.c: all with the lock held, unless noted */
+int __init mach_port_init(void);
+void mach_port_exit(void);
+extern struct mach_port *mach_host_port;
+extern struct mach_port *mach_clock_ports[2];
+
+struct mach_port *mach_port_alloc(enum mach_port_kind kind);
+struct mach_port *mach_port_get(struct mach_port *port);
+void mach_port_put(struct mach_port *port);	/* Lock not needed */
+struct mach_right mach_make_send(struct mach_port *port);
+void mach_right_drop(struct mach_right *right);
+void mach_message_drop(struct mach_message *msg);
+
+struct mach_space *mach_space_current(void);
+struct mach_space *mach_space_find(struct signal_struct *key);
+struct mach_space *mach_space_create(struct signal_struct *key);
+void mach_space_free(struct mach_space *space);
+struct mach_port *mach_object_create(struct mach_space *space, enum mach_port_kind kind);
+void mach_object_destroy(struct mach_port *port);
+struct mach_port *mach_thread_port(struct mach_space *space);
+
+struct mach_entry *mach_entry_find(struct mach_space *space, u32 name);
+bool mach_right_can_take(const struct mach_entry *entry, unsigned int disposition);
+struct mach_right mach_right_take(struct mach_space *space, struct mach_entry *entry,
+				  unsigned int disposition);
+/* These consume the right only on success */
+int mach_right_insert(struct mach_space *space, struct mach_right *right, u32 *name);
+int mach_right_insert_at(struct mach_space *space, struct mach_right *right, u32 name);
+
+int mach_port_allocate(struct mach_space *space, u32 right, u32 *name);
+int mach_port_destroy(struct mach_space *space, u32 name);
+int mach_port_deallocate(struct mach_space *space, u32 name);
+int mach_port_type(struct mach_space *space, u32 name, u32 *type);
+int mach_port_get_refs(struct mach_space *space, u32 name, u32 right, u32 *refs);
+int mach_port_mod_refs(struct mach_space *space, u32 name, u32 right, s32 delta);
+
+/* message.c */
+u32 mach_msg(struct mach_space *space, u32 __user *send, u32 option, u32 send_size,
+	     u32 rcv_size, u32 rcv_name, u32 timeout, u32 __user *rcv);
+struct mach_message *mach_message_alloc(u32 size, gfp_t gfp);
+void mach_message_free(struct mach_message *msg);	/* Its rights are gone */
+void mach_message_queue(struct mach_message *msg);	/* Lock held */
+
+/* service.c: consumes the request */
+void mach_service(struct mach_space *space, struct mach_message *request);
+
+/* vm.c: on the current process */
+int mach_vm_allocate(u32 *address, u32 size, u32 flags);
+int mach_vm_deallocate(u32 address, u32 size);
+int mach_vm_protect(u32 address, u32 size, u32 prot);
+int mach_vm_map(u32 *address, u32 size, u32 mask, u32 flags, u32 prot, u32 inherit);
+
+/* semaphore.c */
+void mach_semaphore_init(struct mach_port *port, int count);
+void mach_semaphore_terminate(struct mach_port *port);
+int mach_semaphore_signal(struct mach_space *space, u32 name, bool all);
+/* No timeout if @timeout is NULL, no semaphore to signal if @signal is NULL */
+int mach_semaphore_wait(struct mach_space *space, u32 name, const u32 *signal,
+			const ktime_t *timeout);
+
+#endif /* _DARWIN_MACH_INTERNAL_H */

@@ -1,0 +1,3 @@
+# SPDX-License-Identifier: GPL-2.0
+obj-$(CONFIG_DARWIN_MACH) += mach.o
+mach-y := main.o port.o message.o service.o vm.o semaphore.o
