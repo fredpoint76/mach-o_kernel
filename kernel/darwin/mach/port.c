@@ -28,6 +28,15 @@ void mach_lock(void)
 	mutex_lock(&mutex);
 }
 
+void mach_descriptor_drop(struct mach_descriptor *desc)
+{
+	unsigned int i, count;
+	struct mach_right *rights = mach_descriptor_rights(desc, &count);
+
+	for (i = 0; i < count; i++)
+		mach_right_drop(&rights[i]);
+}
+
 static void free_dropped(void)
 {
 	struct mach_message *msg;
@@ -39,7 +48,7 @@ static void free_dropped(void)
 		mach_right_drop(&msg->dest);
 		mach_right_drop(&msg->reply);
 		for (i = 0; i < msg->nr_descriptors; i++)
-			mach_right_drop(&msg->descriptors[i].right);
+			mach_descriptor_drop(&msg->descriptors[i]);
 		mach_message_free(msg);
 		cond_resched();
 	}
@@ -80,6 +89,7 @@ struct mach_port *mach_port_alloc(enum mach_port_kind kind)
 	port->kind = kind;
 	if (kind == MACH_PORT_QUEUE) {
 		INIT_LIST_HEAD(&port->messages);
+		port->limit = MACH_PORT_QLIMIT_DEFAULT;
 		init_waitqueue_head(&port->receivers);
 		init_waitqueue_head(&port->senders);
 	} else {
@@ -573,6 +583,23 @@ int mach_port_mod_refs(struct mach_space *space, u32 name, u32 right, s32 delta)
 	}
 }
 
+/* For attributes of ports, which belong to the receiver */
+struct mach_port *mach_port_find_receive(struct mach_space *space, u32 name, int *err)
+{
+	struct mach_entry *entry;
+
+	*err = KERN_INVALID_RIGHT;
+	if (name == MACH_PORT_NULL || name == MACH_PORT_DEAD)
+		return NULL;
+	entry = mach_entry_find(space, name);
+	if (!entry)
+		*err = KERN_INVALID_NAME;
+	if (!entry || !(entry->type & MACH_PORT_TYPE_RECEIVE))
+		return NULL;
+	*err = KERN_SUCCESS;
+	return entry->port;
+}
+
 /* Kernel objects of a process */
 
 struct mach_port *mach_object_create(struct mach_space *space, enum mach_port_kind kind)
@@ -664,6 +691,7 @@ void mach_space_free(struct mach_space *space)
 	struct mach_port *port, *next;
 	struct mach_entry *entry;
 	unsigned long name;
+	unsigned int i;
 
 	mach_assert_locked();
 	hash_del(&space->hash);
@@ -676,6 +704,8 @@ void mach_space_free(struct mach_space *space)
 		cond_resched();
 	}
 	mach_right_drop(&space->bootstrap);
+	for (i = 0; i < TASK_PORT_REGISTER_MAX; i++)
+		mach_right_drop(&space->registered[i]);
 	xa_destroy(&space->names);
 	kfree(space);
 }

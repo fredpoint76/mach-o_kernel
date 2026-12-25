@@ -427,6 +427,104 @@ static void test_complex(void)
 	RPC(task, 3205, other);
 }
 
+/* What a new process does before anything else */
+static void start_task(void)
+{
+	task = MACH(28);
+	reply_port = MACH(26);
+}
+
+/* Attributes of a port, and arrays of ports */
+static void test_port_state(void)
+{
+	u32 port = new_port(), other = new_port(), *names, i;
+	u32 array[3];
+	struct msg msg;
+
+	check("get_context", RPC(task, 3228, port), 0);
+	check("get_context, unset", RESULT(0) | RESULT(1), 0);
+	check("set_context", RPC(task, 3229, port, 0x1234, 0x5678), 0);
+	check("get_context", RPC(task, 3228, port), 0);
+	check("get_context, low", RESULT(0), 0x1234);
+	check("get_context, high", RESULT(1), 0x5678);
+	check("set_context, send right", RPC(task, 3229, task, 1, 0), 17);
+	check("set_context, null", RPC(task, 3229, 0, 1, 0), 17);
+	check("set_context, bad name", RPC(task, 3229, 0x7777, 1, 0), 15);
+	send_simple(port, MAKE_SEND, 1, 0, 0);
+	check("context trailer", receive(port, 4 << 24, sizeof(in), 0), 0);
+	check("context trailer, size", in.body[2], 60);
+	check("context trailer, low", in.body[14], 0x1234);
+	check("context trailer, high", in.body[15], 0x5678);
+
+	check("get_attributes", RPC(task, 3217, port, 1, 1), 0);
+	check("get_attributes, count", RESULT(0), 1);
+	check("get_attributes, limit", RESULT(1), 5);
+	check("set_attributes", RPC(task, 3218, port, 1, 1, 7), 0);
+	for (i = 0; i < 7; i++)
+		check("fill to the limit", send_simple(port, MAKE_SEND, i, SEND_TIMEOUT, 0), 0);
+	check("over the limit", send_simple(port, MAKE_SEND, i, SEND_TIMEOUT, 0), 0x10000004);
+	check("set_attributes, too much", RPC(task, 3218, port, 1, 1, 1025), 18);
+	check("set_attributes, nothing", RPC(task, 3218, port, 1, 0), 5);
+	check("set_attributes, unknown", RPC(task, 3218, port, 9, 1, 1), 4);
+	check("set_attributes, bad count", RPC(task, 3218, port, 1, 2, 1), -304);
+
+	check("thread_policy", RPC(MACH(27), 3616, 1, 1, 31, 0), 0);
+	check("thread_policy, bad count", RPC(MACH(27), 3616, 2, 1, 31, 0), 4);
+	check("thread_policy, unknown", RPC(MACH(27), 3616, 3, 1, 31, 0), 28);
+
+	/* Rights on two ports and none, taken along */
+	RPC(task, 3205, port);
+	port = new_port();
+	array[0] = port;
+	array[1] = 0;
+	array[2] = other;
+	msg = (struct msg){ .bits = MAKE_SEND | COMPLEX, .remote = other,
+			    .body = { 1, P(array), 3, MAKE_SEND << 16 | 2 << 24 } };
+	check("send ports", mach_msg(&msg, SEND_MSG, 40, 0, 0, 0), 0);
+	check("receive ports", receive(other, 0, sizeof(in), 0), 0);
+	names = (u32 *)in.body[1];
+	check("receive ports, count", in.body[2], 3);
+	check("receive ports, kind", in.body[3] & 0xffff0000, MOVE_SEND << 16 | 2 << 24);
+	check("receive ports, first", names[0], port);
+	check("receive ports, null", names[1], 0);
+	check("receive ports, last", names[2], other);
+	check("receive ports, rights", port_type(port), TYPE(SEND) | TYPE(RECEIVE));
+	RPC(task, 3802, P(names), 12);
+	array[1] = 0x7777;
+	check("send ports, bad one", mach_msg(&msg, SEND_MSG, 40, 0, 0, 0), 0x1000000a);
+	msg.body[2] = 0x40000001;
+	check("send ports, too many", mach_msg(&msg, SEND_MSG, 40, 0, 0, 0), 0x1000000d);
+
+	/* mach_ports_register() and mach_ports_lookup(), which a child inherits */
+	msg = (struct msg){ .bits = COPY_SEND | MAKE_SEND_ONCE << 8 | COMPLEX, .remote = task,
+			    .local = reply_port, .id = 3403,
+			    .body = { 1, P(array), 2, COPY_SEND << 16 | 2 << 24, 0, 1, 2 } };
+	array[1] = other;
+	check("ports_register", mach_msg(&msg, SEND_MSG | RCV_MSG, 52, sizeof(msg),
+					 reply_port, 0), 0);
+	check("ports_register, id", msg.id, 3503);
+	check("ports_register, result", msg.body[2], 0);
+	check("ports_lookup", rpc_port(task, 3404, 0, 0, 0, 0), 0);
+	check("ports_lookup, count", reply.body[2] == 3 && reply.body[6] == 3, 1);
+	names = (u32 *)reply.body[1];
+	check("ports_lookup, first", names[0], port);
+	check("ports_lookup, second", names[1], other);
+	check("ports_lookup, third", names[2], 0);
+	RPC(task, 3802, P(names), 12);
+	if (!do_fork()) {
+		start_task();
+		if (rpc_port(task, 3404, 0, 0, 0, 0))
+			do_exit(1);
+		names = (u32 *)reply.body[1];
+		do_exit(send_simple(names[1], COPY_SEND, 321, 0, 0) ? 2 : 0);
+	}
+	check("ports_lookup in a child", wait_for(-1), 0);
+	receive(other, RCV_TIMEOUT, sizeof(in), 0);
+	check("message of the child", in.id, 321);
+	RPC(task, 3205, port);
+	RPC(task, 3205, other);
+}
+
 static void test_memory(void)
 {
 	u32 address, fixed;
@@ -557,13 +655,6 @@ static void test_semaphores(void)
 	check("destroy again", RPC_RIGHT(task, 3419, COPY_SEND, sem), 4);
 	check("destroy, not a semaphore", RPC_RIGHT(task, 3419, COPY_SEND, task), 4);
 	RPC(task, 3205, other);
-}
-
-/* What a new process does before anything else */
-static void start_task(void)
-{
-	task = MACH(28);
-	reply_port = MACH(26);
 }
 
 static u32 bootstrap(void)
@@ -835,7 +926,8 @@ static void test_random(void)
 {
 	static const u32 dispositions[] = { 0, 16, 17, 18, 19, 20, 21, 22, 255 };
 	static const u32 ids[] = { 200, 206, 1000, 3201, 3204, 3205, 3206, 3207, 3208, 3214,
-				   3409, 3410, 3418, 3419, 3801, 3803, 3812 };
+				   3217, 3218, 3228, 3229, 3403, 3404, 3409, 3410, 3418, 3419,
+				   3616, 3801, 3803, 3812 };
 	u32 words[16], i, j, n;
 	struct msg msg;
 	int pid = do_fork();
@@ -871,7 +963,7 @@ static void test_random(void)
 			} else {
 				msg.body[j] = P(&reply);
 				msg.body[j + 1] = rand(1000);
-				msg.body[j + 2] = 1 << 24;
+				msg.body[j + 2] = (1 + rand(2)) << 24 | DISPOSITION << 16;
 			}
 		}
 		n = 24 + 4 * rand(20);
@@ -894,6 +986,7 @@ static void run(const char *name, long (*how)(long nr, ...))
 	test_ports();
 	test_messages();
 	test_complex();
+	test_port_state();
 	test_memory();
 	test_host();
 	test_semaphores();

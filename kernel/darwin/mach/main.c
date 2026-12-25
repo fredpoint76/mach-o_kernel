@@ -162,17 +162,26 @@ static long mach_trap(unsigned int nr, struct pt_regs *regs)
 	return KERN_INVALID_ARGUMENT;
 }
 
-/* Of its rights, a new process only gets the one on the bootstrap port */
+/* Of its rights, a new process only gets those kept in the task */
 static void mach_fork(struct task_struct *child)
 {
-	struct mach_space *parent, *space;
+	struct mach_space *parent, *space = NULL;
+	bool inherits;
+	unsigned int i;
 
 	mach_lock();
 	parent = mach_space_find(current->signal);
-	if (parent && mach_right_valid(&parent->bootstrap)) {
+	inherits = parent && mach_right_valid(&parent->bootstrap);
+	for (i = 0; parent && i < TASK_PORT_REGISTER_MAX; i++)
+		inherits |= mach_right_valid(&parent->registered[i]);
+	if (inherits)
 		space = mach_space_create(child->signal);
-		if (space)
+	if (space) {
+		if (mach_right_valid(&parent->bootstrap))
 			space->bootstrap = mach_make_send(parent->bootstrap.port);
+		for (i = 0; i < TASK_PORT_REGISTER_MAX; i++)
+			if (mach_right_valid(&parent->registered[i]))
+				space->registered[i] = mach_make_send(parent->registered[i].port);
 	}
 	mach_unlock();
 }

@@ -23,6 +23,8 @@ struct signal_struct;
 /* Inline part of a message, and all of its out-of-line memory */
 #define MACH_MSG_SIZE_MAX	(1U << 20)
 #define MACH_MSG_OOL_MAX	(64U << 20)
+/* Ports in one array */
+#define MACH_MSG_PORTS_MAX	MACH_SPACE_MAX
 
 #define MACH_WAIT_STATE		(TASK_INTERRUPTIBLE | TASK_FREEZABLE)
 
@@ -50,7 +52,10 @@ struct mach_port {
 			struct mach_port	*transit;
 			struct list_head	messages;
 			unsigned int		nr_messages;
+			unsigned int		limit;
 			u32			seqno;
+			/* For the receiver, who gets it in trailers */
+			u64			context;
 			wait_queue_head_t	receivers;
 			wait_queue_head_t	senders;
 		};
@@ -107,13 +112,28 @@ struct mach_space {
 	unsigned int		nr_objects;
 	struct mach_port	*task;
 	struct mach_right	bootstrap;
+	struct mach_right	registered[TASK_PORT_REGISTER_MAX];
 };
 
 struct mach_descriptor {
-	struct mach_right	right;
-	void			*data;	/* Copy of out-of-line memory */
+	struct mach_right	right;	/* Of a port descriptor */
+	struct mach_right	*ports;	/* Of an array of ports */
+	/* Copy of out-of-line memory. For an array of ports, their names. */
+	void			*data;
 	struct mach_msg_descriptor user;
 };
+
+/* The rights in a descriptor, whatever its type is */
+static inline struct mach_right *mach_descriptor_rights(struct mach_descriptor *desc,
+							unsigned int *count)
+{
+	if (desc->user.type == MACH_MSG_PORT_DESCRIPTOR) {
+		*count = 1;
+		return &desc->right;
+	}
+	*count = desc->ports ? desc->user.size : 0;
+	return desc->ports;
+}
 
 struct mach_message {
 	struct list_head	node;
@@ -123,6 +143,9 @@ struct mach_message {
 	struct pid		*pid;
 	kuid_t			uid, euid;
 	kgid_t			gid, egid;
+	/* From the port, when it is received */
+	u32			seqno;
+	u64			context;
 	unsigned int		nr_descriptors;
 	struct mach_descriptor	*descriptors;
 	/* As in user space, header included. Names have no meaning in here. */
@@ -158,6 +181,7 @@ void mach_port_put(struct mach_port *port);	/* Lock not needed */
 struct mach_right mach_make_send(struct mach_port *port);
 void mach_right_drop(struct mach_right *right);
 void mach_message_drop(struct mach_message *msg);
+void mach_descriptor_drop(struct mach_descriptor *desc);
 
 struct mach_space *mach_space_current(void);
 struct mach_space *mach_space_find(struct signal_struct *key);
@@ -180,6 +204,7 @@ int mach_port_destroy(struct mach_space *space, u32 name);
 int mach_port_deallocate(struct mach_space *space, u32 name);
 int mach_port_type(struct mach_space *space, u32 name, u32 *type);
 int mach_port_get_refs(struct mach_space *space, u32 name, u32 right, u32 *refs);
+struct mach_port *mach_port_find_receive(struct mach_space *space, u32 name, int *err);
 int mach_port_mod_refs(struct mach_space *space, u32 name, u32 right, s32 delta);
 
 /* message.c */

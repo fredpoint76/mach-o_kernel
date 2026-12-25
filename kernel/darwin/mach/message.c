@@ -34,8 +34,10 @@ void mach_message_free(struct mach_message *msg)
 {
 	unsigned int i;
 
-	for (i = 0; i < msg->nr_descriptors; i++)
+	for (i = 0; i < msg->nr_descriptors; i++) {
 		kvfree(msg->descriptors[i].data);
+		kvfree(msg->descriptors[i].ports);
+	}
 	kvfree(msg->descriptors);
 	put_pid(msg->pid);
 	kvfree(msg);
@@ -47,12 +49,20 @@ static struct mach_msg_descriptor *user_descriptors(struct mach_message *msg)
 	return (void *)&msg->data[sizeof(msg->header) / sizeof(u32) + 1];
 }
 
+/* Size of the memory of a descriptor. The number of ports has been checked. */
+static u32 out_of_line_size(const struct mach_descriptor *desc)
+{
+	if (desc->user.type == MACH_MSG_OOL_PORTS_DESCRIPTOR)
+		return desc->user.size * sizeof(u32);
+	return desc->user.size;
+}
+
 /* Sending */
 
 static u32 copy_in_descriptors(struct mach_message *msg)
 {
 	struct mach_descriptor *desc;
-	u32 total = 0, body, count;
+	u32 total = 0, body, count, size, cost;
 	unsigned int i;
 
 	body = msg->size - sizeof(msg->header);
@@ -75,21 +85,35 @@ static u32 copy_in_descriptors(struct mach_message *msg)
 		switch (desc->user.type) {
 		case MACH_MSG_PORT_DESCRIPTOR:
 			break;
+		case MACH_MSG_OOL_PORTS_DESCRIPTOR:
+			if (desc->user.size > MACH_MSG_PORTS_MAX)
+				return MACH_SEND_NO_BUFFER;
+			fallthrough;
 		case MACH_MSG_OOL_DESCRIPTOR:
 		case MACH_MSG_OOL_VOLATILE_DESCRIPTOR:
-			if (!desc->user.size)
+			size = out_of_line_size(desc);
+			if (!size)
 				break;
-			if (desc->user.size > MACH_MSG_OOL_MAX - total)
+			/* A name takes less memory than the right */
+			cost = size;
+			if (desc->user.type == MACH_MSG_OOL_PORTS_DESCRIPTOR)
+				cost += desc->user.size * sizeof(*desc->ports);
+			if (cost > MACH_MSG_OOL_MAX - total)
 				return MACH_SEND_NO_BUFFER;
-			total += desc->user.size;
-			desc->data = kvmalloc(desc->user.size, GFP_KERNEL_ACCOUNT);
+			total += cost;
+			desc->data = kvmalloc(size, GFP_KERNEL_ACCOUNT);
 			if (!desc->data)
 				return MACH_SEND_NO_BUFFER;
-			if (copy_from_user(desc->data, compat_ptr(desc->user.address),
-					   desc->user.size))
+			if (copy_from_user(desc->data, compat_ptr(desc->user.address), size))
 				return MACH_SEND_INVALID_MEMORY;
+			if (desc->user.type != MACH_MSG_OOL_PORTS_DESCRIPTOR)
+				break;
+			desc->ports = kvcalloc(desc->user.size, sizeof(*desc->ports),
+					       GFP_KERNEL_ACCOUNT);
+			if (!desc->ports)
+				return MACH_SEND_NO_BUFFER;
 			break;
-		default:	/* Arrays of ports are not supported */
+		default:
 			return MACH_SEND_INVALID_TYPE;
 		}
 	}
@@ -154,37 +178,67 @@ static bool is_circular(struct mach_port *port, struct mach_port *dest)
 	return false;
 }
 
+static u32 take_body_right(struct mach_space *space, struct mach_port *dest, u32 name,
+			   unsigned int type, struct mach_right *right)
+{
+	struct mach_entry *entry;
+
+	if (name == MACH_PORT_NULL || name == MACH_PORT_DEAD) {
+		right->port = name ? MACH_DEAD : NULL;
+		right->type = MACH_MSG_TYPE_MOVE_SEND;
+		return 0;
+	}
+	entry = mach_entry_find(space, name);
+	if (!entry || !mach_right_can_take(entry, type))
+		return MACH_SEND_INVALID_RIGHT;
+	if (type == MACH_MSG_TYPE_MOVE_RECEIVE && is_circular(entry->port, dest))
+		return MACH_SEND_INVALID_RIGHT;
+	*right = mach_right_take(space, entry, type);
+	if (type == MACH_MSG_TYPE_MOVE_RECEIVE)
+		right->port->transit = dest;
+	return 0;
+}
+
 static u32 take_body_rights(struct mach_space *space, struct mach_message *msg)
 {
 	struct mach_descriptor *desc;
-	struct mach_entry *entry;
-	unsigned int i, type;
-	u32 name;
+	struct mach_right *rights;
+	unsigned int i, j, count, type;
+	const u32 *names;
+	u32 err;
 
 	for (i = 0; i < msg->nr_descriptors; i++) {
 		desc = &msg->descriptors[i];
-		if (desc->user.type != MACH_MSG_PORT_DESCRIPTOR)
+		if (desc->user.type != MACH_MSG_PORT_DESCRIPTOR &&
+		    desc->user.type != MACH_MSG_OOL_PORTS_DESCRIPTOR)
 			continue;
-		name = desc->user.name;
 		type = desc->user.disposition;
 		if (type < MACH_MSG_TYPE_MOVE_RECEIVE || type > MACH_MSG_TYPE_MAKE_SEND_ONCE)
 			return MACH_SEND_INVALID_TYPE;
-		if (name == MACH_PORT_NULL || name == MACH_PORT_DEAD) {
-			desc->right.port = name ? MACH_DEAD : NULL;
-			desc->right.type = MACH_MSG_TYPE_MOVE_SEND;
-			continue;
+		rights = mach_descriptor_rights(desc, &count);
+		names = desc->ports ? desc->data : &desc->user.name;
+		for (j = 0; j < count; j++) {
+			err = take_body_right(space, msg->dest.port, names[j], type, &rights[j]);
+			if (err)
+				return err;
+			cond_resched();
 		}
-		entry = mach_entry_find(space, name);
-		if (!entry || !mach_right_can_take(entry, type))
-			return MACH_SEND_INVALID_RIGHT;
-		if (type == MACH_MSG_TYPE_MOVE_RECEIVE &&
-		    is_circular(entry->port, msg->dest.port))
-			return MACH_SEND_INVALID_RIGHT;
-		desc->right = mach_right_take(space, entry, type);
-		if (type == MACH_MSG_TYPE_MOVE_RECEIVE)
-			desc->right.port->transit = msg->dest.port;
 	}
 	return 0;
+}
+
+/* The type of the rights that come out of a disposition */
+static unsigned int taken_type(unsigned int disposition)
+{
+	switch (disposition) {
+	case MACH_MSG_TYPE_COPY_SEND:
+	case MACH_MSG_TYPE_MAKE_SEND:
+		return MACH_MSG_TYPE_MOVE_SEND;
+	case MACH_MSG_TYPE_MAKE_SEND_ONCE:
+		return MACH_MSG_TYPE_MOVE_SEND_ONCE;
+	default:
+		return disposition;
+	}
 }
 
 /* The sender asked for memory it sent to be unmapped */
@@ -196,7 +250,7 @@ static void deallocate_sent(struct mach_message *msg)
 	for (i = 0; i < msg->nr_descriptors; i++) {
 		desc = &msg->descriptors[i];
 		if (desc->data && desc->user.deallocate)
-			mach_vm_deallocate(desc->user.address, desc->user.size);
+			mach_vm_deallocate(desc->user.address, out_of_line_size(desc));
 	}
 }
 
@@ -272,7 +326,7 @@ void mach_message_queue(struct mach_message *msg)
 
 static bool port_is_full(const struct mach_port *port)
 {
-	return port->nr_messages >= MACH_PORT_QLIMIT_DEFAULT;
+	return port->nr_messages >= port->limit;
 }
 
 /*
@@ -333,20 +387,26 @@ static u32 queue_message(struct mach_message *msg, ktime_t *deadline)
 static u32 insert_rights(struct mach_space *space, struct mach_message *msg)
 {
 	struct mach_descriptor *desc;
-	u32 err = 0, name;
-	unsigned int i;
+	struct mach_right *rights;
+	unsigned int i, j, count;
+	u32 err = 0, *names;
 
 	for (i = 0; i < msg->nr_descriptors; i++) {
 		desc = &msg->descriptors[i];
-		if (desc->user.type != MACH_MSG_PORT_DESCRIPTOR)
-			continue;
-		desc->user.disposition = desc->right.type;
-		if (mach_right_insert(space, &desc->right, &name)) {
-			mach_right_drop(&desc->right);
-			name = MACH_PORT_NULL;
-			err = MACH_RCV_BODY_ERROR | MACH_MSG_IPC_SPACE;
+		rights = mach_descriptor_rights(desc, &count);
+		names = desc->ports ? desc->data : &desc->user.name;
+		if (desc->user.type == MACH_MSG_PORT_DESCRIPTOR)
+			desc->user.disposition = desc->right.type;
+		else if (desc->user.type == MACH_MSG_OOL_PORTS_DESCRIPTOR)
+			desc->user.disposition = taken_type(desc->user.disposition);
+		for (j = 0; j < count; j++) {
+			if (mach_right_insert(space, &rights[j], &names[j])) {
+				mach_right_drop(&rights[j]);
+				names[j] = MACH_PORT_NULL;
+				err = MACH_RCV_BODY_ERROR | MACH_MSG_IPC_SPACE;
+			}
+			cond_resched();
 		}
-		desc->user.name = name;
 	}
 	return err;
 }
@@ -356,21 +416,22 @@ static u32 map_out_of_line(struct mach_message *msg)
 	struct mach_descriptor *desc;
 	unsigned long address;
 	unsigned int i;
-	u32 err = 0;
+	u32 err = 0, size;
 
 	for (i = 0; i < msg->nr_descriptors; i++) {
 		desc = &msg->descriptors[i];
 		if (desc->user.type == MACH_MSG_PORT_DESCRIPTOR)
 			continue;
 		address = 0;
+		size = out_of_line_size(desc);
 		if (desc->data) {
-			address = vm_mmap(NULL, 0, desc->user.size, PROT_READ | PROT_WRITE,
+			address = vm_mmap(NULL, 0, size, PROT_READ | PROT_WRITE,
 					  MAP_PRIVATE | MAP_ANONYMOUS, 0);
 			if (IS_ERR_VALUE(address)) {
 				address = 0;
 			} else if (copy_to_user((void __user *)address, desc->data,
-						desc->user.size)) {
-				vm_munmap(address, desc->user.size);
+						size)) {
+				vm_munmap(address, size);
 				address = 0;
 			}
 			if (!address) {
@@ -402,11 +463,13 @@ static u32 trailer_size(u32 option)
 }
 
 static void fill_trailer(struct mach_msg_trailer *trailer, const struct mach_message *msg,
-			 u32 seqno, u32 size)
+			 u32 size)
 {
 	struct user_namespace *ns = current_user_ns();
 
-	*trailer = (struct mach_msg_trailer){ .size = size, .seqno = seqno };
+	*trailer = (struct mach_msg_trailer){ .size = size, .seqno = msg->seqno };
+	trailer->context[0] = lower_32_bits(msg->context);
+	trailer->context[1] = upper_32_bits(msg->context);
 	if (!msg->pid) {
 		/* The security token of the kernel */
 		trailer->sender[1] = 1;
@@ -482,8 +545,7 @@ static u32 send(struct mach_space *space, u32 __user *user, u32 size, ktime_t *d
 
 /* Wait for a message that fits. If it does not, *@size gets the size it needs. */
 static u32 dequeue_message(struct mach_space *space, u32 name, u32 option, u32 *size,
-			   u32 trailer, ktime_t *deadline, struct mach_message **ret,
-			   u32 *seqno)
+			   u32 trailer, ktime_t *deadline, struct mach_message **ret)
 {
 	struct mach_message *msg;
 	struct mach_entry *entry;
@@ -532,7 +594,8 @@ static u32 dequeue_message(struct mach_space *space, u32 name, u32 option, u32 *
 	if (!err || (err == MACH_RCV_TOO_LARGE && !(option & MACH_RCV_LARGE))) {
 		list_del(&msg->node);
 		port->nr_messages--;
-		*seqno = port->seqno++;
+		msg->seqno = port->seqno++;
+		msg->context = port->context;
 		*ret = msg;
 		if (!port_is_full(port))
 			wake_up_interruptible(&port->senders);
@@ -551,11 +614,11 @@ static u32 receive(struct mach_space *space, u32 __user *user, u32 option, u32 s
 	struct mach_message *msg = NULL;
 	struct mach_msg_trailer trailer;
 	struct mach_msg_header *header;
-	u32 err, err2, trailer_len = trailer_size(option), needed = size, seqno;
+	u32 err, err2, trailer_len = trailer_size(option), needed = size;
 
 	if (!trailer_len)
 		return MACH_RCV_INVALID_TRAILER;
-	err = dequeue_message(space, name, option, &needed, trailer_len, deadline, &msg, &seqno);
+	err = dequeue_message(space, name, option, &needed, trailer_len, deadline, &msg);
 	if (!msg) {
 		/* The message is still there, for a second try with more space */
 		if (err == MACH_RCV_TOO_LARGE &&
@@ -581,8 +644,9 @@ static u32 receive(struct mach_space *space, u32 __user *user, u32 option, u32 s
 			return err;
 		}
 		for (unsigned int i = 0; i < msg->nr_descriptors; i++) {
-			mach_right_drop(&msg->descriptors[i].right);
+			mach_descriptor_drop(&msg->descriptors[i]);
 			kvfree(msg->descriptors[i].data);
+			kvfree(msg->descriptors[i].ports);
 		}
 		msg->nr_descriptors = 0;
 		msg->size = header->size = sizeof(*header);
@@ -599,7 +663,7 @@ static u32 receive(struct mach_space *space, u32 __user *user, u32 option, u32 s
 
 	err2 = map_out_of_line(msg);
 	err = err ?: err2;
-	fill_trailer(&trailer, msg, seqno, trailer_len);
+	fill_trailer(&trailer, msg, trailer_len);
 	if (copy_out(msg, user, &trailer))
 		err = MACH_RCV_INVALID_DATA;
 	mach_message_free(msg);
