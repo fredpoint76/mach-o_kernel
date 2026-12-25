@@ -27,7 +27,7 @@ struct ktermios;
 struct rusage;
 struct task_struct;
 
-#define DARWIN_MAX_ARGS		6
+#define DARWIN_MAX_ARGS		8
 
 struct darwin_call {
 	unsigned int	nr;
@@ -35,6 +35,7 @@ struct darwin_call {
 	bool		keep_regs;	/* the handler has set the registers */
 	u64		args[DARWIN_MAX_ARGS];
 	u64		rval2;		/* second return register */
+	u32		error_flags;	/* added to the error number */
 };
 
 struct darwin_sysent {
@@ -95,6 +96,8 @@ struct darwin_process {
 	u64			workq_start;
 	u32			pthread_size;
 	struct darwin_workq	workq;
+	spinlock_t		psynch_lock;	/* protects what follows */
+	DECLARE_HASHTABLE(psynchs, 6);
 };
 
 struct darwin_process *darwin_process_get(void);
@@ -106,6 +109,16 @@ s64 darwin_bsdthread_terminate(struct darwin_call *call);
 s64 darwin_workq_open(struct darwin_call *call);
 s64 darwin_workq_kernreturn(struct darwin_call *call);
 s64 darwin_workq_start(struct darwin_call *call);
+
+/* psynch.c */
+void darwin_psynch_init(struct darwin_process *process);
+void darwin_psynch_release(struct darwin_process *process);
+s64 darwin_psynch_mutexwait(struct darwin_call *call);
+s64 darwin_psynch_mutexdrop(struct darwin_call *call);
+s64 darwin_psynch_cvbroad(struct darwin_call *call);
+s64 darwin_psynch_cvsignal(struct darwin_call *call);
+s64 darwin_psynch_cvwait(struct darwin_call *call);
+s64 darwin_psynch_cvclrprepost(struct darwin_call *call);
 
 /* kqueue.c */
 s64 darwin_kqueue(struct darwin_call *call);

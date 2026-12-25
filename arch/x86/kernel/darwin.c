@@ -172,18 +172,26 @@ static int fetch_args32(struct pt_regs *regs, const char *types, u64 *args,
 }
 
 #ifdef CONFIG_X86_64
-static void fetch_args64(struct pt_regs *regs, const char *types, u64 *args,
-			 bool indirect)
+static int fetch_args64(struct pt_regs *regs, const char *types, u64 *args,
+			bool indirect)
 {
 	const u64 in[] = {
-		regs->di, regs->si, regs->dx, regs->r10, regs->r8, regs->r9, 0
+		regs->di, regs->si, regs->dx, regs->r10, regs->r8, regs->r9
 	};
+	/* The others are on the stack, above the return address of the stub */
+	const u64 __user *sp = (const u64 __user *)regs->sp + 1;
 
 	for (int i = 0; types[i]; i++) {
-		args[i] = in[i + indirect];
+		unsigned int nr = i + indirect;
+
+		if (nr < ARRAY_SIZE(in))
+			args[i] = in[nr];
+		else if (get_user(args[i], sp + nr - ARRAY_SIZE(in)))
+			return -EFAULT;
 		if (types[i] == 'i')
 			args[i] = (s64)(s32)args[i];
 	}
+	return 0;
 }
 #endif
 
@@ -209,7 +217,7 @@ static void set_return(struct pt_regs *regs, struct darwin_call *call, s64 ret)
 	}
 
 	if (ret < 0 && ret >= -MAX_ERRNO) {
-		regs->ax = darwin_errno(-ret);
+		regs->ax = darwin_errno(-ret) | call->error_flags;
 		regs->flags |= X86_EFLAGS_CF;
 		return;
 	}
@@ -403,7 +411,7 @@ void darwin_syscall_enter(struct pt_regs *regs)
 
 #ifdef CONFIG_X86_64
 	if (!call.abi32)
-		fetch_args64(regs, ent->args, call.args, indirect);
+		ret = fetch_args64(regs, ent->args, call.args, indirect);
 #endif
 	if (call.abi32)
 		ret = fetch_args32(regs, ent->args, call.args, indirect);
