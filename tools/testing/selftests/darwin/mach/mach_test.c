@@ -1,0 +1,893 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Exercise the Mach traps as an i386 program for Mac OS X does.
+ *
+ * No libc and no kernel headers: every number here is Darwin's.
+ */
+typedef unsigned char u8;
+typedef unsigned int u32;
+typedef int s32;
+
+long trap_int80(long nr, ...);
+long trap_int81(long nr, ...);
+long trap_sysenter(long nr, ...);
+extern unsigned long trap_rval2;
+static long (*trap)(long nr, ...);
+
+#define P(x)		((long)(x))
+#define ARRAY_SIZE(x)	(sizeof(x) / sizeof((x)[0]))
+#define MACH(nr, ...)	trap(-(nr), ##__VA_ARGS__, 0L, 0L, 0L, 0L)
+#define UNIX(nr, ...)	trap_int80(nr, ##__VA_ARGS__, 0L, 0L, 0L, 0L)
+
+enum { SEND = 0, RECEIVE = 1, SEND_ONCE = 2, PORT_SET = 3, DEAD_NAME = 4 };
+#define TYPE(right)	(1U << (16 + (right)))
+enum { MOVE_RECEIVE = 16, MOVE_SEND, MOVE_SEND_ONCE, COPY_SEND, MAKE_SEND, MAKE_SEND_ONCE };
+#define COMPLEX		0x80000000U
+enum { SEND_MSG = 1, RCV_MSG = 2, RCV_LARGE = 4, SEND_TIMEOUT = 0x10, RCV_TIMEOUT = 0x100 };
+
+struct msg {
+	u32	bits, size, remote, local, reserved, id;
+	u32	body[250];
+};
+
+static const char *variant;
+static int failures, checks;
+
+static void put(const char *s)
+{
+	long n = 0;
+
+	while (s[n])
+		n++;
+	UNIX(4, 1L, P(s), n);
+}
+
+static void put_num(u32 v, unsigned int base)
+{
+	char buf[12], *p = buf + sizeof(buf) - 1;
+
+	*p = 0;
+	do
+		*--p = "0123456789abcdef"[v % base];
+	while (v /= base);
+	put(base == 16 ? "0x" : "");
+	put(p);
+}
+
+static void check(const char *name, u32 got, u32 want)
+{
+	checks++;
+	if (got == want)
+		return;
+	failures++;
+	put("not ok ");
+	put(variant);
+	put(" ");
+	put(name);
+	put(": got ");
+	put_num(got, 16);
+	put(", want ");
+	put_num(want, 16);
+	put("\n");
+}
+
+/* gcc needs it for initializers */
+void *memset(void *p, int c, unsigned int n)
+{
+	u8 *d = p;
+
+	while (n--)
+		*d++ = c;
+	return p;
+}
+
+static int do_fork(void)
+{
+	int pid = UNIX(2);
+
+	return trap_rval2 ? 0 : pid;
+}
+
+static void do_exit(int code)
+{
+	UNIX(1, (long)code);
+}
+
+static int wait_for(int pid)
+{
+	int status = -1;
+
+	UNIX(7, (long)pid, P(&status), 0L, 0L);
+	return status;
+}
+
+static u32 task, reply_port;
+
+static u32 mach_msg(void *msg, u32 option, u32 send, u32 rcv, u32 port, u32 timeout)
+{
+	return MACH(31, P(msg), (long)option, (long)send, (long)rcv, (long)port, (long)timeout, 0L);
+}
+
+/*
+ * A request to the kernel, with a port in it if @disposition is not 0. The
+ * results are in reply.body after the NDR record and the return value.
+ */
+static struct msg reply;
+
+static s32 rpc_port(u32 port, u32 id, u32 disposition, u32 right, u32 nr, const u32 *args)
+{
+	u32 *p = reply.body, i, err;
+
+	reply.bits = COPY_SEND | MAKE_SEND_ONCE << 8;
+	if (disposition) {
+		reply.bits |= COMPLEX;
+		*p++ = 1;
+		*p++ = right;
+		*p++ = 0;
+		*p++ = disposition << 16;
+	}
+	if (nr) {
+		*p++ = 0;
+		*p++ = 1;
+	}
+	for (i = 0; i < nr; i++)
+		*p++ = args[i];
+	reply.remote = port;
+	reply.local = reply_port;
+	reply.id = id;
+	err = mach_msg(&reply, SEND_MSG | RCV_MSG, P(p) - P(&reply), sizeof(reply), reply_port, 0);
+	if (err)
+		return err;
+	if (reply.id != id + 100 || reply.local != reply_port || reply.remote)
+		return -1;
+	return reply.bits & COMPLEX ? 0 : reply.body[2];
+}
+
+#define RPC(port, id, ...) ({					\
+	const u32 args_[] = { __VA_ARGS__ };			\
+	rpc_port(port, id, 0, 0, ARRAY_SIZE(args_), args_);	\
+})
+#define RPC_RIGHT(port, id, disposition, right, ...) ({		\
+	const u32 args_[] = { __VA_ARGS__ };			\
+	rpc_port(port, id, disposition, right, ARRAY_SIZE(args_), args_); \
+})
+#define RESULT(n)	(reply.body[3 + (n)])
+#define RESULT_PORT	(reply.body[1])
+
+static u32 port_type(u32 name)
+{
+	return RPC(task, 3201, name) ? 0 : RESULT(0);
+}
+
+static u32 port_refs(u32 name, u32 right)
+{
+	return RPC(task, 3207, name, right) ? ~0U : RESULT(0);
+}
+
+static u32 new_port(void)
+{
+	return RPC(task, 3204, RECEIVE) ? 0 : RESULT(0);
+}
+
+static u32 new_semaphore(int value)
+{
+	return RPC(task, 3418, 0, value) ? 0 : RESULT_PORT;
+}
+
+/* On a semaphore that nobody signals: this also tests timeouts */
+static void msleep(int ms)
+{
+	static u32 never;
+
+	if (!never)
+		never = new_semaphore(0);
+	check("sleep", MACH(38, (long)never, 0L, ms * 1000000L), 49);
+}
+
+/* A message without rights but the one it is sent to */
+static u32 send_simple(u32 port, u32 disposition, u32 id, u32 option, u32 timeout)
+{
+	struct msg msg = { .bits = disposition, .remote = port, .id = id, .body = { id } };
+
+	return mach_msg(&msg, SEND_MSG | option, 28, 0, 0, timeout);
+}
+
+static struct msg in;
+
+static u32 receive(u32 port, u32 option, u32 size, u32 timeout)
+{
+	in.id = 0;
+	return mach_msg(&in, RCV_MSG | option, 0, size, port, timeout);
+}
+
+static void test_self(void)
+{
+	u32 thread = MACH(27), host = MACH(29), info[2] = {}, port;
+
+	check("task_self again", MACH(28), task);
+	check("task_self type", port_type(task), TYPE(SEND));
+	check("thread_self", thread && thread != task && thread != host, 1);
+	check("thread_self again", MACH(27), thread);
+	check("thread_self refs", port_refs(thread, SEND), 2);
+	check("host_self again", MACH(29), host);
+	port = MACH(26);
+	check("mach_reply_port", port_type(port), TYPE(RECEIVE));
+	check("mach_reply_port again", (u32)MACH(26) != port, 1);
+	check("timebase", MACH(89, P(info)), 0);
+	check("timebase numerator", info[0], 1);
+	check("timebase denominator", info[1], 1);
+	check("timebase, bad address", MACH(89, 1L), 5);
+	check("unknown trap", MACH(120), 4);
+}
+
+static void test_ports(void)
+{
+	u32 port = new_port(), dead, other;
+
+	check("type", port_type(port), TYPE(RECEIVE));
+	check("insert_right", RPC_RIGHT(task, 3214, MAKE_SEND, port, port), 0);
+	check("insert_right again", RPC_RIGHT(task, 3214, MAKE_SEND, port, port), 0);
+	check("insert_right, other name", RPC_RIGHT(task, 3214, MAKE_SEND, port, 0x5003), 21);
+	check("insert_right, name in use", RPC_RIGHT(task, 3214, MAKE_SEND_ONCE, port, task), 13);
+	check("insert_right, no right", RPC_RIGHT(task, 3214, MAKE_SEND, 0, 0x5003), 20);
+	check("insert_right, chosen name", RPC_RIGHT(task, 3214, MAKE_SEND_ONCE, port, 0x5003), 0);
+	check("type of send-once", port_type(0x5003), TYPE(SEND_ONCE));
+	check("type of both", port_type(port), TYPE(SEND) | TYPE(RECEIVE));
+	check("send refs", port_refs(port, SEND), 2);
+	check("receive refs", port_refs(port, RECEIVE), 1);
+	check("send-once refs", port_refs(port, SEND_ONCE), 0);
+	check("mod_refs", RPC(task, 3208, port, SEND, 3), 0);
+	check("mod_refs result", port_refs(port, SEND), 5);
+	check("mod_refs, too few", RPC(task, 3208, port, SEND, -6), 18);
+	check("mod_refs, too many", RPC(task, 3208, port, SEND, 0x10000), 19);
+	check("mod_refs, wrong right", RPC(task, 3208, port, DEAD_NAME, 1), 17);
+	check("mod_refs, bad right", RPC(task, 3208, port, 9, 1), 18);
+	check("deallocate", RPC(task, 3206, port), 0);
+	check("deallocate result", port_refs(port, SEND), 4);
+
+	/* Dropping a send-once right sends a notification */
+	check("deallocate send-once", RPC(task, 3206, 0x5003), 0);
+	check("send-once notification", receive(port, RCV_TIMEOUT, sizeof(in), 0), 0);
+	check("send-once notification id", in.id, 71);
+	check("send-once notification size", in.size, 24);
+	check("send-once notification bits", in.bits, MOVE_SEND_ONCE << 8);
+
+	check("receive right off", RPC(task, 3208, port, RECEIVE, -1), 0);
+	check("dead name", port_type(port), TYPE(DEAD_NAME));
+	check("dead name refs", port_refs(port, DEAD_NAME), 4);
+	check("send to a dead name", send_simple(port, COPY_SEND, 1, 0, 0), 0x10000003);
+	check("destroy", RPC(task, 3205, port), 0);
+	check("destroy again", RPC(task, 3205, port), 15);
+	check("type of nothing", RPC(task, 3201, port), 15);
+	check("deallocate nothing", RPC(task, 3206, port), 15);
+	check("deallocate null", RPC(task, 3206, 0), 0);
+
+	check("allocate dead name", RPC(task, 3204, DEAD_NAME), 0);
+	dead = RESULT(0);
+	check("type of dead name", port_type(dead), TYPE(DEAD_NAME));
+	check("free dead name", RPC(task, 3206, dead), 0);
+	check("allocate, bad right", RPC(task, 3204, 7), 18);
+	check("deallocate a receive right", RPC(task, 3206, reply_port), 17);
+	other = new_port();
+	check("destroy receive right", RPC(task, 3205, other), 0);
+}
+
+static void test_messages(void)
+{
+	u32 port = new_port(), other = new_port(), i, err;
+	struct msg msg;
+
+	/* A right for the reply, and data */
+	msg = (struct msg){ .bits = MAKE_SEND | MAKE_SEND_ONCE << 8, .remote = port,
+			    .local = other, .id = 1234, .body = { 5, 6, 7 } };
+	check("send", mach_msg(&msg, SEND_MSG, 36, 0, 0, 0), 0);
+	/* 3 is all of the audit trailer */
+	check("receive", receive(port, 3 << 24, sizeof(in), 0), 0);
+	check("received bits", in.bits, MOVE_SEND_ONCE | MOVE_SEND << 8);
+	check("received size", in.size, 36);
+	check("received port", in.local, port);
+	check("received id", in.id, 1234);
+	check("received data", in.body[2], 7);
+	check("reply right", port_type(in.remote), TYPE(SEND_ONCE));
+	check("trailer type", in.body[3], 0);
+	check("trailer size", in.body[4], 52);
+	check("trailer sequence", in.body[5], 0);
+	check("trailer pid", in.body[13], UNIX(20));
+	check("reply", send_simple(in.remote, MOVE_SEND_ONCE, 9, 0, 0), 0);
+	check("reply uses the right", port_type(in.remote), 0);
+	check("receive reply", receive(other, 0, sizeof(in), 0), 0);
+	check("receive reply id", in.id, 9);
+	check("no send right left", port_type(port), TYPE(RECEIVE));
+
+	/* Errors */
+	check("receive, timeout", receive(port, RCV_TIMEOUT, sizeof(in), 20), 0x10004003);
+	check("receive, bad name", receive(0x7777, 0, sizeof(in), 0), 0x10004002);
+	check("receive, send right", receive(task, 0, sizeof(in), 0), 0x10004002);
+	check("receive, bad trailer", receive(port, 9 << 24, sizeof(in), 0), 0x1000400f);
+	check("send, too small", mach_msg(&msg, SEND_MSG, 20, 0, 0, 0), 0x10000008);
+	check("send, bad address", mach_msg((void *)4, SEND_MSG, 24, 0, 0, 0), 0x10000002);
+	check("send, no right", send_simple(port, COPY_SEND, 1, 0, 0), 0x10000003);
+	check("send, null", send_simple(0, COPY_SEND, 1, 0, 0), 0x10000003);
+	check("send, bad disposition", send_simple(port, 5, 1, 0, 0), 0x10000010);
+	msg.local = 0x7777;
+	check("send, bad reply", mach_msg(&msg, SEND_MSG, 36, 0, 0, 0), 0x10000009);
+	check("send, bad reply, no change", port_type(port), TYPE(RECEIVE));
+
+	/* Too large, with and without a second chance */
+	send_simple(port, MAKE_SEND, 1, 0, 0);
+	check("receive, too large", receive(port, RCV_LARGE, 30, 0), 0x10004004);
+	check("receive, size needed", in.size, 28);
+	check("receive, exact size", receive(port, RCV_LARGE, 36, 0), 0);
+	send_simple(port, MAKE_SEND, 2, 0, 0);
+	check("receive, lost", receive(port, 0, 32, 0), 0x10004004);
+	check("receive, lost header", in.id, 2);
+	check("receive, lost size", in.size, 24);
+	check("receive, empty", receive(port, RCV_TIMEOUT, sizeof(in), 0), 0x10004003);
+
+	/* The limit, and the message given back */
+	for (i = 0; i < 5; i++)
+		check("fill", send_simple(port, MAKE_SEND, i, SEND_TIMEOUT, 0), 0);
+	msg = (struct msg){ .bits = MAKE_SEND | MAKE_SEND << 8, .remote = port,
+			    .local = other, .id = 77 };
+	err = mach_msg(&msg, SEND_MSG | SEND_TIMEOUT, 24, 0, 0, 10);
+	check("send, full", err, 0x10000004);
+	check("send, given back", msg.bits, MOVE_SEND | MOVE_SEND << 8);
+	check("send, given back port", msg.remote, port);
+	check("send, given back right", port_refs(port, SEND), 1);
+	check("receive one", receive(port, 0, sizeof(in), 0), 0);
+	check("receive one, id", in.id, 0);
+	check("send again", mach_msg(&msg, SEND_MSG | SEND_TIMEOUT, 24, 0, 0, 0), 0);
+	for (i = 1; i < 5; i++)
+		receive(port, 0, sizeof(in), 0);
+	check("receive last", receive(port, 0, sizeof(in), 0), 0);
+	check("receive last, id", in.id, 77);
+	check("receive last, reply", in.remote, other);
+
+	RPC(task, 3205, port);
+	RPC(task, 3205, other);
+}
+
+static void test_complex(void)
+{
+	u32 port = new_port(), carried = new_port(), other = new_port(), i;
+	static u8 data[10000];
+	struct msg msg = {
+		.bits = MAKE_SEND | COMPLEX, .remote = port, .id = 1,
+		.body = {
+			2,
+			carried, 0, MOVE_RECEIVE << 16,
+			P(data), sizeof(data), 1 << 24 | 1 << 8,
+			0xabcd,
+		},
+	};
+	const u8 *mapped;
+
+	for (i = 0; i < sizeof(data); i++)
+		data[i] = i * 7;
+	check("carried port", send_simple(carried, MAKE_SEND, 55, 0, 0), 0);
+	check("send complex", mach_msg(&msg, SEND_MSG, 24 + 32, 0, 0, 0), 0);
+	check("right gone", port_type(carried), 0);
+	check("receive complex", receive(port, 0, sizeof(in), 0), 0);
+	check("complex bits", in.bits, COMPLEX | MOVE_SEND << 8);
+	check("complex data", in.body[7], 0xabcd);
+	check("complex right", port_type(in.body[1]), TYPE(RECEIVE));
+	check("complex disposition", in.body[3], MOVE_RECEIVE << 16);
+	check("complex size", in.body[5], sizeof(data));
+	mapped = (u8 *)in.body[4];
+	check("out-of-line is a copy", mapped && mapped != data, 1);
+	for (i = 0; mapped && i < sizeof(data) && mapped[i] == data[i]; i++)
+		;
+	check("out-of-line data", i, sizeof(data));
+	check("free out-of-line", RPC(task, 3802, P(mapped), sizeof(data)), 0);
+	carried = in.body[1];
+	check("queue moves with the port", receive(carried, 0, sizeof(in), 0), 0);
+	check("queue moves, id", in.id, 55);
+
+	/* Errors take the rights along */
+	msg.body[1] = 0x7777;
+	check("bad right", mach_msg(&msg, SEND_MSG, 56, 0, 0, 0), 0x1000000a);
+	msg.body[1] = 0;
+	msg.body[4] = 4;
+	check("bad memory", mach_msg(&msg, SEND_MSG, 56, 0, 0, 0), 0x1000000c);
+	msg.body[4] = P(data);
+	msg.body[5] = 0x7fffffff;
+	check("too much memory", mach_msg(&msg, SEND_MSG, 56, 0, 0, 0), 0x1000000d);
+	msg.body[0] = 0x20000000;
+	check("too many descriptors", mach_msg(&msg, SEND_MSG, 56, 0, 0, 0), 0x10000008);
+	msg.body[0] = 1;
+	msg.body[3] = 9 << 24;
+	check("bad descriptor", mach_msg(&msg, SEND_MSG, 56, 0, 0, 0), 0x1000000f);
+
+	/* A port in its own queue, directly or through another */
+	msg = (struct msg){ .bits = MAKE_SEND | COMPLEX, .remote = port, .id = 1,
+			    .body = { 1, port, 0, MOVE_RECEIVE << 16 } };
+	check("port in itself", mach_msg(&msg, SEND_MSG, 40, 0, 0, 0), 0x1000000a);
+	RPC_RIGHT(task, 3214, MAKE_SEND, port, port);
+	msg.remote = carried;
+	check("port in another", mach_msg(&msg, SEND_MSG, 40, 0, 0, 0), 0);
+	msg.bits = COPY_SEND | COMPLEX;
+	msg.remote = port;
+	msg.body[1] = carried;
+	check("port in a circle", mach_msg(&msg, SEND_MSG, 40, 0, 0, 0), 0x1000000a);
+	check("port not in a circle", port_type(carried), TYPE(RECEIVE));
+
+	/* A long chain of ports in ports, freed at once */
+	for (i = 0; i < 500; i++) {
+		msg = (struct msg){ .bits = MAKE_SEND | COMPLEX, .remote = other, .id = 1,
+				    .body = { 1, carried, 0, MOVE_RECEIVE << 16 } };
+		if (mach_msg(&msg, SEND_MSG, 40, 0, 0, 0))
+			break;
+		carried = other;
+		other = new_port();
+	}
+	check("chain of ports", i, 500);
+	check("free the chain", RPC(task, 3205, carried), 0);
+	check("chain is dead", port_type(port), TYPE(DEAD_NAME));
+	RPC(task, 3205, port);
+	RPC(task, 3205, other);
+}
+
+static void test_memory(void)
+{
+	u32 address, fixed;
+
+	check("vm_allocate", RPC(task, 3801, 0, 10000, 1), 0);
+	address = RESULT(0);
+	check("vm_allocate, zero", *(u32 *)(address + 8192), 0);
+	*(u32 *)(address + 8192) = 5;
+	check("vm_protect", RPC(task, 3803, address, 4096, 0, 1), 0);
+	check("vm_protect, read only", UNIX(116, (long)address, 0L), 14);
+	check("vm_protect, bad", RPC(task, 3803, address, 4096, 0, 0x40), 4);
+	check("vm_protect, maximum", RPC(task, 3803, address, 4096, 1, 7), 0);
+	check("vm_deallocate", RPC(task, 3802, address, 4096), 0);
+	check("vm_protect, not mapped", RPC(task, 3803, address, 4096, 0, 1), 1);
+	fixed = address + 4096;
+	check("vm_allocate, in use", RPC(task, 3801, fixed, 4096, 0), 3);
+	check("vm_allocate, fixed", RPC(task, 3801, address, 4096, 0), 0);
+	check("vm_allocate, fixed address", RESULT(0), address);
+	check("vm_allocate, overwrite", RPC(task, 3801, address, 12288, 0x4000), 0);
+	check("vm_allocate, overwritten", *(u32 *)(address + 8192), 0);
+	check("vm_deallocate, all", RPC(task, 3802, address, 12288), 0);
+	check("vm_allocate, nothing", RPC(task, 3801, 0, 0, 1), 0);
+	check("vm_allocate, too much", RPC(task, 3801, 0, 0xfffff000, 1), 3);
+	check("vm_deallocate, overflow", RPC(task, 3802, 0xfffff000, 0x2000), 4);
+
+	/* Aligned on 1 MB, shared with a child */
+	check("vm_map", RPC_RIGHT(task, 3812, COPY_SEND, 0, 0, 4096, 0xfffff, 1, 0, 0, 3, 7, 0), 0);
+	address = RESULT(0);
+	check("vm_map, aligned", address & 0xfffff, 0);
+	if (!do_fork()) {
+		*(u32 *)address = 99;
+		do_exit(0);
+	}
+	wait_for(-1);
+	check("vm_map, shared", *(u32 *)address, 99);
+	check("vm_map, free", RPC(task, 3802, address, 4096), 0);
+	check("vm_map, with an object",
+	      RPC_RIGHT(task, 3812, COPY_SEND, task, 0, 4096, 0, 1, 0, 0, 3, 7, 1), 4);
+}
+
+static void test_host(void)
+{
+	u32 host = MACH(29), clock, sec, now[2] = {};
+
+	check("host_info", RPC(host, 200, 1, 12), 0);
+	check("host_info count", RESULT(0), 12);
+	check("host_info cpus", RESULT(2), 2);
+	check("host_info cpu type", RESULT(4), 7);
+	check("host_info, old", RPC(host, 200, 1, 5), 0);
+	check("host_info count, old", RESULT(0), 5);
+	check("host_info, too small", RPC(host, 200, 1, 3), 5);
+	check("host_info, priorities", RPC(host, 200, 5, 8), 0);
+	check("host_info, unknown", RPC(host, 200, 99, 8), 4);
+	check("host_page_size", rpc_port(host, 202, 0, 0, 0, 0), 0);
+	check("host_page_size result", RESULT(0), 4096);
+	check("host_get_clock_service", RPC(host, 206, 1), 0);
+	clock = RESULT_PORT;
+	check("clock_get_time", rpc_port(clock, 1000, 0, 0, 0, 0), 0);
+	sec = RESULT(0);
+	check("gettimeofday", UNIX(116, P(now), 0L), 0);
+	check("clock_get_time, now", now[0] - sec <= 1, 1);
+	check("host_get_clock_service, bad", RPC(host, 206, 2), 4);
+	check("wrong port", RPC(host, 3204, 1), 4);
+	check("unknown request", RPC(task, 3499, 1), -303);
+	check("bad request", RPC(task, 3204, 1, 2), -304);
+}
+
+static void test_semaphores(void)
+{
+	u32 sem = new_semaphore(1), other = new_semaphore(0);
+
+	check("wait", MACH(36, (long)sem), 0);
+	check("timedwait", MACH(38, (long)sem, 0L, 20000000L), 49);
+	check("timedwait, bad time", MACH(38, (long)sem, 0L, 1000000000L), 18);
+	check("signal", MACH(33, (long)sem), 0);
+	check("signal_all, no waiter", MACH(34, (long)sem), 0);
+	check("wait_signal", MACH(37, (long)sem, (long)other), 0);
+	check("wait_signal, signalled", MACH(36, (long)other), 0);
+	check("timedwait_signal", MACH(39, (long)sem, (long)sem, 1L, 0L), 0);
+	check("wait_signal, bad signal", MACH(37, (long)sem, 0x7777L), 15);
+	check("wait, bad name", MACH(36, 0x7777L), 15);
+	check("wait, not a semaphore", MACH(36, (long)task), 4);
+	check("wait, receive right", MACH(36, (long)reply_port), 17);
+	check("create, bad value", RPC(task, 3418, 0, -1), 4);
+	check("destroy", RPC_RIGHT(task, 3419, COPY_SEND, sem), 0);
+	check("destroyed", MACH(33, (long)sem), 17);
+	check("destroy again", RPC_RIGHT(task, 3419, COPY_SEND, sem), 4);
+	check("destroy, not a semaphore", RPC_RIGHT(task, 3419, COPY_SEND, task), 4);
+	RPC(task, 3205, other);
+}
+
+/* What a new process does before anything else */
+static void start_task(void)
+{
+	task = MACH(28);
+	reply_port = MACH(26);
+}
+
+static u32 bootstrap(void)
+{
+	return RPC(task, 3409, 4) ? 0 : RESULT_PORT;
+}
+
+/* A child gets rights from its parent through the bootstrap port */
+static void test_processes(void)
+{
+	u32 port = new_port(), sem = new_semaphore(0), done = new_semaphore(0), old = task, i, name;
+	struct msg msg;
+	int pid, pid2;
+
+	check("no bootstrap port", bootstrap(), 0);
+	check("set_special_port", RPC_RIGHT(task, 3410, MAKE_SEND, port, 4), 0);
+	check("get_special_port", bootstrap(), port);
+	check("set_special_port, kernel", RPC_RIGHT(task, 3410, MAKE_SEND, port, 1), 4);
+	check("get_special_port, task", RPC(task, 3409, 1), 0);
+	check("get_special_port, task", RESULT_PORT, task);
+	RPC(task, 3206, port);
+
+	/* The child asks for the semaphores */
+	pid = do_fork();
+	if (!pid) {
+		start_task();
+		name = bootstrap();
+		msg = (struct msg){ .bits = COPY_SEND | MAKE_SEND_ONCE << 8, .remote = name,
+				    .local = reply_port, .id = 100 };
+		if (mach_msg(&msg, SEND_MSG | RCV_MSG, 24, sizeof(msg), reply_port, 0))
+			do_exit(1);
+		/* Semaphores, then the port of the parent */
+		if (msg.id != 200 || !(msg.bits & COMPLEX))
+			do_exit(2);
+		if (RPC(msg.body[7], 3204, RECEIVE) != 5)
+			do_exit(3);
+		if (RPC_RIGHT(task, 3419, COPY_SEND, msg.body[1]) != 4)
+			do_exit(4);
+		MACH(33, (long)msg.body[4]);
+		do_exit(MACH(36, (long)msg.body[1]) ? 5 : 0);
+	}
+	check("request", receive(port, 3 << 24, sizeof(in), 0), 0);
+	check("request id", in.id, 100);
+	check("request pid", in.body[10], pid);
+	msg = (struct msg){ .bits = MOVE_SEND_ONCE | COMPLEX, .remote = in.remote, .id = 200,
+			    .body = { 3, sem, 0, COPY_SEND << 16, done, 0, COPY_SEND << 16,
+				      old, 0, COPY_SEND << 16 } };
+	check("answer", mach_msg(&msg, SEND_MSG, 24 + 40, 0, 0, 0), 0);
+	check("child is ready", MACH(36, (long)done), 0);
+	check("signal the child", MACH(33, (long)sem), 0);
+	check("child", wait_for(pid), 0);
+
+	/* A server that dies without an answer */
+	pid = do_fork();
+	if (!pid) {
+		start_task();
+		name = new_port();
+		msg = (struct msg){ .bits = COPY_SEND | MAKE_SEND << 8, .remote = bootstrap(),
+				    .local = name, .id = 1 };
+		mach_msg(&msg, SEND_MSG, 24, 0, 0, 0);
+		receive(name, 0, sizeof(in), 0);
+		do_exit(0);
+	}
+	receive(port, 0, sizeof(in), 0);
+	msg = (struct msg){ .bits = COPY_SEND | MAKE_SEND_ONCE << 8, .remote = in.remote,
+			    .local = reply_port, .id = 2 };
+	check("server died", mach_msg(&msg, SEND_MSG | RCV_MSG, 24, sizeof(msg), reply_port, 0), 0);
+	check("server died, id", msg.id, 71);
+	wait_for(pid);
+	check("server died, name", port_type(in.remote), TYPE(DEAD_NAME));
+
+	/* Senders wait for room */
+	pid = do_fork();
+	if (!pid) {
+		start_task();
+		name = bootstrap();
+		for (i = 0; i < 100; i++)
+			if (send_simple(name, COPY_SEND, i, 0, 0))
+				do_exit(1);
+		do_exit(0);
+	}
+	msleep(20);
+	for (i = 0; i < 100 && !receive(port, 0, sizeof(in), 0) && in.id == i; i++)
+		;
+	check("messages in order", i, 100);
+	check("sender", wait_for(pid), 0);
+
+	/* A stop interrupts the system call */
+	pid = do_fork();
+	if (!pid) {
+		start_task();
+		name = new_semaphore(0);
+		send_simple(bootstrap(), COPY_SEND, 1, 0, 0);
+		if (receive(reply_port, 0, sizeof(in), 0) != 0x10004005)
+			do_exit(1);
+		send_simple(bootstrap(), COPY_SEND, 2, 0, 0);
+		do_exit(MACH(36, (long)name) == 14 ? 0 : 2);
+	}
+	for (i = 1; i <= 2; i++) {
+		receive(port, 0, sizeof(in), 0);
+		msleep(50);
+		UNIX(37, (long)pid, 17L);
+		msleep(50);
+		UNIX(37, (long)pid, 19L);
+	}
+	check("interrupted", wait_for(pid), 0);
+
+	/* Killed while it waits, and one that takes many names */
+	pid = do_fork();
+	if (!pid) {
+		start_task();
+		receive(reply_port, 0, sizeof(in), 0);
+	}
+	pid2 = do_fork();
+	if (!pid2) {
+		start_task();
+		for (i = 0; i < 1000; i++)
+			MACH(26);
+		do_exit(0);
+	}
+	msleep(50);
+	UNIX(37, (long)pid, 9L);
+	check("killed", wait_for(pid), 9);
+	check("many ports", wait_for(pid2), 0);
+
+	check("clear the bootstrap port", RPC_RIGHT(task, 3410, COPY_SEND, 0, 4), 0);
+	RPC_RIGHT(task, 3419, COPY_SEND, sem);
+	RPC_RIGHT(task, 3419, COPY_SEND, done);
+	RPC(task, 3205, port);
+}
+
+/* Several senders and receivers on both processors */
+static void test_load(void)
+{
+	u32 port = new_port(), i, j, sum = 0;
+
+	RPC_RIGHT(task, 3410, MAKE_SEND, port, 4);
+	for (i = 0; i < 4; i++) {
+		if (do_fork())
+			continue;
+		start_task();
+		for (j = 0; j < 100; j++) {
+			struct msg msg = { .bits = COPY_SEND | MAKE_SEND_ONCE << 8,
+					   .remote = bootstrap(), .local = reply_port, .id = j };
+
+			if (mach_msg(&msg, SEND_MSG | RCV_MSG, 24, sizeof(msg), reply_port, 0) ||
+			    msg.id != j + 1)
+				do_exit(1);
+			RPC(task, 3206, bootstrap());
+		}
+		do_exit(0);
+	}
+	for (i = 0; i < 400; i++) {
+		if (receive(port, 0, sizeof(in), 0))
+			break;
+		if (send_simple(in.remote, MOVE_SEND_ONCE, in.id + 1, 0, 0))
+			break;
+	}
+	check("requests under load", i, 400);
+	for (i = 0; i < 4; i++)
+		sum += wait_for(-1);
+	check("clients under load", sum, 0);
+	RPC_RIGHT(task, 3410, COPY_SEND, 0, 4);
+	RPC(task, 3205, port);
+}
+
+/*
+ * A second thread, to have something wait in the same process. It only uses
+ * trap_int81(), as the others have global variables.
+ */
+static volatile u32 thread_go, thread_done, thread_name, thread_wait, thread_result, thread_self;
+static u32 thread_stack[4096];
+
+__attribute__((used)) static void thread_main(void)
+{
+	static struct msg msg;
+
+	while (!thread_go)
+		asm volatile("pause");
+	thread_self = trap_int81(-27);
+	for (;;) {
+		trap_int81(-36, (long)thread_go);
+		if (thread_wait)
+			thread_result = trap_int81(-36, (long)thread_name);
+		else
+			thread_result = trap_int81(-31, P(&msg), (long)RCV_MSG, 0L,
+						   (long)sizeof(msg), (long)thread_name, 0L, 0L);
+		trap_int81(-33, (long)thread_done);
+	}
+}
+
+/* Before the Darwin interface is set up, with what glibc uses for a thread */
+static void linux_thread(void)
+{
+	asm volatile("int $0x80\n\t"
+		     "test %%eax, %%eax\n\t"
+		     "jnz 1f\n\t"
+		     "call enable_darwin\n\t"
+		     "call thread_main\n"
+		     "1:"
+		     : : "a" (120), "b" (0x10f00), "c" (thread_stack + ARRAY_SIZE(thread_stack))
+		     : "memory", "cc");
+}
+
+static void start_waiting(u32 name, int wait)
+{
+	thread_name = name;
+	thread_wait = wait;
+	thread_result = -1;
+	MACH(33, (long)thread_go);
+	msleep(100);
+}
+
+static void test_thread(void)
+{
+	u32 port = new_port(), other = new_port(), sem = new_semaphore(0);
+	struct msg msg;
+
+	thread_done = new_semaphore(0);
+	thread_go = new_semaphore(0);
+
+	start_waiting(port, 0);
+	check("other thread", thread_self && thread_self != (u32)MACH(27), 1);
+	check("send to a thread", send_simple(port, MAKE_SEND, 1, 0, 0), 0);
+	MACH(36, (long)thread_done);
+	check("receive in a thread", thread_result, 0);
+
+	start_waiting(port, 0);
+	msg = (struct msg){ .bits = MAKE_SEND | COMPLEX, .remote = other,
+			    .body = { 1, port, 0, MOVE_RECEIVE << 16 } };
+	check("move the port", mach_msg(&msg, SEND_MSG, 40, 0, 0, 0), 0);
+	MACH(36, (long)thread_done);
+	check("port moved while waiting", thread_result, 0x10004006);
+
+	start_waiting(other, 0);
+	MACH(36, (long)thread_done);
+	check("receive the port", thread_result, 0);
+	start_waiting(other, 0);
+	check("destroy the port", RPC(task, 3205, other), 0);
+	MACH(36, (long)thread_done);
+	check("port destroyed while waiting", thread_result, 0x10004009);
+
+	start_waiting(sem, 1);
+	MACH(34, (long)sem);
+	MACH(36, (long)thread_done);
+	check("signal_all", thread_result, 0);
+	start_waiting(sem, 1);
+	check("destroy the semaphore", RPC_RIGHT(task, 3419, COPY_SEND, sem), 0);
+	MACH(36, (long)thread_done);
+	check("semaphore destroyed while waiting", thread_result, 37);
+}
+
+static u32 rand_state = 1;
+
+static u32 rand(u32 n)
+{
+	rand_state = rand_state * 1103515245 + 12345;
+	return (rand_state >> 16) % n;
+}
+
+/*
+ * Messages made of plausible words in random order. The results do not matter,
+ * only that the kernel survives them, so this is for KASAN and the like.
+ */
+static void test_random(void)
+{
+	static const u32 dispositions[] = { 0, 16, 17, 18, 19, 20, 21, 22, 255 };
+	static const u32 ids[] = { 200, 206, 1000, 3201, 3204, 3205, 3206, 3207, 3208, 3214,
+				   3409, 3410, 3418, 3419, 3801, 3803, 3812 };
+	u32 words[16], i, j, n;
+	struct msg msg;
+	int pid = do_fork();
+
+	if (pid) {
+		check("random messages", wait_for(pid), 0);
+		return;
+	}
+	start_task();
+	for (i = 0; i < 8000; i++) {
+		if (i % 100 == 0) {
+			/* Never the address of anything in use */
+			for (j = 0; j < 10; j++)
+				words[j] = j < 6 ? new_port() : j;
+			words[10] = 0xffffffff;
+			words[11] = task;
+			words[12] = MACH(29);
+			words[13] = new_semaphore(1);
+			words[14] = 0x80000000;
+			words[15] = 0x12345678;
+		}
+#define DISPOSITION dispositions[rand(ARRAY_SIZE(dispositions))]
+		msg.bits = DISPOSITION | DISPOSITION << 8 | (rand(2) ? COMPLEX : 0);
+		msg.remote = words[rand(16)];
+		msg.local = words[rand(16)];
+		msg.id = ids[rand(ARRAY_SIZE(ids))];
+		for (j = 0; j < 20; j++)
+			msg.body[j] = words[rand(16)];
+		msg.body[0] = rand(4);
+		for (j = 1; j < 10; j += 3) {
+			if (rand(4)) {
+				msg.body[j + 2] = DISPOSITION << 16;
+			} else {
+				msg.body[j] = P(&reply);
+				msg.body[j + 1] = rand(1000);
+				msg.body[j + 2] = 1 << 24;
+			}
+		}
+		n = 24 + 4 * rand(20);
+		mach_msg(&msg, SEND_MSG | SEND_TIMEOUT | RCV_MSG | RCV_TIMEOUT, n,
+			 rand(4) ? sizeof(msg) : 4 * rand(30), words[rand(6)], 0);
+		MACH(33 + rand(2), (long)words[rand(16)]);
+		MACH(38, (long)words[rand(16)], 0L, 0L);
+	}
+	do_exit(0);
+}
+
+static void run(const char *name, long (*how)(long nr, ...))
+{
+	int before = checks;
+
+	variant = name;
+	trap = how;
+	start_task();
+	test_self();
+	test_ports();
+	test_messages();
+	test_complex();
+	test_memory();
+	test_host();
+	test_semaphores();
+	test_thread();
+	test_processes();
+	test_load();
+	test_random();
+	put(variant);
+	put(": ");
+	put_num(checks - before, 10);
+	put(" checks\n");
+}
+
+static long linux_call(long nr, long a, long b, long c)
+{
+	long ret;
+
+	asm volatile("int $0x80" : "=a" (ret)
+		     : "a" (nr), "b" (a), "c" (b), "d" (c) : "memory");
+	return ret;
+}
+
+__attribute__((used)) static void enable_darwin(void)
+{
+	long fd = linux_call(5, P("/proc/darwin_enable"), 1, 0);
+
+	if (linux_call(4, fd, P("1"), 1) != 1)
+		linux_call(252, 2, 0, 0);
+}
+
+void start_c(void)
+{
+	linux_thread();
+	enable_darwin();
+#ifdef SYSENTER
+	run("sysenter", trap_sysenter);
+#else
+	run("int 0x81", trap_int81);
+#endif
+	do_exit(failures ? 1 : 0);
+}
