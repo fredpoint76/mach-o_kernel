@@ -1237,7 +1237,7 @@ int begin_new_exec(struct linux_binprm * bprm)
 	me->personality &= ~bprm->per_clear;
 
 	clear_syscall_work_syscall_user_dispatch(me);
-	darwin_abi_clear(me);
+	darwin_exec();
 
 	if (bprm->secureexec) {
 		/* Make sure parent cannot signal privileged process. */

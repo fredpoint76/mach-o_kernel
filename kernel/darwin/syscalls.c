@@ -45,7 +45,7 @@ static void __user *user_ptr(u64 arg)
 			     (call)->abi32 ? DARWIN_NR32(name) : DARWIN_NR64(name), \
 			     (call)->args)
 
-static s64 darwin_fork(struct darwin_call *call)
+static s64 darwin_sys_fork(struct darwin_call *call)
 {
 	return darwin_arch_fork();
 }
@@ -545,7 +545,7 @@ static s64 darwin_getdtablesize(struct darwin_call *call)
 
 static const struct darwin_sysent darwin_sysent[] = {
 	[1]	= LINUX("i", exit_group),
-	[2]	= HANDLER("", darwin_fork),
+	[2]	= HANDLER("", darwin_sys_fork),
 	[3]	= LINUX("ipp", read),
 	[4]	= LINUX("ipp", write),
 	[5]	= HANDLER("pii", darwin_open),
@@ -631,7 +631,7 @@ int darwin_mach_register(const struct darwin_mach_ops *ops)
 }
 EXPORT_SYMBOL_GPL(darwin_mach_register);
 
-/* A trap in progress holds a reference on the module, so it cannot be here. */
+/* A callback in progress holds a reference on the module, so it cannot be here. */
 void darwin_mach_unregister(const struct darwin_mach_ops *ops)
 {
 	guard(spinlock)(&mach_ops_lock);
@@ -640,22 +640,47 @@ void darwin_mach_unregister(const struct darwin_mach_ops *ops)
 }
 EXPORT_SYMBOL_GPL(darwin_mach_unregister);
 
+static const struct darwin_mach_ops *mach_ops_get(void)
+{
+	guard(spinlock)(&mach_ops_lock);
+	if (mach_ops && try_module_get(mach_ops->owner))
+		return mach_ops;
+	return NULL;
+}
+
 long darwin_mach_trap(unsigned int nr, struct pt_regs *regs)
 {
-	const struct darwin_mach_ops *ops;
+	const struct darwin_mach_ops *ops = mach_ops_get();
 	long ret;
 
-	scoped_guard(spinlock, &mach_ops_lock) {
-		ops = mach_ops;
-		if (ops && !try_module_get(ops->owner))
-			ops = NULL;
-	}
 	if (!ops)
 		return KERN_INVALID_ARGUMENT;
 
 	ret = ops->trap(nr, regs);
 	module_put(ops->owner);
 	return ret;
+}
+
+void __darwin_fork(struct task_struct *child)
+{
+	const struct darwin_mach_ops *ops = mach_ops_get();
+
+	if (!ops)
+		return;
+	if (ops->fork)
+		ops->fork(child);
+	module_put(ops->owner);
+}
+
+void __darwin_release(void)
+{
+	const struct darwin_mach_ops *ops = mach_ops_get();
+
+	if (!ops)
+		return;
+	if (ops->release)
+		ops->release();
+	module_put(ops->owner);
 }
 
 int darwin_abi_enable(void)

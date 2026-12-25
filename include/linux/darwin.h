@@ -13,10 +13,26 @@ struct pt_regs;
  * Mach traps have no Linux equivalent. The system call entry only routes them:
  * whoever implements them registers here. The return value goes to the user
  * unchanged, as a kern_return_t or a port name.
+ *
+ * The other callbacks are optional and follow the life of a Darwin process, so
+ * that per-process state such as a port name space can be set up and freed.
+ * They may sleep. As the implementation can be loaded at any time, they may be
+ * called for a process it knows nothing about.
  */
 struct darwin_mach_ops {
 	struct module *owner;
 	long (*trap)(unsigned int nr, struct pt_regs *regs);
+	/*
+	 * The current process has created @child, which has not run yet. This
+	 * cannot fail: a missing state has to be dealt with by the traps.
+	 */
+	void (*fork)(struct task_struct *child);
+	/*
+	 * The program of the current process is gone: the last thread exits, or
+	 * exec has replaced it. The new program may not be a Darwin one, in
+	 * which case there is no further call for this process.
+	 */
+	void (*release)(void);
 };
 
 #ifdef CONFIG_DARWIN_SYSCALLS
@@ -31,15 +47,35 @@ int darwin_mach_register(const struct darwin_mach_ops *ops);
 void darwin_mach_unregister(const struct darwin_mach_ops *ops);
 
 void darwin_syscall_enter(struct pt_regs *regs);
+void __darwin_fork(struct task_struct *child);
+void __darwin_release(void);
 
 static inline bool darwin_abi_enabled(void)
 {
 	return test_syscall_work(DARWIN_ABI);
 }
 
-static inline void darwin_abi_clear(struct task_struct *tsk)
+/* In the parent, for a new process that has not run yet */
+static inline void darwin_fork(struct task_struct *child)
 {
-	clear_task_syscall_work(tsk, DARWIN_ABI);
+	if (test_task_syscall_work(child, DARWIN_ABI))
+		__darwin_fork(child);
+}
+
+/* The current process, now single-threaded, gets a new program */
+static inline void darwin_exec(void)
+{
+	if (darwin_abi_enabled()) {
+		__darwin_release();
+		clear_syscall_work(DARWIN_ABI);
+	}
+}
+
+/* The last thread of the current process exits */
+static inline void darwin_exit(void)
+{
+	if (darwin_abi_enabled())
+		__darwin_release();
 }
 
 #else /* !CONFIG_DARWIN_SYSCALLS */
@@ -56,7 +92,9 @@ static inline bool darwin_abi_enabled(void)
 	return false;
 }
 
-static inline void darwin_abi_clear(struct task_struct *tsk) { }
+static inline void darwin_fork(struct task_struct *child) { }
+static inline void darwin_exec(void) { }
+static inline void darwin_exit(void) { }
 
 #endif /* CONFIG_DARWIN_SYSCALLS */
 #endif /* _LINUX_DARWIN_H */

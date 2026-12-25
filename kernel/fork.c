@@ -50,6 +50,7 @@
 #include <linux/ns/ns_common_types.h>
 #include <linux/capability.h>
 #include <linux/cpu.h>
+#include <linux/darwin.h>
 #include <linux/cgroup.h>
 #include <linux/security.h>
 #include <linux/hugetlb.h>
@@ -2591,6 +2592,9 @@ __latent_entropy struct task_struct *copy_process(
 	uprobe_copy_process(p, clone_flags);
 
 	copy_oom_score_adj(clone_flags, p);
+
+	if (!(clone_flags & CLONE_THREAD))
+		darwin_fork(p);
 
 	return p;
 

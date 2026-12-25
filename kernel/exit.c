@@ -23,6 +23,7 @@
 #include <linux/iocontext.h>
 #include <linux/key.h>
 #include <linux/cpu.h>
+#include <linux/darwin.h>
 #include <linux/acct.h>
 #include <linux/tsacct_kern.h>
 #include <linux/file.h>
@@ -963,6 +964,9 @@ void __noreturn do_exit(long code)
 	 * abaility to do unwinds. So flush any pending unwinds here.
 	 */
 	unwind_deferred_task_exit(tsk);
+
+	if (group_dead)
+		darwin_exit();
 
 	exit_mm();
 
