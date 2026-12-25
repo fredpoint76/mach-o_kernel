@@ -87,11 +87,14 @@ struct mach_port *mach_port_alloc(enum mach_port_kind kind)
 		return NULL;
 	refcount_set(&port->refs, 1);
 	port->kind = kind;
+	init_waitqueue_head(&port->receivers);
 	if (kind == MACH_PORT_QUEUE) {
 		INIT_LIST_HEAD(&port->messages);
+		INIT_LIST_HEAD(&port->sets);
 		port->limit = MACH_PORT_QLIMIT_DEFAULT;
-		init_waitqueue_head(&port->receivers);
 		init_waitqueue_head(&port->senders);
+	} else if (kind == MACH_PORT_SET) {
+		INIT_LIST_HEAD(&port->members);
 	} else {
 		INIT_LIST_HEAD(&port->object);
 	}
@@ -113,12 +116,31 @@ void mach_port_put(struct mach_port *port)
 		WARN_ON_ONCE(!list_empty(&port->messages));
 	if (port->kind == MACH_PORT_THREAD)
 		put_pid(port->thread);
+	if (port->kind == MACH_PORT_QUEUE)
+		kfree(port->timer);
 	kfree(port);
+}
+
+static void member_remove(struct mach_member *member)
+{
+	list_del(&member->in_port);
+	list_del(&member->in_set);
+	kfree(member);
+}
+
+static void leave_sets(struct mach_port *port)
+{
+	struct mach_member *member, *next;
+
+	list_for_each_entry_safe(member, next, &port->sets, in_port)
+		member_remove(member);
 }
 
 /* All send rights become dead names, when somebody looks at them */
 static void port_kill(struct mach_port *port)
 {
+	struct mach_member *member, *next;
+
 	mach_assert_locked();
 	if (port->dead)
 		return;
@@ -126,10 +148,17 @@ static void port_kill(struct mach_port *port)
 	port->space = NULL;
 	if (port->kind == MACH_PORT_QUEUE) {
 		port->transit = NULL;
+		leave_sets(port);
+		if (port->timer)
+			mach_timer_stop(port->timer);
 		port->nr_messages = 0;
 		list_splice_tail_init(&port->messages, &dropped);
 		wake_up_all(&port->receivers);
 		wake_up_all(&port->senders);
+	} else if (port->kind == MACH_PORT_SET) {
+		list_for_each_entry_safe(member, next, &port->members, in_set)
+			member_remove(member);
+		wake_up_all(&port->receivers);
 	} else if (port->kind == MACH_PORT_SEMAPHORE) {
 		mach_semaphore_terminate(port);
 	}
@@ -202,6 +231,14 @@ static struct mach_entry *entry_by_port(struct mach_space *space, struct mach_po
 {
 	return rb_entry_safe(rb_find(port, &space->by_port, entry_find_cmp),
 			     struct mach_entry, node);
+}
+
+/* Of a port whose receive right is in the space */
+u32 mach_port_name(struct mach_space *space, struct mach_port *port)
+{
+	struct mach_entry *entry = entry_by_port(space, port);
+
+	return entry ? entry->name : MACH_PORT_NULL;
 }
 
 /* Takes over the reference on the port */
@@ -314,6 +351,7 @@ struct mach_right mach_right_take(struct mach_space *space, struct mach_entry *e
 	switch (disposition) {
 	case MACH_MSG_TYPE_MOVE_RECEIVE:
 		right.port->space = NULL;
+		leave_sets(right.port);
 		wake_up_all(&right.port->receivers);
 		if (entry->type & MACH_PORT_TYPE_SEND)
 			entry->type &= ~MACH_PORT_TYPE_RECEIVE;
@@ -427,6 +465,7 @@ int mach_port_allocate(struct mach_space *space, u32 right, u32 *name)
 {
 	struct mach_right receive = { .type = MACH_MSG_TYPE_MOVE_RECEIVE };
 	struct mach_entry *entry;
+	struct mach_port *set;
 	int ret;
 
 	switch (right) {
@@ -444,7 +483,16 @@ int mach_port_allocate(struct mach_space *space, u32 right, u32 *name)
 			entry->urefs = 1;
 		return ret;
 	case MACH_PORT_RIGHT_PORT_SET:
-		return KERN_NOT_SUPPORTED;
+		set = mach_port_alloc(MACH_PORT_SET);
+		if (!set)
+			return KERN_RESOURCE_SHORTAGE;
+		*name = unused_name(space);
+		ret = entry_add(space, *name, set, MACH_PORT_TYPE_PORT_SET, &entry);
+		if (ret)
+			mach_port_put(set);
+		else
+			set->space = space;
+		return ret;
 	default:
 		return KERN_INVALID_VALUE;
 	}
@@ -455,7 +503,7 @@ static void entry_destroy(struct mach_space *space, struct mach_entry *entry)
 {
 	struct mach_right right = {};
 
-	if (entry->type & MACH_PORT_TYPE_RECEIVE)
+	if (entry->type & (MACH_PORT_TYPE_RECEIVE | MACH_PORT_TYPE_PORT_SET))
 		right.type = MACH_MSG_TYPE_MOVE_RECEIVE;
 	else if (entry->type & MACH_PORT_TYPE_SEND_ONCE)
 		right.type = MACH_MSG_TYPE_MOVE_SEND_ONCE;
@@ -528,7 +576,7 @@ int mach_port_get_refs(struct mach_space *space, u32 name, u32 right, u32 *refs)
 		return KERN_INVALID_NAME;
 	if (!(entry->type & MACH_PORT_TYPE(right)))
 		*refs = 0;
-	else if (right == MACH_PORT_RIGHT_RECEIVE)
+	else if (right == MACH_PORT_RIGHT_RECEIVE || right == MACH_PORT_RIGHT_PORT_SET)
 		*refs = 1;
 	else
 		*refs = entry->urefs;
@@ -556,12 +604,13 @@ int mach_port_mod_refs(struct mach_space *space, u32 name, u32 right, s32 delta)
 
 	switch (right) {
 	case MACH_PORT_RIGHT_RECEIVE:
+	case MACH_PORT_RIGHT_PORT_SET:
 	case MACH_PORT_RIGHT_SEND_ONCE:
 		if (!delta)
 			return KERN_SUCCESS;
 		if (delta != -1)
 			return KERN_INVALID_VALUE;
-		if (right == MACH_PORT_RIGHT_SEND_ONCE) {
+		if (right != MACH_PORT_RIGHT_RECEIVE) {
 			entry_destroy(space, entry);
 			return KERN_SUCCESS;
 		}
@@ -598,6 +647,153 @@ struct mach_port *mach_port_find_receive(struct mach_space *space, u32 name, int
 		return NULL;
 	*err = KERN_SUCCESS;
 	return entry->port;
+}
+
+/* Port sets */
+
+/* One message is for one thread, which goes back to sleep if it comes too late */
+void mach_wake_receivers(struct mach_port *port)
+{
+	struct mach_member *member;
+
+	mach_assert_locked();
+	wake_up_interruptible(&port->receivers);
+	list_for_each_entry(member, &port->sets, in_port)
+		wake_up_interruptible(&member->set->receivers);
+}
+
+/* The first member with a message */
+struct mach_port *mach_set_next(struct mach_port *set)
+{
+	struct mach_member *member;
+
+	mach_assert_locked();
+	list_for_each_entry(member, &set->members, in_set)
+		if (!list_empty(&member->port->messages))
+			return member->port;
+	return NULL;
+}
+
+int mach_set_find(struct mach_space *space, u32 name, struct mach_port **set)
+{
+	struct mach_entry *entry;
+
+	if (name == MACH_PORT_NULL || name == MACH_PORT_DEAD)
+		return KERN_INVALID_RIGHT;
+	entry = mach_entry_find(space, name);
+	if (!entry)
+		return KERN_INVALID_NAME;
+	if (!(entry->type & MACH_PORT_TYPE_PORT_SET))
+		return KERN_INVALID_RIGHT;
+	*set = entry->port;
+	return KERN_SUCCESS;
+}
+
+static struct mach_member *find_member(struct mach_port *port, struct mach_port *set)
+{
+	struct mach_member *member;
+
+	list_for_each_entry(member, &port->sets, in_port)
+		if (member->set == set)
+			return member;
+	return NULL;
+}
+
+/* After a message from @port, the other members get their turn */
+void mach_set_rotate(struct mach_port *set, struct mach_port *port)
+{
+	mach_assert_locked();
+	list_move_tail(&find_member(port, set)->in_set, &set->members);
+}
+
+static int set_add(struct mach_port *port, struct mach_port *set)
+{
+	struct mach_member *member;
+
+	if (find_member(port, set))
+		return KERN_ALREADY_IN_SET;
+	member = kzalloc_obj(*member, GFP_KERNEL_ACCOUNT);
+	if (!member)
+		return KERN_RESOURCE_SHORTAGE;
+	member->port = port;
+	member->set = set;
+	list_add_tail(&member->in_port, &port->sets);
+	list_add_tail(&member->in_set, &set->members);
+	if (!list_empty(&port->messages))
+		wake_up_interruptible(&set->receivers);
+	return KERN_SUCCESS;
+}
+
+int mach_set_insert(struct mach_space *space, u32 name, u32 set_name)
+{
+	struct mach_port *port, *set;
+	int err;
+
+	port = mach_port_find_receive(space, name, &err);
+	if (!port)
+		return err;
+	return mach_set_find(space, set_name, &set) ?: set_add(port, set);
+}
+
+int mach_set_extract(struct mach_space *space, u32 name, u32 set_name)
+{
+	struct mach_member *member;
+	struct mach_port *port, *set;
+	int err;
+
+	port = mach_port_find_receive(space, name, &err);
+	if (!port)
+		return err;
+	err = mach_set_find(space, set_name, &set);
+	if (err)
+		return err;
+	member = find_member(port, set);
+	if (!member)
+		return KERN_NOT_IN_SET;
+	member_remove(member);
+	return KERN_SUCCESS;
+}
+
+/* Out of all sets, then into one unless @set_name is null */
+int mach_set_move(struct mach_space *space, u32 name, u32 set_name)
+{
+	struct mach_port *port, *set = NULL;
+	int err;
+
+	port = mach_port_find_receive(space, name, &err);
+	if (!port)
+		return err;
+	if (set_name != MACH_PORT_NULL) {
+		err = mach_set_find(space, set_name, &set);
+		if (err)
+			return err;
+	}
+	leave_sets(port);
+	return set ? set_add(port, set) : KERN_SUCCESS;
+}
+
+/* The caller frees the array, which is NULL if it is empty */
+int mach_set_members(struct mach_space *space, u32 set_name, u32 **names, u32 *count)
+{
+	struct mach_member *member;
+	struct mach_port *set;
+	int err;
+
+	*names = NULL;
+	*count = 0;
+	err = mach_set_find(space, set_name, &set);
+	if (err)
+		return err;
+	*count = list_count_nodes(&set->members);
+	if (!*count)
+		return KERN_SUCCESS;
+	*names = kvmalloc_array(*count, sizeof(u32), GFP_KERNEL_ACCOUNT);
+	if (!*names)
+		return KERN_RESOURCE_SHORTAGE;
+	*count = 0;
+	list_for_each_entry(member, &set->members, in_set)
+		(*names)[(*count)++] = mach_port_name(space, member->port);
+	return KERN_SUCCESS;
 }
 
 /* Kernel objects of a process */

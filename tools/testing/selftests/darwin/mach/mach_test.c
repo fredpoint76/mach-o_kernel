@@ -236,6 +236,7 @@ static u32 send_simple(u32 port, u32 disposition, u32 id, u32 option, u32 timeou
 }
 
 static struct msg in;
+static u32 task_clock;
 
 static u32 receive(u32 port, u32 option, u32 size, u32 timeout)
 {
@@ -346,7 +347,6 @@ static void test_messages(void)
 	check("receive, timeout", receive(port, RCV_TIMEOUT, sizeof(in), 20), 0x10004003);
 	check("receive, bad name", receive(0x7777, 0, sizeof(in), 0), 0x10004002);
 	check("receive, send right", receive(task, 0, sizeof(in), 0), 0x10004002);
-	check("receive, bad trailer", receive(port, 9 << 24, sizeof(in), 0), 0x1000400f);
 	check("send, too small", mach_msg(&msg, SEND_MSG, 20, 0, 0, 0), 0x10000008);
 	check("send, bad address", mach_msg((void *)4, SEND_MSG, 24, 0, 0, 0), 0x10000002);
 	check("send, no right", send_simple(port, COPY_SEND, 1, 0, 0), 0x10000003);
@@ -496,6 +496,12 @@ static void test_port_state(void)
 	check("set_context, null", RPC(task, 3229, 0, 1, 0), 17);
 	check("set_context, bad name", RPC(task, 3229, 0x7777, 1, 0), 15);
 	send_simple(port, MAKE_SEND, 1, 0, 0);
+	/* What CoreFoundation asks for */
+	send_simple(port, MAKE_SEND, 6, 0, 0);
+	check("policy trailer", receive(port, 7 << 24, sizeof(in), 0), 0);
+	check("policy trailer size", in.body[2], 68);
+	check("policy trailer, pid", in.body[11], UNIX(20));
+	check("policy trailer, result", in.body[16] | in.body[17], 0);
 	check("context trailer", receive(port, 4 << 24, sizeof(in), 0), 0);
 	check("context trailer, size", in.body[2], 60);
 	check("context trailer, low", in.body[14], 0x1234);
@@ -539,6 +545,17 @@ static void test_port_state(void)
 	check("send ports, bad one", mach_msg(&msg, SEND_MSG, 28 + 4 * OOL_WORDS, 0, 0, 0), 0x1000000a);
 	OOL_SIZE(&msg.body[1]) = 0x40000001;
 	check("send ports, too many", mach_msg(&msg, SEND_MSG, 28 + 4 * OOL_WORDS, 0, 0, 0), 0x1000000d);
+
+	/* 32 ports, then the masks, behaviors and flavors that are in use */
+	check("get_exception_ports", RPC(task, 3414, 0x7fe), 0);
+	check("exception ports size", reply.size, 24 + 4 + 32 * 12 + 8 + 4 + 12);
+	check("exception ports, ports", reply.body[0], 32);
+	check("exception ports, no port", reply.body[1], 0);
+	check("exception ports, count", reply.body[99], 1);
+	check("exception ports, mask", reply.body[100], 0x7fe);
+	check("get_exception_ports, nothing", RPC(task, 3414, 0), 0);
+	check("exception ports, no count", reply.body[99], 0);
+	check("get_exception_ports, bad mask", RPC(task, 3414, 1), 4);
 
 	/* mach_ports_register() and mach_ports_lookup(), which a child inherits */
 	msg = (struct msg){ .bits = COPY_SEND | MAKE_SEND_ONCE << 8 | COMPLEX, .remote = task,
@@ -717,6 +734,216 @@ static void test_semwait(void)
 	check("semwait, bad name", UNIX(334, 0x7777L, 0L), 22);
 	RPC(task, 3205, sem);
 	RPC(task, 3205, other);
+}
+
+static u32 insert_member(u32 port, u32 set)
+{
+	return RPC(task, 3226, port, set);
+}
+
+/* The names of the members, as a sum, and their number */
+static u32 members(u32 set, u32 *sum)
+{
+	const u32 *names;
+	u32 count, i;
+
+	*sum = 0;
+	if (RPC(task, 3211, set))
+		return ~0U;
+	count = reply.body[1 + OOL_WORDS + 2];
+	names = (const u32 *)OOL_ADDRESS(&reply.body[1]);
+	check("set status size", OOL_SIZE(&reply.body[1]), count * 4);
+	check("set status type", OOL_FLAGS(&reply.body[1]) >> 24, 1);
+	for (i = 0; i < count; i++)
+		*sum += names[i];
+	if (count)
+		check("free the names", RPC(task, VM_DEALLOCATE, ADDR(names), ADDR(count * 4)), 0);
+	return count;
+}
+
+static void test_port_sets(void)
+{
+	u32 a = new_port(), b = new_port(), set, other, sum, i;
+	struct msg msg;
+
+	check("allocate set", RPC(task, 3204, PORT_SET), 0);
+	set = RESULT(0);
+	RPC(task, 3204, PORT_SET);
+	other = RESULT(0);
+	check("type of set", port_type(set), TYPE(PORT_SET));
+	check("refs of set", port_refs(set, PORT_SET), 1);
+	check("empty set", members(set, &sum), 0);
+	check("insert member", insert_member(a, set), 0);
+	check("insert member again", insert_member(a, set), 11);
+	check("insert member, other set", insert_member(a, other), 0);
+	check("insert second member", insert_member(b, set), 0);
+	check("insert member, no name", insert_member(0x7777, set), 15);
+	check("insert member, no set", insert_member(a, 0x7777), 15);
+	check("insert member, null", insert_member(0, set), 17);
+	check("insert member, null set", insert_member(a, 0), 17);
+	check("insert member, set in set", insert_member(other, set), 17);
+	check("insert member, port as set", insert_member(a, b), 17);
+	check("members", members(set, &sum), 2);
+	check("names of members", sum, a + b);
+	check("status of a port", RPC(task, 3211, a), 17);
+
+	check("send to set", send_simple(set, MAKE_SEND, 1, 0, 0), 0x10000003);
+	check("deallocate set", RPC(task, 3206, set), 17);
+	check("insert right for set", RPC_RIGHT(task, 3214, MAKE_SEND, set, 0x5003), 0x1000000a);
+	/* The right to reply was dropped */
+	check("reply right", receive(reply_port, RCV_TIMEOUT, sizeof(in), 0), 0);
+	check("reply right notification", in.id, 71);
+	check("receive from empty set", receive(set, RCV_TIMEOUT, sizeof(in), 0), 0x10004003);
+
+	/* No member keeps the others waiting */
+	for (i = 0; i < 3; i++)
+		check("send to a", send_simple(a, MAKE_SEND, 100 + i, 0, 0), 0);
+	check("send to b", send_simple(b, MAKE_SEND, 200, 0, 0), 0);
+	check("receive from set", receive(set, 0, sizeof(in), 0), 0);
+	check("first is from a", in.local, a);
+	check("first of a", in.id, 100);
+	check("receive from set again", receive(set, 0, sizeof(in), 0), 0);
+	check("second is from b", in.local, b);
+	check("first of b", in.id, 200);
+	check("receive, too large", receive(set, RCV_LARGE, 8, 0), 0x10004004);
+	check("receive from other set", receive(other, 0, sizeof(in), 0), 0);
+	check("name in other set", in.local, a);
+	check("receive from member", receive(a, 0, sizeof(in), 0), 0);
+	check("last of a", in.id, 102);
+	check("set is empty", receive(set, RCV_TIMEOUT, sizeof(in), 10), 0x10004003);
+
+	/* Only the last set remains after a move */
+	check("move member", RPC(task, 3212, a, other), 0);
+	check("members after move", members(set, &sum), 1);
+	check("extract, not a member", RPC(task, 3227, a, set), 12);
+	check("extract member", RPC(task, 3227, a, other), 0);
+	check("move into set", RPC(task, 3212, a, set), 0);
+	check("move, bad set", RPC(task, 3212, a, 0xffffffff), 17);
+	check("move, no set", RPC(task, 3212, a, 0x7777), 15);
+	check("move out of all", RPC(task, 3212, a, 0), 0);
+	check("members after move out", members(set, &sum), 1);
+
+	/* The port leaves when its receive right goes elsewhere, or away */
+	insert_member(a, set);
+	msg = (struct msg){ .bits = COMPLEX | MAKE_SEND, .remote = b, .id = 1,
+			    .body = { 1, a, 0, MOVE_RECEIVE << 16 } };
+	check("send receive right", mach_msg(&msg, SEND_MSG, 40, 0, 0, 0), 0);
+	check("members after right left", members(set, &sum), 1);
+	check("get receive right back", receive(set, 0, sizeof(in), 0), 0);
+	a = in.body[1];
+	check("members after right came back", members(set, &sum), 1);
+	insert_member(a, set);
+	check("destroy member", RPC(task, 3205, a), 0);
+	check("members after destroy", members(set, &sum), 1);
+	check("name of last member", sum, b);
+
+	check("destroy set", RPC(task, 3205, set), 0);
+	check("mod_refs of set", RPC(task, 3208, other, PORT_SET, 1), 18);
+	check("destroy set by mod_refs", RPC(task, 3208, other, PORT_SET, -1), 0);
+	check("no more set", RPC(task, 3201, other), 15);
+	check("member of destroyed set", port_type(b), TYPE(RECEIVE));
+	RPC(task, 3205, b);
+}
+
+/* What mach_absolute_time() gives */
+static unsigned long long now(void)
+{
+	RPC(task_clock, 1000);
+	return RESULT(0) * 1000000000ULL + RESULT(1);
+}
+
+#ifdef __i386__
+#define TIME_ARG(x)	(long)(x), (long)((x) >> 32)
+#else
+#define TIME_ARG(x)	(long)(x)
+#endif
+
+static void test_timers(void)
+{
+	u32 timer, set, port, clock_right, i;
+	unsigned long long start, when, armed;
+
+	check("clock", RPC(MACH(29), 206, 0), 0);
+	clock_right = RESULT_PORT;
+	task_clock = clock_right;
+
+	timer = MACH(91);
+	check("timer type", port_type(timer), TYPE(RECEIVE));
+	RPC(task, 3204, PORT_SET);
+	set = RESULT(0);
+	insert_member(timer, set);
+	for (i = 0; i < 2; i++) {
+		start = now();
+		when = start + 30000000;
+		check("arm", MACH(93, (long)timer, TIME_ARG(when)), 0);
+		check("timer message", receive(i ? timer : set, RCV_TIMEOUT, sizeof(in), 5000), 0);
+		check("not too early", now() >= when, 1);
+		check("timer message name", in.local, timer);
+		check("timer message bits", in.bits, MOVE_SEND << 8);
+		check("timer message size", in.size, 48);
+		check("timer message id", in.id, 0);
+		check("timer message data", in.body[0] | in.body[5], 0);
+	}
+	check("no other message", receive(set, RCV_TIMEOUT, sizeof(in), 50), 0x10004003);
+
+	/* In the past, and twice without receiving */
+	MACH(93, (long)timer, TIME_ARG(start));
+	msleep(20);
+	MACH(93, (long)timer, TIME_ARG(start));
+	msleep(20);
+	check("late timer", receive(set, RCV_TIMEOUT, sizeof(in), 0), 0);
+	check("only one message", receive(set, RCV_TIMEOUT, sizeof(in), 0), 0x10004003);
+
+	/* Later replaces sooner */
+	MACH(93, (long)timer, TIME_ARG(now() + 20000000));
+	when = now() + 3600000000000ULL;
+	MACH(93, (long)timer, TIME_ARG(when));
+	check("put off", receive(set, RCV_TIMEOUT, sizeof(in), 60), 0x10004003);
+	armed = 1;
+	check("cancel", MACH(94, (long)timer, P(&armed)), 0);
+	check("cancelled time", armed == when, 1);
+	check("cancel again", MACH(94, (long)timer, P(&armed)), 0);
+	check("nothing to cancel", armed == 0, 1);
+	check("cancel, no result", MACH(94, (long)timer, 0L), 0);
+	check("cancel, bad address", MACH(94, (long)timer, 1L), 5);
+	when = ~0ULL;
+	check("arm for ever", MACH(93, (long)timer, TIME_ARG(when)), 0);
+	check("not yet", receive(set, RCV_TIMEOUT, sizeof(in), 10), 0x10004003);
+
+	port = new_port();
+	check("arm a port", MACH(93, (long)port, TIME_ARG(when)), 4);
+	check("cancel a port", MACH(94, (long)port, 0L), 4);
+	check("destroy a port", MACH(92, (long)port), 4);
+	check("destroy nothing", MACH(92, 0x7777L), 15);
+	check("arm a set", MACH(93, (long)set, TIME_ARG(when)), 17);
+	check("destroy timer", MACH(92, (long)timer), 0);
+	check("no more timer", RPC(task, 3201, timer), 15);
+	/* Races between the end of timers and their expiry; the last one stays */
+	for (i = 0; i < 300; i++) {
+		timer = MACH(91);
+		MACH(93, (long)timer, TIME_ARG(now() + 50000 + i * 300));
+		if (i % 2)
+			receive(timer, RCV_TIMEOUT, sizeof(in), 0);
+		if (i < 299)
+			check("destroy armed timer", MACH(92, (long)timer), 0);
+	}
+	when = now() + 3600000000000ULL;
+	MACH(93, (long)timer, TIME_ARG(when));
+
+	when = now() + 20000000;
+	check("wait_until", MACH(90, TIME_ARG(when)), 0);
+	check("waited", now() >= when, 1);
+	check("wait_until, past", MACH(90, TIME_ARG(start)), 0);
+	when = now() + 10000000;
+	check("thread_switch, wait", MACH(61, 0L, 2L, 20L), 0);
+	check("thread_switch waited", now() >= when, 1);
+	check("thread_switch", MACH(61, 0L, 0L, 0L), 0);
+	check("thread_switch, depress", MACH(61, 0L, 1L, 1L), 0);
+	check("thread_switch, bad option", MACH(61, 0L, 3L, 0L), 4);
+	check("swtch_pri", MACH(59, 0L), 0);
+	check("swtch", MACH(60), 0);
+	RPC(task, 3205, port);
+	RPC(task, 3205, set);
 }
 
 static void test_semaphores(void)
@@ -1043,6 +1270,24 @@ static void test_thread(void)
 	MACH(36, (long)thread_done);
 	check("port destroyed while waiting", thread_result, 0x10004009);
 
+	port = new_port();
+	RPC(task, 3204, PORT_SET);
+	other = RESULT(0);
+	start_waiting(other, 0);
+	check("send outside of the set", send_simple(port, MAKE_SEND, 1, 0, 0), 0);
+	insert_member(port, other);
+	MACH(36, (long)thread_done);
+	check("insert a port with a message", thread_result, 0);
+	start_waiting(other, 0);
+	check("send to a member", send_simple(port, MAKE_SEND, 1, 0, 0), 0);
+	MACH(36, (long)thread_done);
+	check("receive from a set in a thread", thread_result, 0);
+	start_waiting(other, 0);
+	check("destroy the set", RPC(task, 3205, other), 0);
+	MACH(36, (long)thread_done);
+	check("set destroyed while waiting", thread_result, 0x10004009);
+	RPC(task, 3205, port);
+
 	start_waiting(sem, 1);
 	MACH(34, (long)sem);
 	MACH(36, (long)thread_done);
@@ -1069,7 +1314,7 @@ static void test_random(void)
 {
 	static const u32 dispositions[] = { 0, 16, 17, 18, 19, 20, 21, 22, 255 };
 	static const u32 ids[] = { 200, 206, 1000, 3201, 3204, 3205, 3206, 3207, 3208, 3214,
-				   3217, 3218, 3228, 3229, 3403, 3404, 3409, 3410, 3418, 3419,
+				   3211, 3212, 3217, 3218, 3226, 3227, 3228, 3229, 3403, 3404, 3409, 3410, 3414, 3418, 3419,
 				   3616, VM_ALLOCATE, VM_PROTECT, VM_MAP };
 	u32 words[16], i, j, n;
 	struct msg msg;
@@ -1085,6 +1330,8 @@ static void test_random(void)
 			/* Never the address of anything in use */
 			for (j = 0; j < 10; j++)
 				words[j] = j < 6 ? new_port() : j;
+			words[4] = RPC(task, 3204, PORT_SET) ? 0 : RESULT(0);
+			words[5] = MACH(91);
 			words[10] = 0xffffffff;
 			words[11] = task;
 			words[12] = MACH(29);
@@ -1114,6 +1361,7 @@ static void test_random(void)
 			 rand(4) ? sizeof(msg) : 4 * rand(30), words[rand(6)], 0);
 		MACH(33 + rand(2), (long)words[rand(16)]);
 		MACH(38, (long)words[rand(16)], 0L, 0L);
+		MACH(92 + rand(3), (long)words[rand(16)], 0L, 0L);
 	}
 	do_exit(0);
 }
@@ -1134,6 +1382,8 @@ static void run(const char *name, long (*how)(long nr, ...))
 	test_memory64();
 	test_overwrite();
 	test_host();
+	test_port_sets();
+	test_timers();
 	test_semaphores();
 	test_semwait();
 	test_thread();
