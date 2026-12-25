@@ -46,6 +46,12 @@ int darwin_abi_enable(void);
 int darwin_mach_register(const struct darwin_mach_ops *ops);
 void darwin_mach_unregister(const struct darwin_mach_ops *ops);
 
+/*
+ * mprotect() on the current process, for vm_protect(). Mapping and unmapping
+ * can use vm_mmap() and vm_munmap(). Takes PROT_* flags, returns -errno.
+ */
+int darwin_mprotect(unsigned long start, size_t len, unsigned long prot);
+
 void darwin_syscall_enter(struct pt_regs *regs);
 void __darwin_fork(struct task_struct *child);
 void __darwin_release(void);

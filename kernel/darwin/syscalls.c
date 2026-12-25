@@ -683,6 +683,16 @@ void __darwin_release(void)
 	module_put(ops->owner);
 }
 
+int darwin_mprotect(unsigned long start, size_t len, unsigned long prot)
+{
+	const u64 args[DARWIN_MAX_ARGS] = { start, len, prot };
+
+	if (IS_ENABLED(CONFIG_X86_64))
+		return darwin_linux_syscall(false, DARWIN_NR64(mprotect), args);
+	return darwin_linux_syscall(true, DARWIN_NR32(mprotect), args);
+}
+EXPORT_SYMBOL_GPL(darwin_mprotect);
+
 int darwin_abi_enable(void)
 {
 	/*
