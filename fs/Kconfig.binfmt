@@ -142,6 +142,23 @@ config BINFMT_ZFLAT
 	help
 	  Support FLAT format compressed binaries
 
+config BINFMT_MACHO
+	tristate "Kernel support for Mach-O and FAT Mach-O binaries"
+	depends on MMU && (X86 || ARM64)
+	help
+	  Mach-O (Mach Object) is a format for libraries and executables used
+	  by the Mach and Darwin operating systems on multiple architectures.
+	  Saying Y here will enable your kernel to run Mach-O binaries built
+	  for your platform.  If the program or library is a FAT Mach-O
+	  binary then it may be run on any platform where an appropriate
+	  binary exists.
+
+	  Only static executables are supported for now. Darwin system calls
+	  are not translated by this loader itself.
+
+	  To compile this as a module, choose M here: the module will be
+	  called binfmt_mach-o.
+
 config BINFMT_MISC
 	tristate "Kernel support for MISC binaries"
 	help
