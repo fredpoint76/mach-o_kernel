@@ -59,7 +59,6 @@
 #define MACH_RCV_INVALID_DATA		0x10004008
 #define MACH_RCV_PORT_DIED		0x10004009
 #define MACH_RCV_BODY_ERROR		0x1000400c
-#define MACH_RCV_INVALID_TRAILER	0x1000400f
 
 /* mach_msg_option_t */
 #define MACH_SEND_MSG			0x00000001
@@ -143,7 +142,12 @@ struct mach_msg_descriptor64 {
 #define MACH_MSG_FLAGS(deallocate, copy, disposition, type) \
 	((deallocate) | (copy) << 8 | (disposition) << 16 | (u32)(type) << 24)
 
-/* The receiver chooses how much of the trailer it gets, from the start */
+/*
+ * The receiver chooses how much of the trailer it gets, from the start. This is
+ * the layout since Mac OS X 10.6. Before that there was no context, so that the
+ * full trailer was as long as the one with the context is, and what follows the
+ * audit token was 0 without a security policy.
+ */
 struct mach_msg_trailer {
 	u32	type;
 	u32	size;
@@ -151,6 +155,8 @@ struct mach_msg_trailer {
 	u32	sender[2];	/* effective uid and gid */
 	u32	audit[8];	/* audit id, euid, egid, uid, gid, pid, session, 0 */
 	u32	context[2];
+	u32	allowed;	/* By a security policy, if there is one */
+	u32	sender_label;
 };
 
 /* How messages of the interface generator describe their data */
@@ -186,6 +192,9 @@ struct mig_ndr_record {
 #define VM_INHERIT_SHARE		0
 #define VM_INHERIT_COPY			1
 #define VM_INHERIT_NONE			2
+
+#define EXC_MASK_VALID			0x7fe
+#define EXC_TYPES_MAX			32
 
 #define SWITCH_OPTION_NONE		0
 #define SWITCH_OPTION_DEPRESS		1

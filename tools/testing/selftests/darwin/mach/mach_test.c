@@ -347,7 +347,6 @@ static void test_messages(void)
 	check("receive, timeout", receive(port, RCV_TIMEOUT, sizeof(in), 20), 0x10004003);
 	check("receive, bad name", receive(0x7777, 0, sizeof(in), 0), 0x10004002);
 	check("receive, send right", receive(task, 0, sizeof(in), 0), 0x10004002);
-	check("receive, bad trailer", receive(port, 9 << 24, sizeof(in), 0), 0x1000400f);
 	check("send, too small", mach_msg(&msg, SEND_MSG, 20, 0, 0, 0), 0x10000008);
 	check("send, bad address", mach_msg((void *)4, SEND_MSG, 24, 0, 0, 0), 0x10000002);
 	check("send, no right", send_simple(port, COPY_SEND, 1, 0, 0), 0x10000003);
@@ -497,6 +496,12 @@ static void test_port_state(void)
 	check("set_context, null", RPC(task, 3229, 0, 1, 0), 17);
 	check("set_context, bad name", RPC(task, 3229, 0x7777, 1, 0), 15);
 	send_simple(port, MAKE_SEND, 1, 0, 0);
+	/* What CoreFoundation asks for */
+	send_simple(port, MAKE_SEND, 6, 0, 0);
+	check("policy trailer", receive(port, 7 << 24, sizeof(in), 0), 0);
+	check("policy trailer size", in.body[2], 68);
+	check("policy trailer, pid", in.body[11], UNIX(20));
+	check("policy trailer, result", in.body[16] | in.body[17], 0);
 	check("context trailer", receive(port, 4 << 24, sizeof(in), 0), 0);
 	check("context trailer, size", in.body[2], 60);
 	check("context trailer, low", in.body[14], 0x1234);
@@ -540,6 +545,17 @@ static void test_port_state(void)
 	check("send ports, bad one", mach_msg(&msg, SEND_MSG, 28 + 4 * OOL_WORDS, 0, 0, 0), 0x1000000a);
 	OOL_SIZE(&msg.body[1]) = 0x40000001;
 	check("send ports, too many", mach_msg(&msg, SEND_MSG, 28 + 4 * OOL_WORDS, 0, 0, 0), 0x1000000d);
+
+	/* 32 ports, then the masks, behaviors and flavors that are in use */
+	check("get_exception_ports", RPC(task, 3414, 0x7fe), 0);
+	check("exception ports size", reply.size, 24 + 4 + 32 * 12 + 8 + 4 + 12);
+	check("exception ports, ports", reply.body[0], 32);
+	check("exception ports, no port", reply.body[1], 0);
+	check("exception ports, count", reply.body[99], 1);
+	check("exception ports, mask", reply.body[100], 0x7fe);
+	check("get_exception_ports, nothing", RPC(task, 3414, 0), 0);
+	check("exception ports, no count", reply.body[99], 0);
+	check("get_exception_ports, bad mask", RPC(task, 3414, 1), 4);
 
 	/* mach_ports_register() and mach_ports_lookup(), which a child inherits */
 	msg = (struct msg){ .bits = COPY_SEND | MAKE_SEND_ONCE << 8 | COMPLEX, .remote = task,
@@ -1298,7 +1314,7 @@ static void test_random(void)
 {
 	static const u32 dispositions[] = { 0, 16, 17, 18, 19, 20, 21, 22, 255 };
 	static const u32 ids[] = { 200, 206, 1000, 3201, 3204, 3205, 3206, 3207, 3208, 3214,
-				   3211, 3212, 3217, 3218, 3226, 3227, 3228, 3229, 3403, 3404, 3409, 3410, 3418, 3419,
+				   3211, 3212, 3217, 3218, 3226, 3227, 3228, 3229, 3403, 3404, 3409, 3410, 3414, 3418, 3419,
 				   3616, VM_ALLOCATE, VM_PROTECT, VM_MAP };
 	u32 words[16], i, j, n;
 	struct msg msg;

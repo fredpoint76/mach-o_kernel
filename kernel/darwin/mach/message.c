@@ -509,7 +509,7 @@ static u32 map_out_of_line(struct mach_message *msg)
 	return err;
 }
 
-/* How much of the trailer the receiver asks for, 0 if this is not valid */
+/* How much of the trailer the receiver asks for */
 static u32 trailer_size(u32 option)
 {
 	switch (MACH_RCV_TRAILER_ELEMENTS(option)) {
@@ -522,9 +522,9 @@ static u32 trailer_size(u32 option)
 	case 3:
 		return offsetof(struct mach_msg_trailer, context);
 	case 4:
-		return sizeof(struct mach_msg_trailer);
+		return offsetof(struct mach_msg_trailer, allowed);
 	}
-	return 0;
+	return sizeof(struct mach_msg_trailer);
 }
 
 static void fill_trailer(struct mach_msg_trailer *trailer, const struct mach_message *msg,
@@ -702,8 +702,6 @@ static u32 receive(struct mach_space *space, void __user *user, u32 option, u32 
 	struct mach_msg_header *header;
 	u32 err, err2, trailer_len = trailer_size(option), needed = size;
 
-	if (!trailer_len)
-		return MACH_RCV_INVALID_TRAILER;
 	err = dequeue_message(space, name, option, &needed, trailer_len, deadline, &msg);
 	if (!msg) {
 		/* The message is still there, for a second try with more space */

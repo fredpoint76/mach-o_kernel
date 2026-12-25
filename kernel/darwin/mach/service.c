@@ -34,6 +34,7 @@ struct call {
 		REPLY_RIGHT,
 		REPLY_PORTS,	/* An array of rights, and its size */
 		REPLY_NAMES,	/* An array of names, and its size */
+		REPLY_HANDLERS,	/* No port, for the exceptions in results[0] */
 	}			reply;
 	u32			results[MAX_RESULTS];
 	unsigned int		nr_results;
@@ -370,6 +371,16 @@ static int ports_lookup(struct call *call)
 	return KERN_SUCCESS;
 }
 
+/* There are none: nothing sends exceptions, and they become signals at once */
+static int task_get_exception_ports(struct call *call)
+{
+	if (call->args[0] & ~EXC_MASK_VALID)
+		return KERN_INVALID_ARGUMENT;
+	set_result(call, call->args[0]);
+	call->reply = REPLY_HANDLERS;
+	return KERN_SUCCESS;
+}
+
 /*
  * policy, number of parameters, parameters, whether they are a limit. This is
  * only a hint about scheduling: it is checked, then left to Linux.
@@ -601,6 +612,7 @@ static const struct service services[] = {
 	{ 3404,	MACH_PORT_TASK,		NO_RIGHT,	0, .handler = ports_lookup },
 	{ 3409,	MACH_PORT_TASK,		NO_RIGHT,	1, .handler = task_get_special_port },
 	{ 3410,	MACH_PORT_TASK,		ONE_RIGHT,	1, .handler = task_set_special_port },
+	{ 3414,	MACH_PORT_TASK,		NO_RIGHT,	1, .handler = task_get_exception_ports },
 	{ 3418,	MACH_PORT_TASK,		NO_RIGHT,	2, .handler = semaphore_create },
 	{ 3419,	MACH_PORT_TASK,		ONE_RIGHT,	0, .handler = semaphore_destroy },
 	{ 3616,	MACH_PORT_THREAD,	NO_RIGHT,	3, 1, 5, thread_policy },
@@ -666,7 +678,7 @@ static struct mach_message *make_reply(struct call *call, u32 id, int ret)
 	static const struct mig_ndr_record ndr = { .int_rep = 1 };
 	struct mach_descriptor *desc = NULL;
 	struct mach_message *reply;
-	unsigned int words;
+	unsigned int words, i, nr_descs = 1;
 	u32 *data;
 
 	if (ret) {
@@ -677,6 +689,8 @@ static struct mach_message *make_reply(struct call *call, u32 id, int ret)
 		words = 0;
 	else if (call->reply == REPLY_RESULTS)
 		words = NDR_WORDS + 1 + call->nr_results;
+	else if (call->reply == REPLY_HANDLERS)
+		words = NDR_WORDS + 1 + (call->results[0] ? 3 : 0);
 	else
 		words = NDR_WORDS + 1;
 
@@ -684,9 +698,11 @@ static struct mach_message *make_reply(struct call *call, u32 id, int ret)
 	reply->header.id = id;
 	data = reply->body;
 	if (call->reply != REPLY_RESULTS) {
-		desc = kvcalloc(1, sizeof(*desc), GFP_KERNEL_ACCOUNT | __GFP_NOFAIL);
+		if (call->reply == REPLY_HANDLERS)
+			nr_descs = EXC_TYPES_MAX;
+		desc = kvcalloc(nr_descs, sizeof(*desc), GFP_KERNEL_ACCOUNT | __GFP_NOFAIL);
 		reply->descriptors = desc;
-		reply->nr_descriptors = 1;
+		reply->nr_descriptors = nr_descs;
 		reply->header.bits = MACH_MSGH_BITS_COMPLEX;
 	}
 	if (call->reply == REPLY_RIGHT) {
@@ -712,6 +728,20 @@ static struct mach_message *make_reply(struct call *call, u32 id, int ret)
 		desc->type = MACH_MSG_OOL_DESCRIPTOR;
 		desc->size = call->count * sizeof(u32);
 		*data = call->count;
+		return reply;
+	}
+	if (call->reply == REPLY_HANDLERS) {
+		/* The descriptors are always all there */
+		for (i = 0; i < nr_descs; i++) {
+			desc[i].right.type = MACH_MSG_TYPE_MOVE_SEND;
+			desc[i].type = MACH_MSG_PORT_DESCRIPTOR;
+		}
+		/* Exceptions with the same handler share an entry */
+		if (call->results[0]) {
+			*data++ = 1;
+			*data = call->results[0];
+			/* And a behavior and a flavor, both 0 */
+		}
 		return reply;
 	}
 	*data++ = ret;
