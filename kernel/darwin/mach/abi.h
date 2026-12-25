@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
- * The Mach interface as i386 programs for Mac OS X see it. This restates the
- * documented user space ABI; no XNU source is included.
+ * The Mach interface as i386 and x86_64 programs for Mac OS X see it. This
+ * restates the documented user space ABI; no XNU source is included.
  */
 #ifndef _DARWIN_MACH_ABI_H
 #define _DARWIN_MACH_ABI_H
@@ -120,18 +120,25 @@ struct mach_msg_header {
 #define MACH_MSG_OOL_PORTS_DESCRIPTOR	2
 #define MACH_MSG_OOL_VOLATILE_DESCRIPTOR 3
 
-/* In a complex message: a count after the header, then the descriptors */
+/*
+ * In a complex message: a count after the header, then the descriptors. The type
+ * is always in the upper byte of the third word. Descriptors of memory are longer
+ * in 64-bit programs, but not those of a port.
+ */
 struct mach_msg_descriptor {
-	union {
-		u32	name;
-		u32	address;
-	};
+	u32	address;	/* Or a port name */
 	u32	size;		/* In bytes, or a number of ports */
-	u8	deallocate;
-	u8	copy;
-	u8	disposition;
-	u8	type;
+	u32	flags;
 };
+
+struct mach_msg_descriptor64 {
+	u32	address[2];
+	u32	flags;
+	u32	size;
+};
+
+#define MACH_MSG_FLAGS(deallocate, copy, disposition, type) \
+	((deallocate) | (copy) << 8 | (disposition) << 16 | (u32)(type) << 24)
 
 /* The receiver chooses how much of the trailer it gets, from the start */
 struct mach_msg_trailer {

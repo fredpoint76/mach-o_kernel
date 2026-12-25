@@ -4,7 +4,7 @@
  *
  * The layout of requests and replies is the one that the interface generator
  * of Mach gives them, for these definitions: mach_host 200, clock 1000,
- * mach_port 3200, task 3400 and vm_map 3800. The reply is on its way before
+ * mach_port 3200, task 3400, thread_act 3600, vm_map 3800 and mach_vm 4800. The reply is on its way before
  * the send returns.
  */
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
@@ -416,15 +416,41 @@ static int semaphore_destroy(struct call *call)
 	return ret;
 }
 
-/* Memory */
+/*
+ * Memory. The vm_map requests have 32-bit addresses and are for 32-bit programs,
+ * the mach_vm ones have 64-bit addresses and are for all.
+ */
+
+static u64 arg64(const struct call *call, unsigned int i)
+{
+	return call->args[i] | (u64)call->args[i + 1] << 32;
+}
+
+static void set_result64(struct call *call, u64 value)
+{
+	set_result(call, lower_32_bits(value));
+	set_result(call, upper_32_bits(value));
+}
 
 static int vm_allocate(struct call *call)
 {
-	u32 address = call->args[0];
+	u64 address = call->args[0];
 	int ret;
 
+	if (mach_is_64bit())
+		return KERN_INVALID_ARGUMENT;
 	ret = mach_vm_allocate(&address, call->args[1], call->args[2]);
 	set_result(call, address);
+	return ret;
+}
+
+static int vm_allocate64(struct call *call)
+{
+	u64 address = arg64(call, 0);
+	int ret;
+
+	ret = mach_vm_allocate(&address, arg64(call, 2), call->args[4]);
+	set_result64(call, address);
 	return ret;
 }
 
@@ -433,26 +459,58 @@ static int vm_deallocate(struct call *call)
 	return mach_vm_deallocate(call->args[0], call->args[1]);
 }
 
-static int vm_protect(struct call *call)
+static int vm_deallocate64(struct call *call)
+{
+	return mach_vm_deallocate(arg64(call, 0), arg64(call, 2));
+}
+
+static int protect(u64 address, u64 size, bool set_maximum, u32 prot)
 {
 	/* Lowering the maximum: accepted, although nothing enforces it */
-	if (call->args[2])
-		return call->args[3] & ~VM_PROT_ALL ? KERN_INVALID_ARGUMENT : KERN_SUCCESS;
-	return mach_vm_protect(call->args[0], call->args[1], call->args[3]);
+	if (set_maximum)
+		return prot & ~VM_PROT_ALL ? KERN_INVALID_ARGUMENT : KERN_SUCCESS;
+	return mach_vm_protect(address, size, prot);
 }
+
+static int vm_protect(struct call *call)
+{
+	const u32 *args = call->args;
+
+	return protect(args[0], args[1], args[2], args[3]);
+}
+
+static int vm_protect64(struct call *call)
+{
+	return protect(arg64(call, 0), arg64(call, 2), call->args[4], call->args[5]);
+}
+
+/* There are no memory objects yet, only zeroes: the object has to be null */
 
 /* address, size, mask, flags, offset, copy, protection, its maximum, inheritance */
 static int vm_map(struct call *call)
 {
 	const u32 *args = call->args;
-	u32 address = args[0];
+	u64 address = args[0];
 	int ret;
 
-	/* There are no memory objects yet, only zeroes */
-	if (call->right->port)
+	if (call->right->port || mach_is_64bit())
 		return KERN_INVALID_ARGUMENT;
 	ret = mach_vm_map(&address, args[1], args[2], args[3], args[6], args[8]);
 	set_result(call, address);
+	return ret;
+}
+
+/* The same. Addresses, size, mask and offset take two words. */
+static int vm_map64(struct call *call)
+{
+	const u32 *args = call->args;
+	u64 address = arg64(call, 0);
+	int ret;
+
+	if (call->right->port)
+		return KERN_INVALID_ARGUMENT;
+	ret = mach_vm_map(&address, arg64(call, 2), arg64(call, 4), args[6], args[10], args[12]);
+	set_result64(call, address);
 	return ret;
 }
 
@@ -498,17 +556,18 @@ static const struct service services[] = {
 	{ 3802,	MACH_PORT_TASK,		NO_RIGHT,	2, .handler = vm_deallocate },
 	{ 3803,	MACH_PORT_TASK,		NO_RIGHT,	4, .handler = vm_protect },
 	{ 3812,	MACH_PORT_TASK,		ONE_RIGHT,	9, .handler = vm_map },
+	{ 4800,	MACH_PORT_TASK,		NO_RIGHT,	5, .handler = vm_allocate64 },
+	{ 4801,	MACH_PORT_TASK,		NO_RIGHT,	4, .handler = vm_deallocate64 },
+	{ 4802,	MACH_PORT_TASK,		NO_RIGHT,	6, .handler = vm_protect64 },
+	{ 4811,	MACH_PORT_TASK,		ONE_RIGHT,	13, .handler = vm_map64 },
 };
 
-#define HEADER_WORDS	(sizeof(struct mach_msg_header) / sizeof(u32))
 #define NDR_WORDS	(sizeof(struct mig_ndr_record) / sizeof(u32))
-/* The number of descriptors, and one */
-#define RIGHT_WORDS	(1 + sizeof(struct mach_msg_descriptor) / sizeof(u32))
 
 static int do_call(struct call *call, struct mach_message *request)
 {
 	const struct service *service = NULL;
-	unsigned int i, words = HEADER_WORDS, size = request->size / sizeof(u32);
+	unsigned int i, words = 0, size = request->body_size / sizeof(u32);
 	unsigned int nr_args;
 
 	for (i = 0; i < ARRAY_SIZE(services); i++)
@@ -520,12 +579,10 @@ static int do_call(struct call *call, struct mach_message *request)
 		return MIG_BAD_ID;
 	}
 
-	if (service->rights != NO_RIGHT)
-		words += RIGHT_WORDS;
 	nr_args = service->nr_args;
 	if (nr_args)
 		words += NDR_WORDS;
-	call->args = request->data + words;
+	call->args = request->body + words;
 	if (service->array) {
 		if (size < words + nr_args || call->args[service->array] > service->array_max)
 			return MIG_BAD_ARGUMENTS;
@@ -536,7 +593,7 @@ static int do_call(struct call *call, struct mach_message *request)
 	    !!(request->header.bits & MACH_MSGH_BITS_COMPLEX) != request->nr_descriptors)
 		return MIG_BAD_ARGUMENTS;
 	if (service->rights != NO_RIGHT) {
-		if (request->descriptors[0].user.type !=
+		if (request->descriptors[0].type !=
 		    (service->rights == ONE_RIGHT ? MACH_MSG_PORT_DESCRIPTOR :
 						    MACH_MSG_OOL_PORTS_DESCRIPTOR))
 			return MIG_BAD_ARGUMENTS;
@@ -556,8 +613,8 @@ static struct mach_message *make_reply(struct call *call, u32 id, int ret)
 {
 	static const struct mig_ndr_record ndr = { .int_rep = 1 };
 	struct mach_descriptor *desc = NULL;
-	unsigned int words = HEADER_WORDS;
 	struct mach_message *reply;
+	unsigned int words;
 	u32 *data;
 
 	if (ret) {
@@ -565,26 +622,24 @@ static struct mach_message *make_reply(struct call *call, u32 id, int ret)
 		call->has_right = false;
 	}
 	if (call->has_right)
-		words += RIGHT_WORDS;
+		words = 0;
 	else if (call->nr_ports)
-		words += RIGHT_WORDS + NDR_WORDS + 1;
+		words = NDR_WORDS + 1;
 	else
-		words += NDR_WORDS + 1 + call->nr_results;
+		words = NDR_WORDS + 1 + call->nr_results;
 
 	reply = mach_message_alloc(words * sizeof(u32), GFP_KERNEL | __GFP_NOFAIL);
 	reply->header.id = id;
-	data = &reply->data[HEADER_WORDS];
+	data = reply->body;
 	if (call->has_right || call->nr_ports) {
 		desc = kvcalloc(1, sizeof(*desc), GFP_KERNEL_ACCOUNT | __GFP_NOFAIL);
 		reply->descriptors = desc;
 		reply->nr_descriptors = 1;
 		reply->header.bits = MACH_MSGH_BITS_COMPLEX;
-		*data = 1;
-		data += RIGHT_WORDS;
 	}
 	if (call->has_right) {
 		desc->right = call->result;
-		desc->user.type = MACH_MSG_PORT_DESCRIPTOR;
+		desc->type = MACH_MSG_PORT_DESCRIPTOR;
 		return reply;
 	}
 
@@ -594,9 +649,9 @@ static struct mach_message *make_reply(struct call *call, u32 id, int ret)
 		desc->ports = call->ports;
 		desc->data = kvcalloc(call->nr_ports, sizeof(u32),
 				      GFP_KERNEL_ACCOUNT | __GFP_NOFAIL);
-		desc->user.type = MACH_MSG_OOL_PORTS_DESCRIPTOR;
-		desc->user.disposition = MACH_MSG_TYPE_MOVE_SEND;
-		desc->user.size = call->nr_ports;
+		desc->type = MACH_MSG_OOL_PORTS_DESCRIPTOR;
+		desc->disposition = MACH_MSG_TYPE_MOVE_SEND;
+		desc->size = call->nr_ports;
 		*data = call->nr_ports;
 		return reply;
 	}

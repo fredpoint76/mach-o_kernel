@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * Exercise the Mach traps as an i386 program for Mac OS X does.
+ * Exercise the Mach traps as an i386 or x86_64 program for Mac OS X does.
  *
  * No libc and no kernel headers: every number here is Darwin's.
  */
@@ -8,16 +8,53 @@ typedef unsigned char u8;
 typedef unsigned int u32;
 typedef int s32;
 
-long trap_int80(long nr, ...);
-long trap_int81(long nr, ...);
-long trap_sysenter(long nr, ...);
 extern unsigned long trap_rval2;
 static long (*trap)(long nr, ...);
 
 #define P(x)		((long)(x))
 #define ARRAY_SIZE(x)	(sizeof(x) / sizeof((x)[0]))
-#define MACH(nr, ...)	trap(-(nr), ##__VA_ARGS__, 0L, 0L, 0L, 0L)
-#define UNIX(nr, ...)	trap_int80(nr, ##__VA_ARGS__, 0L, 0L, 0L, 0L)
+/* A 64-bit value in a message */
+#define L64(x)		(u32)(x), (u32)((unsigned long long)(x) >> 32)
+#define GET64(p)	((p)[0] | (unsigned long long)(p)[1] << 32)
+
+/*
+ * OOL is a descriptor of out-of-line memory, and ADDR an address or a size in
+ * the memory requests.
+ */
+#ifdef __i386__
+long trap_int80(long nr, ...);
+long trap_int81(long nr, ...);
+long trap_sysenter(long nr, ...);
+#define UNIX_TRAP	trap_int80
+#define MACH_NR(nr)	(-(nr))
+#define UNIX_NR(nr)	(nr)
+#define OOL(address, size, flags) P(address), size, flags
+#define OOL_ADDRESS(p)	((p)[0])
+#define OOL_SIZE(p)	((p)[1])
+#define OOL_FLAGS(p)	((p)[2])
+#define OOL_WORDS	3
+#define ADDR(x)		(u32)(x)
+#define GET_ADDR(p)	((p)[0])
+enum { VM_ALLOCATE = 3801, VM_DEALLOCATE, VM_PROTECT, VM_MAP = 3812 };
+/* The other ways into the kernel have global variables */
+#define THREAD_TRAP	trap_int81
+#else
+long trap_syscall(long nr, ...);
+#define UNIX_TRAP	trap_syscall
+#define MACH_NR(nr)	(0x1000000 + (nr))
+#define UNIX_NR(nr)	(0x2000000 + (nr))
+#define OOL(address, size, flags) L64(P(address)), flags, size
+#define OOL_ADDRESS(p)	GET64(p)
+#define OOL_SIZE(p)	((p)[3])
+#define OOL_FLAGS(p)	((p)[2])
+#define OOL_WORDS	4
+#define ADDR(x)		L64((unsigned long)(x))
+#define GET_ADDR(p)	GET64(p)
+enum { VM_ALLOCATE = 4800, VM_DEALLOCATE, VM_PROTECT, VM_MAP = 4811 };
+#define THREAD_TRAP	trap_simple
+#endif
+#define MACH(nr, ...)	trap(MACH_NR(nr), ##__VA_ARGS__, 0L, 0L, 0L, 0L)
+#define UNIX(nr, ...)	UNIX_TRAP(UNIX_NR(nr), ##__VA_ARGS__, 0L, 0L, 0L, 0L)
 
 enum { SEND = 0, RECEIVE = 1, SEND_ONCE = 2, PORT_SET = 3, DEAD_NAME = 4 };
 #define TYPE(right)	(1U << (16 + (right)))
@@ -28,6 +65,11 @@ enum { SEND_MSG = 1, RCV_MSG = 2, RCV_LARGE = 4, SEND_TIMEOUT = 0x10, RCV_TIMEOU
 struct msg {
 	u32	bits, size, remote, local, reserved, id;
 	u32	body[250];
+};
+
+struct timeval {
+	long	sec;
+	int	usec;
 };
 
 static const char *variant;
@@ -42,9 +84,9 @@ static void put(const char *s)
 	UNIX(4, 1L, P(s), n);
 }
 
-static void put_num(u32 v, unsigned int base)
+static void put_num(unsigned long v, unsigned int base)
 {
-	char buf[12], *p = buf + sizeof(buf) - 1;
+	char buf[24], *p = buf + sizeof(buf) - 1;
 
 	*p = 0;
 	do
@@ -54,7 +96,7 @@ static void put_num(u32 v, unsigned int base)
 	put(p);
 }
 
-static void check(const char *name, u32 got, u32 want)
+static void check(const char *name, unsigned long got, unsigned long want)
 {
 	checks++;
 	if (got == want)
@@ -72,7 +114,7 @@ static void check(const char *name, u32 got, u32 want)
 }
 
 /* gcc needs it for initializers */
-void *memset(void *p, int c, unsigned int n)
+void *memset(void *p, int c, __SIZE_TYPE__ n)
 {
 	u8 *d = p;
 
@@ -152,6 +194,7 @@ static s32 rpc_port(u32 port, u32 id, u32 disposition, u32 right, u32 nr, const 
 	rpc_port(port, id, disposition, right, ARRAY_SIZE(args_), args_); \
 })
 #define RESULT(n)	(reply.body[3 + (n)])
+#define RESULT_ADDR	GET_ADDR(&reply.body[3])
 #define RESULT_PORT	(reply.body[1])
 
 static u32 port_type(u32 name)
@@ -356,47 +399,49 @@ static void test_complex(void)
 		.body = {
 			2,
 			carried, 0, MOVE_RECEIVE << 16,
-			P(data), sizeof(data), 1 << 24 | 1 << 8,
+			OOL(data, sizeof(data), 1 << 24 | 1 << 8),
 			0xabcd,
 		},
 	};
+	const u32 size = 24 + 4 * (5 + OOL_WORDS);
 	const u8 *mapped;
 
 	for (i = 0; i < sizeof(data); i++)
 		data[i] = i * 7;
 	check("carried port", send_simple(carried, MAKE_SEND, 55, 0, 0), 0);
-	check("send complex", mach_msg(&msg, SEND_MSG, 24 + 32, 0, 0, 0), 0);
+	check("send complex", mach_msg(&msg, SEND_MSG, size, 0, 0, 0), 0);
 	check("right gone", port_type(carried), 0);
 	check("receive complex", receive(port, 0, sizeof(in), 0), 0);
 	check("complex bits", in.bits, COMPLEX | MOVE_SEND << 8);
-	check("complex data", in.body[7], 0xabcd);
+	check("complex message size", in.size, size);
+	check("complex data", in.body[4 + OOL_WORDS], 0xabcd);
 	check("complex right", port_type(in.body[1]), TYPE(RECEIVE));
 	check("complex disposition", in.body[3], MOVE_RECEIVE << 16);
-	check("complex size", in.body[5], sizeof(data));
-	mapped = (u8 *)in.body[4];
+	check("complex size", OOL_SIZE(&in.body[4]), sizeof(data));
+	mapped = (u8 *)OOL_ADDRESS(&in.body[4]);
 	check("out-of-line is a copy", mapped && mapped != data, 1);
 	for (i = 0; mapped && i < sizeof(data) && mapped[i] == data[i]; i++)
 		;
 	check("out-of-line data", i, sizeof(data));
-	check("free out-of-line", RPC(task, 3802, P(mapped), sizeof(data)), 0);
+	check("free out-of-line", RPC(task, VM_DEALLOCATE, ADDR(mapped), ADDR(sizeof(data))), 0);
 	carried = in.body[1];
 	check("queue moves with the port", receive(carried, 0, sizeof(in), 0), 0);
 	check("queue moves, id", in.id, 55);
 
 	/* Errors take the rights along */
 	msg.body[1] = 0x7777;
-	check("bad right", mach_msg(&msg, SEND_MSG, 56, 0, 0, 0), 0x1000000a);
+	check("bad right", mach_msg(&msg, SEND_MSG, size, 0, 0, 0), 0x1000000a);
 	msg.body[1] = 0;
 	msg.body[4] = 4;
-	check("bad memory", mach_msg(&msg, SEND_MSG, 56, 0, 0, 0), 0x1000000c);
+	check("bad memory", mach_msg(&msg, SEND_MSG, size, 0, 0, 0), 0x1000000c);
 	msg.body[4] = P(data);
-	msg.body[5] = 0x7fffffff;
-	check("too much memory", mach_msg(&msg, SEND_MSG, 56, 0, 0, 0), 0x1000000d);
+	OOL_SIZE(&msg.body[4]) = 0x7fffffff;
+	check("too much memory", mach_msg(&msg, SEND_MSG, size, 0, 0, 0), 0x1000000d);
 	msg.body[0] = 0x20000000;
-	check("too many descriptors", mach_msg(&msg, SEND_MSG, 56, 0, 0, 0), 0x10000008);
+	check("too many descriptors", mach_msg(&msg, SEND_MSG, size, 0, 0, 0), 0x10000008);
 	msg.body[0] = 1;
 	msg.body[3] = 9 << 24;
-	check("bad descriptor", mach_msg(&msg, SEND_MSG, 56, 0, 0, 0), 0x1000000f);
+	check("bad descriptor", mach_msg(&msg, SEND_MSG, size, 0, 0, 0), 0x1000000f);
 
 	/* A port in its own queue, directly or through another */
 	msg = (struct msg){ .bits = MAKE_SEND | COMPLEX, .remote = port, .id = 1,
@@ -479,43 +524,44 @@ static void test_port_state(void)
 	array[1] = 0;
 	array[2] = other;
 	msg = (struct msg){ .bits = MAKE_SEND | COMPLEX, .remote = other,
-			    .body = { 1, P(array), 3, MAKE_SEND << 16 | 2 << 24 } };
-	check("send ports", mach_msg(&msg, SEND_MSG, 40, 0, 0, 0), 0);
+			    .body = { 1, OOL(array, 3, MAKE_SEND << 16 | 2 << 24) } };
+	check("send ports", mach_msg(&msg, SEND_MSG, 28 + 4 * OOL_WORDS, 0, 0, 0), 0);
 	check("receive ports", receive(other, 0, sizeof(in), 0), 0);
-	names = (u32 *)in.body[1];
-	check("receive ports, count", in.body[2], 3);
-	check("receive ports, kind", in.body[3] & 0xffff0000, MOVE_SEND << 16 | 2 << 24);
+	names = (u32 *)OOL_ADDRESS(&in.body[1]);
+	check("receive ports, count", OOL_SIZE(&in.body[1]), 3);
+	check("receive ports, kind", OOL_FLAGS(&in.body[1]) & 0xffff0000, MOVE_SEND << 16 | 2 << 24);
 	check("receive ports, first", names[0], port);
 	check("receive ports, null", names[1], 0);
 	check("receive ports, last", names[2], other);
 	check("receive ports, rights", port_type(port), TYPE(SEND) | TYPE(RECEIVE));
-	RPC(task, 3802, P(names), 12);
+	RPC(task, VM_DEALLOCATE, ADDR(names), ADDR(12));
 	array[1] = 0x7777;
-	check("send ports, bad one", mach_msg(&msg, SEND_MSG, 40, 0, 0, 0), 0x1000000a);
-	msg.body[2] = 0x40000001;
-	check("send ports, too many", mach_msg(&msg, SEND_MSG, 40, 0, 0, 0), 0x1000000d);
+	check("send ports, bad one", mach_msg(&msg, SEND_MSG, 28 + 4 * OOL_WORDS, 0, 0, 0), 0x1000000a);
+	OOL_SIZE(&msg.body[1]) = 0x40000001;
+	check("send ports, too many", mach_msg(&msg, SEND_MSG, 28 + 4 * OOL_WORDS, 0, 0, 0), 0x1000000d);
 
 	/* mach_ports_register() and mach_ports_lookup(), which a child inherits */
 	msg = (struct msg){ .bits = COPY_SEND | MAKE_SEND_ONCE << 8 | COMPLEX, .remote = task,
 			    .local = reply_port, .id = 3403,
-			    .body = { 1, P(array), 2, COPY_SEND << 16 | 2 << 24, 0, 1, 2 } };
+			    .body = { 1, OOL(array, 2, COPY_SEND << 16 | 2 << 24), 0, 1, 2 } };
 	array[1] = other;
-	check("ports_register", mach_msg(&msg, SEND_MSG | RCV_MSG, 52, sizeof(msg),
+	check("ports_register", mach_msg(&msg, SEND_MSG | RCV_MSG, 40 + 4 * OOL_WORDS, sizeof(msg),
 					 reply_port, 0), 0);
 	check("ports_register, id", msg.id, 3503);
 	check("ports_register, result", msg.body[2], 0);
 	check("ports_lookup", rpc_port(task, 3404, 0, 0, 0, 0), 0);
-	check("ports_lookup, count", reply.body[2] == 3 && reply.body[6] == 3, 1);
-	names = (u32 *)reply.body[1];
+	check("ports_lookup, count", OOL_SIZE(&reply.body[1]) == 3 &&
+	      reply.body[3 + OOL_WORDS] == 3, 1);
+	names = (u32 *)OOL_ADDRESS(&reply.body[1]);
 	check("ports_lookup, first", names[0], port);
 	check("ports_lookup, second", names[1], other);
 	check("ports_lookup, third", names[2], 0);
-	RPC(task, 3802, P(names), 12);
+	RPC(task, VM_DEALLOCATE, ADDR(names), ADDR(12));
 	if (!do_fork()) {
 		start_task();
 		if (rpc_port(task, 3404, 0, 0, 0, 0))
 			do_exit(1);
-		names = (u32 *)reply.body[1];
+		names = (u32 *)OOL_ADDRESS(&reply.body[1]);
 		do_exit(send_simple(names[1], COPY_SEND, 321, 0, 0) ? 2 : 0);
 	}
 	check("ports_lookup in a child", wait_for(-1), 0);
@@ -527,32 +573,34 @@ static void test_port_state(void)
 
 static void test_memory(void)
 {
-	u32 address, fixed;
+	unsigned long address, fixed;
 
-	check("vm_allocate", RPC(task, 3801, 0, 10000, 1), 0);
-	address = RESULT(0);
+	check("vm_allocate", RPC(task, VM_ALLOCATE, ADDR(0), ADDR(10000), 1), 0);
+	address = RESULT_ADDR;
 	check("vm_allocate, zero", *(u32 *)(address + 8192), 0);
 	*(u32 *)(address + 8192) = 5;
-	check("vm_protect", RPC(task, 3803, address, 4096, 0, 1), 0);
+	check("vm_protect", RPC(task, VM_PROTECT, ADDR(address), ADDR(4096), 0, 1), 0);
 	check("vm_protect, read only", UNIX(116, (long)address, 0L), 14);
-	check("vm_protect, bad", RPC(task, 3803, address, 4096, 0, 0x40), 4);
-	check("vm_protect, maximum", RPC(task, 3803, address, 4096, 1, 7), 0);
-	check("vm_deallocate", RPC(task, 3802, address, 4096), 0);
-	check("vm_protect, not mapped", RPC(task, 3803, address, 4096, 0, 1), 1);
+	check("vm_protect, bad", RPC(task, VM_PROTECT, ADDR(address), ADDR(4096), 0, 0x40), 4);
+	check("vm_protect, maximum", RPC(task, VM_PROTECT, ADDR(address), ADDR(4096), 1, 7), 0);
+	check("vm_deallocate", RPC(task, VM_DEALLOCATE, ADDR(address), ADDR(4096)), 0);
+	check("vm_protect, not mapped", RPC(task, VM_PROTECT, ADDR(address), ADDR(4096), 0, 1), 1);
 	fixed = address + 4096;
-	check("vm_allocate, in use", RPC(task, 3801, fixed, 4096, 0), 3);
-	check("vm_allocate, fixed", RPC(task, 3801, address, 4096, 0), 0);
-	check("vm_allocate, fixed address", RESULT(0), address);
-	check("vm_allocate, overwrite", RPC(task, 3801, address, 12288, 0x4000), 0);
+	check("vm_allocate, in use", RPC(task, VM_ALLOCATE, ADDR(fixed), ADDR(4096), 0), 3);
+	check("vm_allocate, fixed", RPC(task, VM_ALLOCATE, ADDR(address), ADDR(4096), 0), 0);
+	check("vm_allocate, fixed address", RESULT_ADDR, address);
+	check("vm_allocate, overwrite",
+	      RPC(task, VM_ALLOCATE, ADDR(address), ADDR(12288), 0x4000), 0);
 	check("vm_allocate, overwritten", *(u32 *)(address + 8192), 0);
-	check("vm_deallocate, all", RPC(task, 3802, address, 12288), 0);
-	check("vm_allocate, nothing", RPC(task, 3801, 0, 0, 1), 0);
-	check("vm_allocate, too much", RPC(task, 3801, 0, 0xfffff000, 1), 3);
-	check("vm_deallocate, overflow", RPC(task, 3802, 0xfffff000, 0x2000), 4);
+	check("vm_deallocate, all", RPC(task, VM_DEALLOCATE, ADDR(address), ADDR(12288)), 0);
+	check("vm_allocate, nothing", RPC(task, VM_ALLOCATE, ADDR(0), ADDR(0), 1), 0);
+	check("vm_allocate, too much", RPC(task, VM_ALLOCATE, ADDR(0), ADDR(-8192UL), 1), 3);
+	check("vm_deallocate, overflow", RPC(task, VM_DEALLOCATE, ADDR(-4096UL), ADDR(0x2000)), 4);
 
 	/* Aligned on 1 MB, shared with a child */
-	check("vm_map", RPC_RIGHT(task, 3812, COPY_SEND, 0, 0, 4096, 0xfffff, 1, 0, 0, 3, 7, 0), 0);
-	address = RESULT(0);
+	check("vm_map", RPC_RIGHT(task, VM_MAP, COPY_SEND, 0, ADDR(0), ADDR(4096), ADDR(0xfffff), 1,
+				  ADDR(0), 0, 3, 7, 0), 0);
+	address = RESULT_ADDR;
 	check("vm_map, aligned", address & 0xfffff, 0);
 	if (!do_fork()) {
 		*(u32 *)address = 99;
@@ -560,14 +608,44 @@ static void test_memory(void)
 	}
 	wait_for(-1);
 	check("vm_map, shared", *(u32 *)address, 99);
-	check("vm_map, free", RPC(task, 3802, address, 4096), 0);
+	check("vm_map, free", RPC(task, VM_DEALLOCATE, ADDR(address), ADDR(4096)), 0);
 	check("vm_map, with an object",
-	      RPC_RIGHT(task, 3812, COPY_SEND, task, 0, 4096, 0, 1, 0, 0, 3, 7, 1), 4);
+	      RPC_RIGHT(task, VM_MAP, COPY_SEND, task, ADDR(0), ADDR(4096), ADDR(0), 1,
+			ADDR(0), 0, 3, 7, 1), 4);
+}
+
+/* The requests with 64-bit addresses are for all programs */
+static void test_memory64(void)
+{
+	unsigned long address;
+
+	check("mach_vm_allocate", RPC(task, 4800, L64(0), L64(8192), 1), 0);
+	address = GET64(&reply.body[3]);
+	*(u32 *)(address + 4096) = 7;
+	check("mach_vm_protect", RPC(task, 4802, L64(address), L64(8192), 0, 1), 0);
+	check("mach_vm_protect, data", *(u32 *)(address + 4096), 7);
+	check("mach_vm_deallocate", RPC(task, 4801, L64(address), L64(8192)), 0);
+	check("mach_vm_allocate, fixed", RPC(task, 4800, L64(address), L64(4096), 0), 0);
+	check("mach_vm_deallocate", RPC(task, 4801, L64(address), L64(4096)), 0);
+	check("mach_vm_allocate, too high", RPC(task, 4800, L64(1ULL << 60), L64(4096), 0), 3);
+	check("mach_vm_allocate, overflow", RPC(task, 4800, L64(-1ULL), L64(4096), 0), 3);
+	check("mach_vm_deallocate, too high", RPC(task, 4801, L64(1ULL << 60), L64(4096)), 4);
+	check("mach_vm_map", RPC_RIGHT(task, 4811, COPY_SEND, 0, L64(0), L64(4096), L64(0xffff), 1,
+				       L64(0), 0, 3, 7, 1), 0);
+	address = GET64(&reply.body[3]);
+	check("mach_vm_map, aligned", address & 0xffff, 0);
+	check("mach_vm_deallocate", RPC(task, 4801, L64(address), L64(4096)), 0);
+	check("mach_vm_map, no alignment", RPC_RIGHT(task, 4811, COPY_SEND, 0, L64(0), L64(4096),
+						     L64(-1ULL), 1, L64(0), 0, 3, 7, 1), 3);
+#ifndef __i386__
+	check("vm_allocate with 32 bits", RPC(task, 3801, 0, 4096, 1), 4);
+#endif
 }
 
 static void test_host(void)
 {
-	u32 host = MACH(29), clock, sec, time, now[2] = {};
+	u32 host = MACH(29), clock, sec, time;
+	struct timeval now = {};
 
 	check("host_info", RPC(host, 200, 1, 12), 0);
 	check("host_info count", RESULT(0), 12);
@@ -585,9 +663,9 @@ static void test_host(void)
 	check("clock_get_time", rpc_port(clock, 1000, 0, 0, 0, 0), 0);
 	sec = RESULT(0);
 	/* The result is the time itself, for the stub of libSystem */
-	time = UNIX(116, P(now), 0L);
-	check("gettimeofday", time, now[0]);
-	check("clock_get_time, now", now[0] - sec <= 1, 1);
+	time = UNIX(116, P(&now), 0L);
+	check("gettimeofday", time, (u32)now.sec);
+	check("clock_get_time, now", now.sec - sec <= 1, 1);
 	check("host_get_clock_service, bad", RPC(host, 206, 2), 4);
 	check("wrong port", RPC(host, 3204, 1), 4);
 	check("unknown request", RPC(task, 3499, 1), -303);
@@ -598,31 +676,39 @@ static void test_host(void)
 static void check_semwait(const char *name, u32 sem, long relative, long sec,
 			  long slot5, long slot6, u32 want, u32 min_ms, u32 max_ms)
 {
-	u32 start[2], end[2], ms;
+	struct timeval start, end;
+	u32 ms;
 
-	UNIX(116, P(start), 0L);
+	UNIX(116, P(&start), 0L);
+#ifdef __i386__
 	check(name, UNIX(334, (long)sem, 0L, 1L, relative, sec, slot5, slot6), want);
-	UNIX(116, P(end), 0L);
-	ms = (end[0] - start[0]) * 1000 + end[1] / 1000 - start[1] / 1000;
+#else
+	check(name, UNIX(334, (long)sem, 0L, 1L, relative, sec, slot6), want);
+#endif
+	UNIX(116, P(&end), 0L);
+	ms = (end.sec - start.sec) * 1000 + end.usec / 1000 - start.usec / 1000;
 	check("time it took", ms + 1 >= min_ms && ms <= max_ms, 1);
 }
 
 /* The BSD call behind sleep(). Its errors are those of BSD. */
 static void test_semwait(void)
 {
-	u32 sem = new_semaphore(1), other = new_semaphore(0), now[2];
+	u32 sem = new_semaphore(1), other = new_semaphore(0);
+	struct timeval now;
 
 	check("semwait", UNIX(334, (long)sem, 0L), 0);
 	/* As Mac OS X 10.6 does: 64-bit seconds, then nanoseconds */
 	check_semwait("semwait, 10.6", sem, 1, 0, 0, 20000000, 60, 20, 900);
 	check_semwait("semwait, 10.6, 1 s", sem, 1, 1, 0, 0, 60, 1000, 1900);
+#ifdef __i386__
 	/* As 10.5 does: seconds, nanoseconds, and something unrelated */
 	check_semwait("semwait, 10.5", sem, 1, 0, 20000000, 0xbffff000, 60, 20, 900);
 	check_semwait("semwait, 10.5, 1 s", sem, 1, 1, 0, 0xbffff000, 60, 1000, 1900);
+#endif
 
-	UNIX(116, P(now), 0L);
-	check_semwait("semwait, until", sem, 0, now[0] + 1, 0, now[1] * 1000L, 60, 900, 1900);
-	check_semwait("semwait, until the past", sem, 0, now[0] - 5, 0, 0, 60, 0, 500);
+	UNIX(116, P(&now), 0L);
+	check_semwait("semwait, until", sem, 0, now.sec + 1, 0, now.usec * 1000L, 60, 900, 1900);
+	check_semwait("semwait, until the past", sem, 0, now.sec - 5, 0, 0, 60, 0, 500);
 	check("semwait, bad time", UNIX(334, (long)sem, 0L, 1L, 1L, -1L, -1L, 0L), 22);
 
 	check("signal", MACH(33, (long)sem), 0);
@@ -824,12 +910,55 @@ static void test_load(void)
 	RPC(task, 3205, port);
 }
 
+#ifdef __x86_64__
+/* All eight arguments, two of them after a return address on the stack */
+static long trap_simple8(long nr, long a, long b, long c, long d, long e, long f, long g, long h)
+{
+	register long r10 asm("r10") = d;
+	register long r8 asm("r8") = e;
+	register long r9 asm("r9") = f;
+	long ret;
+
+	asm volatile("push %[h]\n\t"
+		     "push %[g]\n\t"
+		     "push $0\n\t"
+		     "syscall\n\t"
+		     "add $24, %%rsp"
+		     : "=a" (ret)
+		     : "a" (nr), "D" (a), "S" (b), "d" (c), "r" (r10), "r" (r8), "r" (r9),
+		       [g] "r" (g), [h] "r" (h)
+		     : "rcx", "r11", "memory", "cc");
+	return ret;
+}
+#define trap_simple(...) trap_simple_(__VA_ARGS__, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L)
+#define trap_simple_(nr, a, b, c, d, e, f, g, h, ...) trap_simple8(nr, a, b, c, d, e, f, g, h)
+#endif
+
+/* mach_msg_overwrite_trap() has one more argument: where to receive */
+static void test_overwrite(void)
+{
+	u32 port = new_port();
+	struct msg msg = { .bits = MAKE_SEND, .remote = port, .id = 42 };
+
+	in.id = 0;
+#ifdef __i386__
+	check("overwrite", MACH(32, P(&msg), (long)(SEND_MSG | RCV_MSG), 24L, (long)sizeof(in),
+				(long)port, 0L, 0L, P(&in)), 0);
+#else
+	check("overwrite", trap_simple8(MACH_NR(32), P(&msg), SEND_MSG | RCV_MSG, 24, sizeof(in),
+					port, 0, 0, P(&in)), 0);
+#endif
+	check("overwrite, received", in.id, 42);
+	check("overwrite, sent", msg.remote, port);
+	RPC(task, 3205, port);
+}
+
 /*
  * A second thread, to have something wait in the same process. It only uses
- * trap_int81(), as the others have global variables.
+ * THREAD_TRAP(), which has no global variables.
  */
 static volatile u32 thread_go, thread_done, thread_name, thread_wait, thread_result, thread_self;
-static u32 thread_stack[4096];
+static u32 thread_stack[4096] __attribute__((aligned(16)));
 
 __attribute__((used)) static void thread_main(void)
 {
@@ -837,21 +966,22 @@ __attribute__((used)) static void thread_main(void)
 
 	while (!thread_go)
 		asm volatile("pause");
-	thread_self = trap_int81(-27);
+	thread_self = THREAD_TRAP(MACH_NR(27));
 	for (;;) {
-		trap_int81(-36, (long)thread_go);
+		THREAD_TRAP(MACH_NR(36), (long)thread_go);
 		if (thread_wait)
-			thread_result = trap_int81(-36, (long)thread_name);
+			thread_result = THREAD_TRAP(MACH_NR(36), (long)thread_name);
 		else
-			thread_result = trap_int81(-31, P(&msg), (long)RCV_MSG, 0L,
+			thread_result = THREAD_TRAP(MACH_NR(31), P(&msg), (long)RCV_MSG, 0L,
 						   (long)sizeof(msg), (long)thread_name, 0L, 0L);
-		trap_int81(-33, (long)thread_done);
+		THREAD_TRAP(MACH_NR(33), (long)thread_done);
 	}
 }
 
 /* Before the Darwin interface is set up, with what glibc uses for a thread */
 static void linux_thread(void)
 {
+#ifdef __i386__
 	asm volatile("int $0x80\n\t"
 		     "test %%eax, %%eax\n\t"
 		     "jnz 1f\n\t"
@@ -860,6 +990,19 @@ static void linux_thread(void)
 		     "1:"
 		     : : "a" (120), "b" (0x10f00), "c" (thread_stack + ARRAY_SIZE(thread_stack))
 		     : "memory", "cc");
+#else
+	long ret;
+
+	asm volatile("syscall\n\t"
+		     "test %%eax, %%eax\n\t"
+		     "jnz 1f\n\t"
+		     "call enable_darwin\n\t"
+		     "call thread_main\n"
+		     "1:"
+		     : "=a" (ret)
+		     : "a" (56), "D" (0x10f00), "S" (thread_stack + ARRAY_SIZE(thread_stack))
+		     : "rcx", "r11", "memory", "cc");
+#endif
 }
 
 static void start_waiting(u32 name, int wait)
@@ -927,7 +1070,7 @@ static void test_random(void)
 	static const u32 dispositions[] = { 0, 16, 17, 18, 19, 20, 21, 22, 255 };
 	static const u32 ids[] = { 200, 206, 1000, 3201, 3204, 3205, 3206, 3207, 3208, 3214,
 				   3217, 3218, 3228, 3229, 3403, 3404, 3409, 3410, 3418, 3419,
-				   3616, 3801, 3803, 3812 };
+				   3616, VM_ALLOCATE, VM_PROTECT, VM_MAP };
 	u32 words[16], i, j, n;
 	struct msg msg;
 	int pid = do_fork();
@@ -988,6 +1131,8 @@ static void run(const char *name, long (*how)(long nr, ...))
 	test_complex();
 	test_port_state();
 	test_memory();
+	test_memory64();
+	test_overwrite();
 	test_host();
 	test_semaphores();
 	test_semwait();
@@ -1005,24 +1150,36 @@ static long linux_call(long nr, long a, long b, long c)
 {
 	long ret;
 
+#ifdef __i386__
 	asm volatile("int $0x80" : "=a" (ret)
 		     : "a" (nr), "b" (a), "c" (b), "d" (c) : "memory");
+#else
+	asm volatile("syscall" : "=a" (ret)
+		     : "a" (nr), "D" (a), "S" (b), "d" (c) : "rcx", "r11", "memory");
+#endif
 	return ret;
 }
 
 __attribute__((used)) static void enable_darwin(void)
 {
-	long fd = linux_call(5, P("/proc/darwin_enable"), 1, 0);
+#ifdef __i386__
+	enum { LINUX_WRITE = 4, LINUX_OPEN = 5, LINUX_EXIT_GROUP = 252 };
+#else
+	enum { LINUX_WRITE = 1, LINUX_OPEN = 2, LINUX_EXIT_GROUP = 231 };
+#endif
+	long fd = linux_call(LINUX_OPEN, P("/proc/darwin_enable"), 1, 0);
 
-	if (linux_call(4, fd, P("1"), 1) != 1)
-		linux_call(252, 2, 0, 0);
+	if (linux_call(LINUX_WRITE, fd, P("1"), 1) != 1)
+		linux_call(LINUX_EXIT_GROUP, 2, 0, 0);
 }
 
 void start_c(void)
 {
 	linux_thread();
 	enable_darwin();
-#ifdef SYSENTER
+#ifdef __x86_64__
+	run("syscall", trap_syscall);
+#elif defined(SYSENTER)
 	run("sysenter", trap_sysenter);
 #else
 	run("int 0x81", trap_int81);

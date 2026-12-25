@@ -150,7 +150,7 @@ static void notify_send_once(struct mach_right *right)
 {
 	struct mach_message *msg;
 
-	msg = mach_message_alloc(sizeof(struct mach_msg_header), GFP_KERNEL | __GFP_NOFAIL);
+	msg = mach_message_alloc(0, GFP_KERNEL | __GFP_NOFAIL);
 	msg->header.id = MACH_NOTIFY_SEND_ONCE;
 	msg->dest = *right;
 	mach_message_queue(msg);

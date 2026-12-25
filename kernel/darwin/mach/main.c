@@ -15,8 +15,6 @@
 #include <linux/sched/signal.h>
 #include <linux/uaccess.h>
 
-#include <asm/syscall.h>
-
 #include "internal.h"
 
 enum {
@@ -34,6 +32,8 @@ enum {
 	TRAP_SEMAPHORE_TIMEDWAIT_SIGNAL	= 39,
 	TRAP_MACH_TIMEBASE_INFO		= 89,
 };
+
+#define MAX_ARGS	8
 
 static const u8 trap_nr_args[] = {
 	[TRAP_MACH_MSG]				= 7,
@@ -87,30 +87,42 @@ static int timedwait(struct mach_space *space, u32 name, const u32 *signal,
 }
 
 /* mach_absolute_time() is in nanoseconds */
-static int timebase_info(u32 address)
+static int timebase_info(void __user *to)
 {
 	static const u32 info[2] = { 1, 1 };
 
-	if (copy_to_user(compat_ptr(address), info, sizeof(info)))
-		return KERN_FAILURE;
-	return KERN_SUCCESS;
+	return copy_to_user(to, info, sizeof(info)) ? KERN_FAILURE : KERN_SUCCESS;
+}
+
+/* Those on the stack follow a return address */
+static bool fetch_args(struct pt_regs *regs, unsigned long *args, unsigned int count)
+{
+	const unsigned long in[] = { regs->di, regs->si, regs->dx, regs->r10, regs->r8, regs->r9 };
+	unsigned int i;
+	u32 args32[MAX_ARGS];
+
+	if (!mach_is_64bit()) {
+		if (copy_from_user(args32, compat_ptr((u32)regs->sp + 4), count * sizeof(u32)))
+			return false;
+		for (i = 0; i < count; i++)
+			args[i] = args32[i];
+		return true;
+	}
+	for (i = 0; i < min(count, ARRAY_SIZE(in)); i++)
+		args[i] = in[i];
+	return count <= ARRAY_SIZE(in) ||
+	       !copy_from_user(args + ARRAY_SIZE(in), (void __user *)regs->sp + 8,
+			       (count - ARRAY_SIZE(in)) * sizeof(*args));
 }
 
 static long mach_trap(unsigned int nr, struct pt_regs *regs)
 {
 	unsigned int nr_args = nr < ARRAY_SIZE(trap_nr_args) ? trap_nr_args[nr] : 0;
+	unsigned long args[MAX_ARGS] = {};
 	struct mach_space *space;
-	u32 args[8] = {}, name;
+	u32 name, signal;
 
-	/* The structures of 64-bit programs are not known here */
-	if (!in_ia32_syscall()) {
-		pr_warn_once("%s[%d]: only 32-bit programs are supported\n",
-			     current->comm, task_pid_nr(current));
-		return KERN_NOT_SUPPORTED;
-	}
-
-	/* The arguments follow a return address */
-	if (copy_from_user(args, compat_ptr((u32)regs->sp + 4), nr_args * sizeof(u32)))
+	if (!fetch_args(regs, args, nr_args))
 		return KERN_INVALID_ARGUMENT;
 
 	/* It stays: only the last thread of the process can free it */
@@ -140,21 +152,23 @@ static long mach_trap(unsigned int nr, struct pt_regs *regs)
 		fallthrough;
 	case TRAP_MACH_MSG_OVERWRITE:
 		/* args[6] is for notifications that no longer exist */
-		return mach_msg(space, compat_ptr(args[0]), args[1], args[2], args[3],
-				args[4], args[5], compat_ptr(args[7] ?: args[0]));
+		return mach_msg(space, (void __user *)args[0], args[1], args[2], args[3],
+				args[4], args[5], (void __user *)(args[7] ?: args[0]));
 	case TRAP_SEMAPHORE_SIGNAL:
 	case TRAP_SEMAPHORE_SIGNAL_ALL:
 		return mach_semaphore_signal(space, args[0], nr == TRAP_SEMAPHORE_SIGNAL_ALL);
 	case TRAP_SEMAPHORE_WAIT:
 		return mach_semaphore_wait(space, args[0], NULL, NULL);
 	case TRAP_SEMAPHORE_WAIT_SIGNAL:
-		return mach_semaphore_wait(space, args[0], &args[1], NULL);
+		signal = args[1];
+		return mach_semaphore_wait(space, args[0], &signal, NULL);
 	case TRAP_SEMAPHORE_TIMEDWAIT:
 		return timedwait(space, args[0], NULL, args[1], args[2]);
 	case TRAP_SEMAPHORE_TIMEDWAIT_SIGNAL:
-		return timedwait(space, args[0], &args[1], args[2], args[3]);
+		signal = args[1];
+		return timedwait(space, args[0], &signal, args[2], args[3]);
 	case TRAP_MACH_TIMEBASE_INFO:
-		return timebase_info(args[0]);
+		return timebase_info((void __user *)args[0]);
 	}
 
 	pr_info_ratelimited("%s[%d]: trap %u is not implemented\n",

@@ -31,21 +31,21 @@ static int vm_error(long err)
 	}
 }
 
-/* Extend a range to whole pages. The end has to fit in 32 bits. */
-static bool page_range(u32 address, u32 size, unsigned long *start, unsigned long *len)
+/* Extend a range to whole pages. What the process can use is checked by Linux. */
+static bool page_range(u64 address, u64 size, unsigned long *start, unsigned long *len)
 {
-	u32 end;
+	u64 end;
 
-	if (check_add_overflow(address, size, &end) || end > PAGE_ALIGN_DOWN(U32_MAX))
+	if (check_add_overflow(address, size, &end) || end > PAGE_ALIGN_DOWN(U64_MAX))
 		return false;
 	*start = PAGE_ALIGN_DOWN(address);
 	*len = PAGE_ALIGN(end) - *start;
 	return true;
 }
 
-int mach_vm_map(u32 *address, u32 size, u32 mask, u32 flags, u32 prot, u32 inherit)
+int mach_vm_map(u64 *address, u64 size, u64 mask, u32 flags, u32 prot, u32 inherit)
 {
-	unsigned long map = MAP_ANONYMOUS, start, len, extra = 0, ret, aligned;
+	unsigned long map = MAP_ANONYMOUS, start, len, extra = 0, ret, aligned, total;
 
 	if (prot & ~VM_PROT_ALL || inherit > VM_INHERIT_NONE || mask & (mask + 1))
 		return KERN_INVALID_ARGUMENT;
@@ -60,14 +60,16 @@ int mach_vm_map(u32 *address, u32 size, u32 mask, u32 flags, u32 prot, u32 inher
 			return KERN_NO_SPACE;
 		map |= flags & VM_FLAGS_OVERWRITE ? MAP_FIXED : MAP_FIXED_NOREPLACE;
 	} else if (mask >= PAGE_SIZE) {
-		extra = mask + 1UL - PAGE_SIZE;
+		extra = mask - PAGE_SIZE + 1;
 	}
+	if (check_add_overflow(len, extra, &total))
+		return KERN_NO_SPACE;
 
-	ret = vm_mmap(NULL, start, len + extra, prot, map, 0);
+	ret = vm_mmap(NULL, start, total, prot, map, 0);
 	if (IS_ERR_VALUE(ret))
 		return vm_error(ret);
 	if (extra) {
-		aligned = (ret + mask) & ~(unsigned long)mask;
+		aligned = (ret + mask) & ~mask;
 		if (aligned > ret)
 			vm_munmap(ret, aligned - ret);
 		if (ret + extra > aligned)
@@ -78,7 +80,7 @@ int mach_vm_map(u32 *address, u32 size, u32 mask, u32 flags, u32 prot, u32 inher
 	return KERN_SUCCESS;
 }
 
-int mach_vm_allocate(u32 *address, u32 size, u32 flags)
+int mach_vm_allocate(u64 *address, u64 size, u32 flags)
 {
 	if (!size) {
 		*address = 0;
@@ -88,7 +90,7 @@ int mach_vm_allocate(u32 *address, u32 size, u32 flags)
 			   VM_INHERIT_COPY);
 }
 
-int mach_vm_deallocate(u32 address, u32 size)
+int mach_vm_deallocate(u64 address, u64 size)
 {
 	unsigned long start, len;
 
@@ -99,7 +101,7 @@ int mach_vm_deallocate(u32 address, u32 size)
 	return vm_error(vm_munmap(start, len));
 }
 
-int mach_vm_protect(u32 address, u32 size, u32 prot)
+int mach_vm_protect(u64 address, u64 size, u32 prot)
 {
 	unsigned long start, len;
 	int ret;
