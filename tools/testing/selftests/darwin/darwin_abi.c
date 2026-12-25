@@ -1407,6 +1407,313 @@ static void tsleep(int ms)
 	TSYS(93, 0L, 0L, 0L, 0L, P(&tv));
 }
 
+/*
+ * Mutexes and condition variables, with the user space side of the protocol of
+ * Libc. Counters go up by 0x100, and their low byte has flags.
+ */
+struct mutex {
+	union {
+		struct { u32 asked, used; };
+		u64 both;
+	} __attribute__((aligned(8)));
+	int flags;
+};
+
+struct cond {
+	union {
+		struct { u32 asked, done; };
+		u64 both;
+	} __attribute__((aligned(8)));
+	u32 used;
+};
+
+#define SEQ(x)		((x) & ~0xffU)
+#define FIRST_FIT	0x80
+#define CAS(p, old, new) __sync_bool_compare_and_swap(p, old, new)
+#define YIELD()		thread_trap(0x7fff0001)
+/* Two 32-bit values in a 64-bit argument */
+#define QQ(low, high)	Q((low) | (u64)(high) << 32)
+
+static volatile int psynch_errors;
+
+static u32 mutex_wait(struct mutex *m, u32 asked, u32 used)
+{
+	long ret = TSYS(301, P(m), CARG(asked), CARG(used), Q(0), CARG(m->flags));
+
+	/* Never EINTR */
+	if (ret < 0)
+		psynch_errors++;
+	return ret;
+}
+
+static void mutex_clear(struct mutex *m, u32 asked, u32 used)
+{
+	if (thread_trap(UNIX(312), P(m), CARG(asked), CARG(used), 0L, 0L, CARG(asked),
+			CARG(m->flags | 0x2000)))
+		psynch_errors++;
+}
+
+static void mutex_lock(struct mutex *m)
+{
+	struct mutex old, new;
+
+	do {
+		old.both = m->both;
+		new = old;
+		new.asked = (old.asked + 0x100) | 3;
+	} while (!CAS(&m->both, old.both, new.both));
+	if (!(old.asked & 2))
+		return;
+
+	for (;;) {
+		mutex_wait(m, new.asked, new.used);
+		do {
+			old.both = m->both;
+			if (m->flags && (old.asked & 2))
+				break;
+			if (!m->flags && (old.asked & 3) == 3)
+				return;
+			new = old;
+			new.asked |= 3;
+			if (CAS(&m->both, old.both, new.both))
+				return;
+		} while (1);
+		new.asked |= 8;
+	}
+}
+
+/* Returns 1 if someone else has asked for it: the kernel has to know */
+static int mutex_release(struct mutex *m, struct mutex *new)
+{
+	struct mutex old;
+	int clear;
+
+	do {
+		old.both = m->both;
+		*new = old;
+		new->used += 0x100;
+		clear = 0;
+		if (SEQ(new->asked) == SEQ(new->used)) {
+			clear = m->flags && (new->asked & 4);
+			new->asked &= clear ? ~7 : ~3;
+		} else if (m->flags) {
+			new->asked &= ~2;
+		}
+	} while (!CAS(&m->both, old.both, new->both));
+	if (clear)
+		mutex_clear(m, new->asked, new->used);
+	return SEQ(new->asked) != SEQ(new->used);
+}
+
+static void mutex_unlock(struct mutex *m)
+{
+	struct mutex new, old;
+	long ret;
+	int clear;
+
+	if (!mutex_release(m, &new))
+		return;
+	ret = TSYS(302, P(m), CARG(new.asked), CARG(new.used), Q(0), CARG(m->flags));
+	if (ret < 0)
+		psynch_errors++;
+	if (!m->flags || !(ret & 4))
+		return;
+	do {
+		old.both = m->both;
+		new = old;
+		clear = SEQ(old.asked) == SEQ(old.used);
+		new.asked = clear ? old.asked & ~4 : old.asked | 4;
+	} while (!CAS(&m->both, old.both, new.both));
+	if (clear)
+		mutex_clear(m, new.asked, new.used);
+}
+
+/* Some threads are done, as the kernel says */
+static void cond_done(struct cond *c, u32 value)
+{
+	struct cond old, new;
+
+	do {
+		old.both = c->both;
+		new = old;
+		new.done = (SEQ(old.done) + SEQ(value)) | (old.done & 3) | (value & 3);
+		if (SEQ(new.done) - SEQ(new.asked) - 1 < 0x7fffffff)
+			psynch_errors++;
+		if (SEQ(new.done) == SEQ(new.asked) && (new.done & 3) == 3)
+			new.done &= ~2;
+		else
+			value &= ~3;
+	} while (!CAS(&c->both, old.both, new.both));
+	if (value & 3)
+		thread_trap(UNIX(312), P(c), CARG(new.asked), CARG(c->used),
+			    CARG(new.done), 0L, CARG(new.asked), 0L);
+}
+
+/* Returns what the system call does */
+static long cond_wait(struct cond *c, struct mutex *m, int ms)
+{
+	struct cond old, new;
+	struct mutex mutex = {};
+	u32 used = c->used;
+	int notify;
+	long ret;
+
+	do {
+		old.both = c->both;
+		new = old;
+		new.asked += 0x100;
+		new.done = SEQ(old.done);
+	} while (!CAS(&c->both, old.both, new.both));
+	notify = mutex_release(m, &mutex);
+	if (!notify)
+		mutex.both = 0;
+	ret = thread_trap(UNIX(305), P(c), QQ(new.asked, old.done), CARG(used),
+			  notify ? P(m) : 0L, QQ(mutex.asked, mutex.used),
+			  CARG(m->flags), Q(ms / 1000), CARG(ms % 1000 * 1000000));
+	if (ret < 0)
+		cond_done(c, 0x100 | (-ret >> 8 & 3));
+	else if (ret)
+		cond_done(c, ret);
+	mutex_lock(m);
+	return ret;
+}
+
+static void cond_wake(struct cond *c, int all)
+{
+	struct cond old;
+	u32 used, new;
+	long ret;
+
+	do {
+		used = c->used;
+		old.both = c->both;
+		if (SEQ(old.asked) == SEQ(old.done) || SEQ(old.asked) == SEQ(used))
+			return;
+		new = (int)(SEQ(used) - SEQ(old.done)) < 0 ? SEQ(old.done) : SEQ(used);
+		new = all ? SEQ(old.asked) : new + 0x100;
+	} while (!CAS(&c->used, used, new));
+	if (all)
+		ret = TSYS(303, P(c), QQ(old.asked, old.done), QQ(SEQ(new) - SEQ(used), used), 0L);
+	else
+		ret = TSYS(304, P(c), QQ(old.asked, old.done), CARG(used), 0L);
+	if (ret < 0)
+		psynch_errors++;
+	else if (ret)
+		cond_done(c, ret);
+}
+
+static struct mutex mutex;
+static struct cond cond, cond2;
+static volatile u32 psynch_ready, psynch_done;
+static volatile int guarded, inside, queued, made, taken, turn;
+static long main_port;
+
+#define LOCK_TURNS	1500
+#define ITEMS		600
+
+static void lock_thread(void)
+{
+	for (int i = 0; i < LOCK_TURNS; i++) {
+		mutex_lock(&mutex);
+		if (inside++)
+			psynch_errors++;
+		if (i % 4 == 0)
+			YIELD();
+		guarded++;
+		inside--;
+		mutex_unlock(&mutex);
+	}
+}
+
+/* Two threads, one after the other */
+static void turn_thread(int me)
+{
+	for (int i = 0; i < 300; i++) {
+		mutex_lock(&mutex);
+		while (turn != me)
+			cond_wait(&cond, &mutex, 0);
+		turn = !me;
+		cond_wake(&cond, 0);
+		mutex_unlock(&mutex);
+	}
+}
+
+/* A queue with room for three, where some waits are short */
+static void make_thread(void)
+{
+	for (;;) {
+		mutex_lock(&mutex);
+		while (queued == 3 && made < ITEMS)
+			cond_wait(&cond2, &mutex, made % 7 ? 0 : 1);
+		if (made == ITEMS)
+			break;
+		made++;
+		queued++;
+		if (made % 5 == 0)
+			YIELD();
+		cond_wake(&cond, 0);
+		mutex_unlock(&mutex);
+	}
+	cond_wake(&cond, 1);
+	cond_wake(&cond2, 1);
+	mutex_unlock(&mutex);
+}
+
+static void take_thread(void)
+{
+	mutex_lock(&mutex);
+	while (taken < ITEMS) {
+		if (!queued) {
+			cond_wait(&cond, &mutex, taken % 5 ? 0 : 1);
+			continue;
+		}
+		queued--;
+		if (++taken == ITEMS)
+			cond_wake(&cond, 1);
+		cond_wake(&cond2, 0);
+		mutex_unlock(&mutex);
+		mutex_lock(&mutex);
+	}
+	mutex_unlock(&mutex);
+}
+
+static void psynch_thread(int role)
+{
+	switch (role) {
+	case 0:
+		lock_thread();
+		break;
+	case 1:
+	case 2:
+		turn_thread(role - 1);
+		break;
+	case 3:
+		make_thread();
+		break;
+	case 4:
+		take_thread();
+		break;
+	case 5:
+		mutex_lock(&mutex);
+		psynch_ready++;
+		while (!turn)
+			cond_wait(&cond, &mutex, 0);
+		mutex_unlock(&mutex);
+		break;
+	case 6:
+		/* The first thread wants the lock: send it a signal */
+		mutex_lock(&mutex);
+		psynch_ready = 1;
+		tsleep(20);
+		TSYS(328, main_port, 30L);
+		tsleep(20);
+		guarded = 1;
+		mutex_unlock(&mutex);
+		break;
+	}
+	__atomic_add_fetch(&psynch_done, 1, __ATOMIC_SEQ_CST);
+}
+
 __attribute__((used))
 void thread_c(long self, long port, long func, long arg, long stack, long flags, long sp)
 {
@@ -1424,6 +1731,8 @@ void thread_c(long self, long port, long func, long arg, long stack, long flags,
 		tsleep(10);
 		kq_trigger(arg);
 	}
+	if (func == 3)
+		psynch_thread(arg);
 	if (flags & 0x01000000)
 		base = 0;
 	__atomic_add_fetch(&thread_count, 1, __ATOMIC_SEQ_CST);
@@ -1474,6 +1783,93 @@ static void test_threads(void)
 	for (int i = 0; i < 40; i++)
 		SYS(360, 2L, 0L, 0x4000L, 0L, 0L);
 	check("many threads", wait_for(&thread_count, 42), 42);
+}
+
+static void psynch_start(int role, int count)
+{
+	while (count--)
+		SYS(360, 3L, CARG(role), 0x4000L, 0L, 0L);
+}
+
+static void psynch_check(const char *name, int count)
+{
+	check(name, wait_for(&psynch_done, count), count);
+	check("no error", psynch_errors, 0);
+	check("mutex is free", mutex.asked & 7, 0);
+	check("mutex counters", SEQ(mutex.asked), SEQ(mutex.used));
+	check("condition counters", SEQ(cond.asked), SEQ(cond.done));
+	psynch_done = psynch_ready = psynch_errors = 0;
+	guarded = queued = made = taken = turn = 0;
+}
+
+static void test_psynch(int flags)
+{
+	long before;
+
+	mutex = (struct mutex) { .flags = flags };
+	cond = cond2 = (struct cond) {};
+	psynch_done = psynch_errors = 0;
+
+	psynch_start(0, 4);
+	check("locks", wait_for(&psynch_done, 4), 4);
+	check("exclusion", guarded, 4 * LOCK_TURNS);
+	psynch_check("lock threads", 4);
+
+	psynch_start(1, 1);
+	psynch_start(2, 1);
+	psynch_check("turns", 2);
+
+	psynch_start(3, 2);
+	psynch_start(4, 3);
+	check("queue", wait_for(&psynch_done, 5), 5);
+	check("made", made, ITEMS);
+	check("taken", taken, ITEMS);
+	check("nothing left", queued, 0);
+	psynch_check("queue threads", 5);
+
+	psynch_start(5, 4);
+	check("waiters", wait_for(&psynch_ready, 4), 4);
+	msleep(10);
+	mutex_lock(&mutex);
+	turn = 1;
+	cond_wake(&cond, 1);
+	mutex_unlock(&mutex);
+	psynch_check("broadcast", 4);
+
+	mutex_lock(&mutex);
+	/* With the flag for a condition that the kernel has forgotten */
+	check("timed wait", -cond_wait(&cond, &mutex, 20), 60 | 0x100);
+	check("timed wait, again", -cond_wait(&cond, &mutex, 20), 60 | 0x100);
+	mutex_unlock(&mutex);
+	psynch_check("no thread", 0);
+
+	set_handler(30, handler, 0, 0);
+	before = sig_count;
+	main_port = trap(MACH(27), 0L);
+	psynch_start(6, 1);
+	wait_for(&psynch_ready, 1);
+	mutex_lock(&mutex);
+	check("signal while waiting", sig_count, before + 1);
+	check("lock after a signal", guarded, 1);
+	mutex_unlock(&mutex);
+	psynch_check("signal thread", 1);
+	set_handler(30, 0, 0, 0);
+}
+
+static void test_psynch_errors(void)
+{
+	static u64 word;
+
+	section("locks");
+	test_psynch(0);
+	section("first fit locks");
+	test_psynch(FIRST_FIT);
+	FAIL("cvwait, bad counters", 22, 305, P(&word), QQ(0x100, 0x100), 0L, 0L, Q(0), 0L);
+	FAIL("cvsignal, bad counters", 22, 304, P(&word), QQ(0x100, 0x200), 0L, 0L);
+	FAIL("cvbroad, bad counters", 22, 303, P(&word), QQ(0x100, 0), QQ(0, 0x100), 0L);
+	OK("pthread_kill, nothing", 0, 328, trap(MACH(27), 0L), 0L);
+	FAIL("pthread_kill, bad signal", 22, 328, trap(MACH(27), 0L), 40L);
+	FAIL("pthread_kill, other process", 3, 328, 1L, 0L);
 }
 
 /*
@@ -1613,6 +2009,7 @@ static void test_events_and_threads(void)
 	test_kevent_others();
 	section("threads");
 	test_threads();
+	test_psynch_errors();
 	section("work queues");
 	test_workq();
 	test_thread_fork();

@@ -8,6 +8,7 @@
 #include <linux/darwin.h>
 #include <linux/mman.h>
 #include <linux/module.h>
+#include <linux/pid.h>
 #include <linux/proc_fs.h>
 #include <linux/uaccess.h>
 
@@ -86,12 +87,19 @@ static void test_thread_exit(u32 port, u32 sem)
 	atomic_set(&exit_port, port);
 }
 
+/* Ports are thread ids here */
+static struct pid *test_thread_pid(u32 port)
+{
+	return find_get_pid(port);
+}
+
 static const struct darwin_mach_ops test_ops = {
 	.owner		= THIS_MODULE,
 	.trap		= test_trap,
 	.fork		= test_fork,
 	.release	= test_release,
 	.thread_exit	= test_thread_exit,
+	.thread_pid	= test_thread_pid,
 };
 
 static int __init darwin_test_init(void)

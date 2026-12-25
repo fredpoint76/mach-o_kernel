@@ -252,6 +252,9 @@ static void test_self(void)
 	check("task_self type", port_type(task), TYPE(SEND));
 	check("thread_self", thread && thread != task && thread != host, 1);
 	check("thread_self again", MACH(27), thread);
+	check("pthread_kill", UNIX(328, (long)thread, 0L), 0);
+	check("pthread_kill, not a thread", UNIX(328, (long)task, 0L), 3);
+	check("pthread_kill, no port", UNIX(328, 0x7777L, 0L), 3);
 	check("thread_self refs", port_refs(thread, SEND), 2);
 	check("host_self again", MACH(29), host);
 	port = MACH(26);
@@ -1387,6 +1390,7 @@ static void test_kevent(void)
 	check("receive", receive(set, 0, sizeof(in), 0), 0);
 	check("thread ends", MACH(36, (long)done), 0);
 	check("port of the thread", port_type(event_name), 0);
+	check("pthread_kill, ended", UNIX(328, (long)event_name, 0L), 3);
 
 	UNIX(367, 0L);
 	event_name = 0;

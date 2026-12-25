@@ -93,7 +93,10 @@ thread_trap:
 	movq	%r8, %r10
 	movq	%r9, %r8
 	movq	8(%rsp), %r9
+	/* The seventh argument is above the return address of the stub */
+	addq	$8, %rsp
 	syscall
+	leaq	-8(%rsp), %rsp
 #endif
 	jnc	1f
 #ifdef __i386__
