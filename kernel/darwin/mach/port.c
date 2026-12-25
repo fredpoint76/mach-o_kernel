@@ -714,12 +714,13 @@ int mach_port_type(struct mach_space *space, u32 name, u32 *type)
 	if (!entry)
 		return KERN_INVALID_NAME;
 	*type = entry->type;
+	/*
+	 * Requests to know when the queue has space look the same, although
+	 * there are bits for them: like XNU, do not give these bits, as
+	 * CoreFoundation takes a port that has them for an invalid one.
+	 */
 	if (!list_empty(&entry->request))
 		*type |= MACH_PORT_TYPE_DNREQUEST;
-	if (entry->send_possible)
-		*type |= MACH_PORT_TYPE_SPREQUEST;
-	if (entry->send_possible && !entry->armed)
-		*type |= MACH_PORT_TYPE_SPREQUEST_DELAYED;
 	return KERN_SUCCESS;
 }
 

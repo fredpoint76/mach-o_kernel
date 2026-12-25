@@ -855,7 +855,7 @@ static void test_notifications(void)
 	check("send possible", request(port, SEND_POSSIBLE, 1, to), 0);
 	check_notification("send possible at once", to, SEND_POSSIBLE, port);
 	check("send possible, not armed", request(port, SEND_POSSIBLE, 0, to), 0);
-	check("type, not armed", port_type(port), TYPE(SEND) | TYPE(RECEIVE) | 0xe0000000);
+	check("type, not armed", port_type(port), TYPE(SEND) | TYPE(RECEIVE) | 0x80000000);
 	for (i = 0; i < 5; i++)
 		send_simple(port, COPY_SEND, i, SEND_TIMEOUT, 0);
 	receive(port, 0, sizeof(in), 0);
@@ -863,7 +863,7 @@ static void test_notifications(void)
 	send_simple(port, COPY_SEND, i, SEND_TIMEOUT, 0);
 	/* 0x80 is MACH_SEND_NOTIFY */
 	check("send that arms", send_simple(port, COPY_SEND, i, SEND_TIMEOUT | 0x80, 0), 0x10000004);
-	check("type, armed", port_type(port), TYPE(SEND) | TYPE(RECEIVE) | 0xc0000000);
+	check("type, armed", port_type(port), TYPE(SEND) | TYPE(RECEIVE) | 0x80000000);
 	NONE("still full");
 	receive(port, 0, sizeof(in), 0);
 	check_notification("send possible", to, SEND_POSSIBLE, port);
