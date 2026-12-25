@@ -153,7 +153,8 @@ config BINFMT_MACHO
 	  binary then it may be run on any platform where an appropriate
 	  binary exists.
 
-	  Only static executables are supported for now. Darwin system calls
+	  Dynamic executables also need the dynamic linker that they ask for,
+	  usually /usr/lib/dyld, and its libraries. Darwin system calls
 	  are not translated by this loader itself.
 
 	  To compile this as a module, choose M here: the module will be

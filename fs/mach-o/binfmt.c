@@ -16,6 +16,7 @@
 #include <linux/binfmts.h>
 #include <linux/elf.h>
 #include <linux/err.h>
+#include <linux/file.h>
 #include <linux/fs.h>
 #include <linux/mm.h>
 #include <linux/mman.h>
@@ -72,8 +73,11 @@ struct macho_image {
 	u32		cmd_count;
 	u32		cmd_size;
 	void		*cmds;		/* all the load commands */
-	bool		has_entry;
+	bool		has_entry;	/* LC_UNIXTHREAD */
+	bool		has_main;	/* LC_MAIN, only dyld can use it */
 	u64		entry;
+	bool		has_header;	/* a segment maps the Mach-O header */
+	u64		header;		/* its address */
 	const char	*dyld;		/* points into cmds */
 };
 
@@ -131,11 +135,12 @@ static int macho_read(struct file *file, void *buf, size_t len, loff_t pos)
 
 /*
  * Read Mach-O file headers to find out where our architecture-specific
- * portion is.
+ * portion is. Unless cpu_type is 0, no other CPU type will do.
  */
-static int macho_find_arch(struct linux_binprm *bprm, unsigned long *offset)
+static int macho_find_arch(struct file *file, u32 cpu_type,
+			   unsigned long *offset)
 {
-	const struct macho_fat_header *header = (void *)bprm->buf;
+	struct macho_fat_header header;
 	unsigned int best_pref = 0;
 	struct macho_fat_arch *archs;
 	unsigned long arch_count, i;
@@ -143,14 +148,17 @@ static int macho_find_arch(struct linux_binprm *bprm, unsigned long *offset)
 
 	/* Without a FAT (multi-arch binary) header just assume no offset */
 	*offset = 0;
-	if (header->magic != MACHO_FAT_MAGIC)
+	err = macho_read(file, &header, sizeof(header), 0);
+	if (err)
+		return err;
+	if (header.magic != MACHO_FAT_MAGIC)
 		return 0;
 
 	/*
 	 * Java class files share this magic. Their version number is read as
 	 * the arch count here, and no entry will match a CPU type.
 	 */
-	arch_count = min_t(unsigned long, be32_to_cpu(header->arch_count),
+	arch_count = min_t(unsigned long, be32_to_cpu(header.arch_count),
 			   MAX_ARCH_COUNT);
 	if (!arch_count)
 		return -ENOEXEC;
@@ -159,8 +167,8 @@ static int macho_find_arch(struct linux_binprm *bprm, unsigned long *offset)
 	if (!archs)
 		return -ENOMEM;
 
-	err = macho_read(bprm->file, archs, arch_count * sizeof(*archs),
-			 sizeof(*header));
+	err = macho_read(file, archs, arch_count * sizeof(*archs),
+			 sizeof(header));
 	if (err)
 		goto out;
 
@@ -170,9 +178,12 @@ static int macho_find_arch(struct linux_binprm *bprm, unsigned long *offset)
 	 * compatible with the current CPU.
 	 */
 	for (i = 0; i < arch_count; i++) {
-		unsigned int pref = macho_check_cpu(
-				be32_to_cpu(archs[i].cpu_type),
-				be32_to_cpu(archs[i].cpu_subtype));
+		unsigned int pref;
+
+		if (cpu_type && be32_to_cpu(archs[i].cpu_type) != cpu_type)
+			continue;
+		pref = macho_check_cpu(be32_to_cpu(archs[i].cpu_type),
+				       be32_to_cpu(archs[i].cpu_subtype));
 		if (best_pref < pref) {
 			best_pref = pref;
 			*offset = be32_to_cpu(archs[i].offset);
@@ -332,11 +343,18 @@ static int macho_check_cmds(struct macho_image *img)
 			err = macho_check_segment(img, &seg);
 			if (err)
 				return err;
+			if (!img->has_header && !seg.file_off && seg.file_size) {
+				img->has_header = true;
+				img->header = seg.vm_addr;
+			}
 			break;
 		case MACHO_LC(THREAD):
 			err = macho_check_thread(img, hdr);
 			if (err)
 				return err;
+			break;
+		case MACHO_LC(MAIN):
+			img->has_main = true;
 			break;
 		case MACHO_LC(REF_DYLD):
 			img->dyld = macho_loadcmd_varstr_get(
@@ -349,8 +367,12 @@ static int macho_check_cmds(struct macho_image *img)
 	return 0;
 }
 
-/* Read and check the headers of the image for our architecture */
-static int macho_read_image(struct linux_binprm *bprm, struct macho_image *img)
+/*
+ * Read and check the headers of the image for our architecture. With main, the
+ * file is the dynamic linker of this program.
+ */
+static int macho_read_image(struct file *file, struct macho_image *img,
+			    const struct macho_image *main)
 {
 	union {
 		/* The first 4 bytes of either header are the magic */
@@ -361,12 +383,13 @@ static int macho_read_image(struct linux_binprm *bprm, struct macho_image *img)
 	loff_t pos;
 	int err;
 
-	err = macho_find_arch(bprm, &img->arch_offset);
+	err = macho_find_arch(file, main ? main->cpu_type : 0,
+			      &img->arch_offset);
 	if (err)
 		return err;
 
 	/* The fields we use line up between 32-bit and 64-bit headers */
-	err = macho_read(bprm->file, &header, sizeof(header), img->arch_offset);
+	err = macho_read(file, &header, sizeof(header), img->arch_offset);
 	if (err)
 		return err;
 
@@ -383,14 +406,20 @@ static int macho_read_image(struct linux_binprm *bprm, struct macho_image *img)
 	img->is64 = header.magic == MACHO_MACH64_MAGIC;
 	img->cpu_type = header.mach32.cpu_type;
 	if (img->is64 != !!(img->cpu_type & MACHO_CPU_ABI64) ||
+	    (main && img->cpu_type != main->cpu_type) ||
 	    !macho_check_cpu(header.mach32.cpu_type,
 			     header.mach32.cpu_subtype)) {
 		macho_dbg("Wrong architecture in Mach-O file\n");
 		return -ENOEXEC;
 	}
 
-	if (!macho_check_file(header.mach32.filetype, header.mach32.flags)) {
+	if (!macho_check_file(header.mach32.filetype, header.mach32.flags) &&
+	    !main) {
 		macho_dbg("Attempted to execute nonexecutable Mach-O file\n");
+		return -ENOEXEC;
+	}
+	if (main && header.mach32.filetype != MACHO_FILE_TYPE_DYLD) {
+		macho_dbg("%s is not a dynamic linker\n", main->dyld);
 		return -ENOEXEC;
 	}
 	img->exec_stack = header.mach32.flags & BIT(MACHO_FILE_FLAG_EXECSTACK);
@@ -408,17 +437,18 @@ static int macho_read_image(struct linux_binprm *bprm, struct macho_image *img)
 
 	pos = img->arch_offset + (img->is64 ? sizeof(header.mach64)
 					    : sizeof(header.mach32));
-	err = macho_read(bprm->file, img->cmds, img->cmd_size, pos);
+	err = macho_read(file, img->cmds, img->cmd_size, pos);
 	if (err)
 		return err;
 
 	return macho_check_cmds(img);
 }
 
+/* fixed is MAP_FIXED_NOREPLACE, or MAP_FIXED over a range already reserved */
 static int macho_map(struct file *file, unsigned long addr, unsigned long len,
-		     int prot, unsigned long off)
+		     int prot, unsigned long off, unsigned long fixed)
 {
-	unsigned long flags = MAP_PRIVATE | MAP_FIXED_NOREPLACE;
+	unsigned long flags = MAP_PRIVATE | fixed;
 	unsigned long ret;
 
 	if (!len)
@@ -436,9 +466,10 @@ static int macho_map(struct file *file, unsigned long addr, unsigned long len,
 }
 
 static int macho_map_segment(struct file *file, const struct macho_image *img,
-			     const struct macho_segment *seg)
+			     const struct macho_segment *seg,
+			     unsigned long slide, unsigned long fixed)
 {
-	unsigned long addr = seg->vm_addr;
+	unsigned long addr = seg->vm_addr + slide;
 	unsigned long file_len = PAGE_ALIGN(seg->file_size);
 	unsigned long vm_len = PAGE_ALIGN(seg->vm_size);
 	int prot = 0;
@@ -448,7 +479,7 @@ static int macho_map_segment(struct file *file, const struct macho_image *img,
 		if (vm_len <= MACHO_GUARD_MIN)
 			return 0;
 		return macho_map(NULL, MACHO_GUARD_MIN,
-				 vm_len - MACHO_GUARD_MIN, PROT_NONE, 0);
+				 vm_len - MACHO_GUARD_MIN, PROT_NONE, 0, fixed);
 	}
 
 	if (seg->prot_init & MACHO_PERM_R)
@@ -459,7 +490,7 @@ static int macho_map_segment(struct file *file, const struct macho_image *img,
 		prot |= PROT_EXEC;
 
 	err = macho_map(file, addr, file_len, prot,
-			seg->file_off + img->arch_offset);
+			seg->file_off + img->arch_offset, fixed);
 	if (err)
 		return err;
 
@@ -469,7 +500,8 @@ static int macho_map_segment(struct file *file, const struct macho_image *img,
 		       file_len - seg->file_size))
 		return -EFAULT;
 
-	return macho_map(NULL, addr + file_len, vm_len - file_len, prot, 0);
+	return macho_map(NULL, addr + file_len, vm_len - file_len, prot, 0,
+			 fixed);
 }
 
 static int macho_map_image(struct file *file, const struct macho_image *img)
@@ -489,7 +521,8 @@ static int macho_map_image(struct file *file, const struct macho_image *img)
 		if (!macho_get_segment(hdr, &seg))
 			continue;
 
-		err = macho_map_segment(file, img, &seg);
+		err = macho_map_segment(file, img, &seg, 0,
+					MAP_FIXED_NOREPLACE);
 		if (err)
 			return err;
 
@@ -504,6 +537,54 @@ static int macho_map_image(struct file *file, const struct macho_image *img)
 		if (PAGE_ALIGN(end) > mm->brk)
 			mm->start_brk = mm->brk = PAGE_ALIGN(end);
 	}
+	return 0;
+}
+
+/*
+ * Map the dynamic linker at the address it was linked for or, if something is
+ * there already, anywhere else: it relocates itself. Its entry point in img is
+ * updated.
+ */
+static int macho_map_dyld(struct file *file, struct macho_image *img)
+{
+	const struct macho_loadcmd_hdr *hdr;
+	unsigned long start = ULONG_MAX, end = 0, addr, slide;
+	struct macho_segment seg;
+	int err;
+	u32 i;
+
+	macho_for_each_cmd(img, hdr, i) {
+		if (!macho_get_segment(hdr, &seg) || macho_is_guard(&seg))
+			continue;
+		start = min_t(u64, start, seg.vm_addr);
+		end = max_t(u64, end, PAGE_ALIGN(seg.vm_addr + seg.vm_size));
+	}
+	if (start >= end)
+		return -ENOEXEC;
+
+	/* Keep the segments together: reserve the whole range first */
+	addr = -EINVAL;
+	if (start)
+		addr = vm_mmap(NULL, start, end - start, PROT_NONE,
+			       MAP_PRIVATE | MAP_ANONYMOUS |
+			       MAP_FIXED_NOREPLACE, 0);
+	if (IS_ERR_VALUE(addr))
+		addr = vm_mmap(NULL, 0, end - start, PROT_NONE,
+			       MAP_PRIVATE | MAP_ANONYMOUS, 0);
+	if (IS_ERR_VALUE(addr))
+		return addr;
+
+	slide = addr - start;
+	macho_dbg("Dynamic linker at 0x%lx, slide 0x%lx\n", addr, slide);
+
+	macho_for_each_cmd(img, hdr, i) {
+		if (!macho_get_segment(hdr, &seg) || macho_is_guard(&seg))
+			continue;
+		err = macho_map_segment(file, img, &seg, slide, MAP_FIXED);
+		if (err)
+			return err;
+	}
+	img->entry += slide;
 	return 0;
 }
 
@@ -539,14 +620,17 @@ static int macho_put_strings(void __user **sp, unsigned long *str, int count,
 /*
  * Set up the stack as XNU does, from the stack pointer upwards:
  *
- *	argc
+ *	address of the Mach-O header of the program, only for dyld
+ *	argc, aligned on 16 bytes
  *	argv[0] ... argv[argc - 1], NULL
  *	envp[0] ... envp[envc - 1], NULL
  *	apple[0] (path of the executable), NULL
  *	the strings, already copied by exec
  */
-static int macho_setup_stack(struct linux_binprm *bprm, bool is64)
+static int macho_setup_stack(struct linux_binprm *bprm,
+			     const struct macho_image *img)
 {
+	bool is64 = img->is64;
 	struct mm_struct *mm = current->mm;
 	size_t word = is64 ? sizeof(u64) : sizeof(u32);
 	size_t words = 1 + (bprm->argc + 1) + (bprm->envc + 1) + 2;
@@ -555,7 +639,12 @@ static int macho_setup_stack(struct linux_binprm *bprm, bool is64)
 	int err;
 
 	bprm->p = round_down(bprm->p - words * word, 16);
+	if (img->dyld)
+		bprm->p -= word;
 	sp = (void __user *)bprm->p;
+
+	if (img->dyld && macho_put_word(&sp, img->header, is64))
+		return -EFAULT;
 
 	err = macho_put_word(&sp, bprm->argc, is64);
 	if (err)
@@ -599,13 +688,46 @@ static int macho_setup_arg_pages(struct linux_binprm *bprm,
 	return err;
 }
 
+/* Open the dynamic linker that the program asks for, and check it */
+static struct file *macho_open_dyld(struct linux_binprm *bprm,
+				    const struct macho_image *img,
+				    struct macho_image *dyld)
+{
+	struct file *file;
+	int err;
+
+	file = open_exec(img->dyld);
+	if (IS_ERR(file)) {
+		macho_dbg("Dynamic linker %s: error %ld\n", img->dyld,
+			  PTR_ERR(file));
+		return file;
+	}
+
+	/* As for the program: no core dump if the file is not readable */
+	would_dump(bprm, file);
+
+	err = -ENOEXEC;
+	if (can_mmap_file(file))
+		err = macho_read_image(file, dyld, img);
+	if (!err && !dyld->has_entry)
+		err = -ENOEXEC;
+	if (err) {
+		exe_file_allow_write_access(file);
+		fput(file);
+		return ERR_PTR(err);
+	}
+	return file;
+}
+
 /*
  * Load a Mach-O binary
  */
 static int load_macho_binary(struct linux_binprm *bprm)
 {
 	struct pt_regs *regs = current_pt_regs();
-	struct macho_image img = {};
+	struct macho_image img = {}, dyld = {};
+	struct file *dyld_file = NULL;
+	u64 entry;
 	int err;
 
 	/* Make sure the file has appropriate ops */
@@ -613,20 +735,28 @@ static int load_macho_binary(struct linux_binprm *bprm)
 	if (!can_mmap_file(bprm->file))
 		goto out;
 
-	err = macho_read_image(bprm, &img);
+	err = macho_read_image(bprm->file, &img, NULL);
 	if (err)
 		goto out;
 
-	/* FIXME: load the dynamic linker instead of giving up */
-	if (img.dyld) {
-		macho_dbg("Dynamic linker %s is not supported yet\n", img.dyld);
-		err = -ENOEXEC;
-		goto out;
-	}
-	if (!img.has_entry) {
+	/* dyld needs the header, and finds the entry point there by itself */
+	if (!img.has_entry && !(img.dyld && img.has_main)) {
 		macho_dbg("No entry point\n");
 		err = -ENOEXEC;
 		goto out;
+	}
+	if (img.dyld) {
+		if (!img.has_header) {
+			macho_dbg("The Mach-O header is in no segment\n");
+			err = -ENOEXEC;
+			goto out;
+		}
+		dyld_file = macho_open_dyld(bprm, &img, &dyld);
+		if (IS_ERR(dyld_file)) {
+			err = PTR_ERR(dyld_file);
+			dyld_file = NULL;
+			goto out;
+		}
 	}
 
 	/* From here, an error kills the process */
@@ -646,7 +776,15 @@ static int load_macho_binary(struct linux_binprm *bprm)
 	if (err)
 		goto out;
 
-	err = macho_setup_stack(bprm, img.is64);
+	entry = img.entry;
+	if (dyld_file) {
+		err = macho_map_dyld(dyld_file, &dyld);
+		if (err)
+			goto out;
+		entry = dyld.entry;
+	}
+
+	err = macho_setup_stack(bprm, &img);
 	if (err)
 		goto out;
 
@@ -655,11 +793,16 @@ static int load_macho_binary(struct linux_binprm *bprm)
 		goto out;
 
 	macho_show_vma();
-	macho_dbg("Start thread: pc 0x%llx, sp 0x%lx\n", img.entry, bprm->p);
+	macho_dbg("Start thread: pc 0x%llx, sp 0x%lx\n", entry, bprm->p);
 
 	finalize_exec(bprm);
-	macho_arch_start_thread(regs, img.entry, bprm->p, img.is64);
+	macho_arch_start_thread(regs, entry, bprm->p, img.is64);
 out:
+	if (dyld_file) {
+		exe_file_allow_write_access(dyld_file);
+		fput(dyld_file);
+	}
+	kvfree(dyld.cmds);
 	kvfree(img.cmds);
 	return err;
 }

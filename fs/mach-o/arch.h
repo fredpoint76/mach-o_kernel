@@ -54,6 +54,7 @@ static inline int macho_enable_darwin_abi(void)
 
 /* Darwin/i386 programs expect their stack to end here */
 # define MACHO_STACK_TOP_I386	0xc0000000UL
+# define MACHO_STACK_TOP_X86_64	0x7fff5fc00000UL	/* dyld is just above */
 
 static inline bool macho_arch_thread(u32 cpu_type, u32 flavor, const u32 *state,
 				     u32 count, u64 *pc, u64 *sp)
@@ -94,7 +95,11 @@ static inline void macho_arch_set_personality(bool is64)
 
 static inline unsigned long macho_arch_stack_top(bool is64)
 {
-	return is64 ? STACK_TOP : min(STACK_TOP, MACHO_STACK_TOP_I386);
+# ifdef CONFIG_X86_64
+	if (is64)
+		return MACHO_STACK_TOP_X86_64;
+# endif
+	return min(STACK_TOP, MACHO_STACK_TOP_I386);
 }
 
 static inline void macho_arch_start_thread(struct pt_regs *regs,
