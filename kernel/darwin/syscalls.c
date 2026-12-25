@@ -309,6 +309,12 @@ static s64 darwin_fcntl(struct darwin_call *call)
 		return fcntl_lock(fd, F_SETLKW, arg);
 	case DARWIN_F_FULLFSYNC:
 		return LINUX_CALL(call, fsync);
+	case DARWIN_F_GETPATH:
+		return darwin_get_path(fd, arg);
+	case DARWIN_F_ADDSIGS:
+	case DARWIN_F_ADDFILESIGS:
+		/* dyld gives the code signatures, which Linux does not check */
+	case DARWIN_F_RDADVISE:
 	case DARWIN_F_RDAHEAD:
 	case DARWIN_F_NOCACHE:
 		/* Hints. F_GETFD is only there to check the descriptor. */
@@ -674,14 +680,20 @@ static const struct darwin_sysent darwin_sysent[] = {
 	[121]	= LINUX("ipi", writev),
 	[124]	= LINUX("ii", fchmod),
 	[128]	= LINUX("pp", rename),
+	[132]	= HANDLER("pi", darwin_mkfifo),
 	[136]	= LINUX("pi", mkdir),
 	[137]	= LINUX("p", rmdir),
+	[138]	= HANDLER("pp", darwin_utimes),
+	[139]	= HANDLER("ip", darwin_futimes),
 	[153]	= HANDLER("ippq", darwin_pread),
 	[154]	= HANDLER("ippq", darwin_pwrite),
+	[157]	= HANDLER("pp", darwin_statfs),
+	[158]	= HANDLER("ip", darwin_fstatfs),
 	[184]	= HANDLER("pi", darwin_sys_sigreturn),
 	[188]	= HANDLER("pp", darwin_stat),
 	[189]	= HANDLER("ip", darwin_fstat),
 	[190]	= HANDLER("pp", darwin_lstat),
+	[196]	= HANDLER("ipip", darwin_getdirentries),
 	[197]	= HANDLER("ppiiiq", darwin_mmap),
 	[199]	= HANDLER("iqi", darwin_lseek),
 	[200]	= HANDLER("pq", darwin_truncate),
@@ -692,6 +704,9 @@ static const struct darwin_sysent darwin_sysent[] = {
 	[338]	= HANDLER("pp", darwin_stat64),
 	[339]	= HANDLER("ip", darwin_fstat64),
 	[340]	= HANDLER("pp", darwin_lstat64),
+	[344]	= HANDLER("ippp", darwin_getdirentries64),
+	[345]	= HANDLER("pp", darwin_statfs64),
+	[346]	= HANDLER("ip", darwin_fstatfs64),
 	/* The _nocancel variants only differ by pthread cancellation */
 	[396]	= LINUX("ipp", read),
 	[397]	= LINUX("ipp", write),
