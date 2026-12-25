@@ -77,6 +77,9 @@ obj-$(CONFIG_JUMP_LABEL)	+= jump_label.o
 obj-$(CONFIG_IRQ_WORK)  += irq_work.o
 obj-y			+= probe_roms.o
 obj-$(CONFIG_DARWIN_SYSCALLS)	+= darwin.o darwin_signal.o
+ifdef CONFIG_DARWIN_SYSCALLS
+obj-$(CONFIG_IA32_EMULATION)	+= darwin_commpage.o darwin_commpage_code.o
+endif
 obj-$(CONFIG_X86_32)	+= sys_ia32.o
 obj-$(CONFIG_IA32_EMULATION)	+= sys_ia32.o signal_32.o
 obj-$(CONFIG_X86_64)	+= sys_x86_64.o

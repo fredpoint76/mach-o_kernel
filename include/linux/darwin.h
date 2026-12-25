@@ -39,7 +39,8 @@ struct darwin_mach_ops {
 
 /*
  * Make the current process use the Darwin system call interface. To be called
- * by a binary loader after begin_new_exec(). The next exec resets it.
+ * by a binary loader once the program and its stack are mapped, as this adds the
+ * common page of Darwin to the address space. The next exec resets it.
  */
 int darwin_abi_enable(void);
 

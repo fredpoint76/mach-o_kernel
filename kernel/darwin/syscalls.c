@@ -780,12 +780,18 @@ EXPORT_SYMBOL_GPL(darwin_mprotect);
 
 int darwin_abi_enable(void)
 {
+	int ret;
+
 	/*
 	 * Filters are written for Linux system call numbers, so they would be
 	 * bypassed. Darwin processes have no way to install one afterwards.
 	 */
 	if (seccomp_mode(&current->seccomp) != SECCOMP_MODE_DISABLED)
 		return -EPERM;
+
+	ret = darwin_arch_setup_mm();
+	if (ret)
+		return ret;
 
 	set_syscall_work(DARWIN_ABI);
 	return 0;

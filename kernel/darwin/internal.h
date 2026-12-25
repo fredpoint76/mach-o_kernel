@@ -46,6 +46,7 @@ long darwin_mach_trap(unsigned int nr, struct pt_regs *regs);
 /* Provided by the architecture */
 s64 darwin_linux_syscall(bool abi32, unsigned int nr, const u64 *args);
 s64 darwin_arch_fork(void);
+int darwin_arch_setup_mm(void);
 s64 darwin_sys_sigreturn(struct darwin_call *call);
 
 /* Results of Mach traps and machine dependent calls */
