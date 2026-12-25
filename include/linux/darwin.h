@@ -8,6 +8,7 @@
 #include <linux/types.h>
 
 struct module;
+struct wait_queue_entry;
 struct pt_regs;
 
 /*
@@ -41,6 +42,29 @@ struct darwin_mach_ops {
 	 * Returns a kern_return_t.
 	 */
 	int (*semwait)(u32 wait, u32 signal, const ktime_t *timeout);
+	/*
+	 * The current thread ends: give up a send right to @port, then signal
+	 * the semaphore @sem. Either can be 0.
+	 */
+	void (*thread_exit)(u32 port, u32 sem);
+	/*
+	 * Look at a port set of the current process without receiving from it,
+	 * for kevent(). On success, *@set is a reference and @wait is in the
+	 * queue of the set: it is woken when there may be a message, or when
+	 * the set is gone. Its function is called in atomic context, and must
+	 * not call back.
+	 *
+	 * Returns -ENOENT if there is no such name, and -EOPNOTSUPP if it is
+	 * not a port set.
+	 */
+	int (*set_watch)(u32 name, struct wait_queue_entry *wait, void **set);
+	/*
+	 * Returns 1 and the name of a member with a message, 0 if there is
+	 * none, or -ENOENT if @name is no longer this set.
+	 */
+	int (*set_ready)(void *set, u32 name, u32 *port);
+	/* This can be done by any process, even after the end of the first */
+	void (*set_unwatch)(void *set, struct wait_queue_entry *wait);
 };
 
 #ifdef CONFIG_DARWIN_SYSCALLS

@@ -674,7 +674,7 @@ struct mach_port *mach_set_next(struct mach_port *set)
 	return NULL;
 }
 
-static int find_set(struct mach_space *space, u32 name, struct mach_port **set)
+int mach_set_find(struct mach_space *space, u32 name, struct mach_port **set)
 {
 	struct mach_entry *entry;
 
@@ -732,7 +732,7 @@ int mach_set_insert(struct mach_space *space, u32 name, u32 set_name)
 	port = mach_port_find_receive(space, name, &err);
 	if (!port)
 		return err;
-	return find_set(space, set_name, &set) ?: set_add(port, set);
+	return mach_set_find(space, set_name, &set) ?: set_add(port, set);
 }
 
 int mach_set_extract(struct mach_space *space, u32 name, u32 set_name)
@@ -744,7 +744,7 @@ int mach_set_extract(struct mach_space *space, u32 name, u32 set_name)
 	port = mach_port_find_receive(space, name, &err);
 	if (!port)
 		return err;
-	err = find_set(space, set_name, &set);
+	err = mach_set_find(space, set_name, &set);
 	if (err)
 		return err;
 	member = find_member(port, set);
@@ -764,7 +764,7 @@ int mach_set_move(struct mach_space *space, u32 name, u32 set_name)
 	if (!port)
 		return err;
 	if (set_name != MACH_PORT_NULL) {
-		err = find_set(space, set_name, &set);
+		err = mach_set_find(space, set_name, &set);
 		if (err)
 			return err;
 	}
@@ -781,7 +781,7 @@ int mach_set_members(struct mach_space *space, u32 set_name, u32 **names, u32 *c
 
 	*names = NULL;
 	*count = 0;
-	err = find_set(space, set_name, &set);
+	err = mach_set_find(space, set_name, &set);
 	if (err)
 		return err;
 	*count = list_count_nodes(&set->members);

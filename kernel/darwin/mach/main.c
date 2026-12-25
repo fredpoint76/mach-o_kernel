@@ -274,12 +274,88 @@ static int mach_semwait(u32 wait, u32 signal, const ktime_t *timeout)
 	return mach_semaphore_wait(space, wait, signal ? &signal : NULL, timeout);
 }
 
+static struct mach_space *current_space(void)
+{
+	struct mach_space *space;
+
+	mach_lock();
+	space = mach_space_find(current->signal);
+	mach_unlock();
+	return space;
+}
+
+static void mach_thread_exit(u32 port, u32 sem)
+{
+	struct mach_space *space = current_space();
+
+	if (!space)
+		return;
+	if (port) {
+		mach_lock();
+		mach_port_deallocate(space, port);
+		mach_unlock();
+	}
+	if (sem)
+		mach_semaphore_signal(space, sem, false);
+}
+
+static int mach_set_watch(u32 name, struct wait_queue_entry *wait, void **ret)
+{
+	struct mach_space *space;
+	struct mach_port *set;
+	int err;
+
+	mach_lock();
+	space = mach_space_find(current->signal);
+	err = space ? mach_set_find(space, name, &set) : KERN_INVALID_NAME;
+	if (!err) {
+		mach_port_get(set);
+		add_wait_queue(&set->receivers, wait);
+		*ret = set;
+	}
+	mach_unlock();
+	if (err)
+		return err == KERN_INVALID_NAME ? -ENOENT : -EOPNOTSUPP;
+	return 0;
+}
+
+static int mach_set_ready(void *watched, u32 name, u32 *ret)
+{
+	struct mach_port *set, *port;
+	struct mach_space *space;
+	int ready = -ENOENT;
+
+	mach_lock();
+	space = mach_space_find(current->signal);
+	/* The name can have been used again */
+	if (space && !mach_set_find(space, name, &set) && set == watched) {
+		port = mach_set_next(set);
+		if (port)
+			*ret = mach_port_name(space, port);
+		ready = !!port;
+	}
+	mach_unlock();
+	return ready;
+}
+
+static void mach_set_unwatch(void *watched, struct wait_queue_entry *wait)
+{
+	struct mach_port *set = watched;
+
+	remove_wait_queue(&set->receivers, wait);
+	mach_port_put(set);
+}
+
 static const struct darwin_mach_ops mach_ops = {
 	.owner		= THIS_MODULE,
 	.trap		= mach_trap,
 	.fork		= mach_fork,
 	.release	= mach_release,
 	.semwait	= mach_semwait,
+	.thread_exit	= mach_thread_exit,
+	.set_watch	= mach_set_watch,
+	.set_ready	= mach_set_ready,
+	.set_unwatch	= mach_set_unwatch,
 };
 
 static int __init mach_init(void)
