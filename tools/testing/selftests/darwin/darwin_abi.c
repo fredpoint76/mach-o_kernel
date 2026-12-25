@@ -960,6 +960,49 @@ static void test_limits(void)
 #define COMMPAGE(offset)	(0xffff0000UL + (offset))
 #define ROUTINE(offset, type)	((type)COMMPAGE(offset))
 
+/* mach_absolute_time() as dyld of Mac OS X 10.7 does it */
+static u64 commpage_time(void)
+{
+	volatile u32 *generation = (u32 *)COMMPAGE(0x68);
+	volatile u64 *tsc_base = (u64 *)COMMPAGE(0x50), *ns_base = (u64 *)COMMPAGE(0x60);
+	volatile u32 *scale = (u32 *)COMMPAGE(0x58);
+	u64 tsc, ns;
+	u32 start;
+
+	do {
+		start = *generation;
+		asm volatile("lfence; rdtsc; lfence" : "=A" (tsc));
+		tsc -= *tsc_base;
+		ns = (tsc >> 32) * *scale + ((tsc & ~0U) * *scale >> 32) + *ns_base;
+	} while (!start || start != *generation);
+	return ns;
+}
+
+static void test_commpage_time(void)
+{
+	u64 (*mach_absolute_time)(void) = ROUTINE(0x200, u64 (*)(void));
+	u64 start = mach_absolute_time(), before, now, after, last = 0;
+	u32 generation = *(volatile u32 *)COMMPAGE(0x68), error = 0, back = 0;
+
+	/* Long enough for many updates */
+	do {
+		before = mach_absolute_time();
+		now = commpage_time();
+		after = mach_absolute_time();
+		if (now < before && before - now > error)
+			error = before - now;
+		if (now > after && now - after > error)
+			error = now - after;
+		if (now < last && last - now > back)
+			back = last - now;
+		last = now;
+	} while (after - start < 200000000);
+	/* The time only moves at each tick when the TSC is not usable */
+	check("time from the TSC", error < 20000000, 1);
+	check("time never goes back", back < 1000, 1);
+	check("updates of the time", *(volatile u32 *)COMMPAGE(0x68) != generation, 1);
+}
+
 /* Everything that libSystem calls there, with its register conventions */
 static void test_commpage(void)
 {
@@ -1097,6 +1140,7 @@ static void run(const char *name, long (*fn)(long nr, ...))
 #ifdef __i386__
 	section("common page");
 	test_commpage();
+	test_commpage_time();
 #endif
 	if (failures == before) {
 		put("ok ");
