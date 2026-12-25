@@ -24,6 +24,15 @@ struct pt_regs;
 long darwin_ia32_syscall(const struct pt_regs *regs, unsigned int nr);
 long darwin_x64_syscall(const struct pt_regs *regs, unsigned int nr);
 
+#ifdef CONFIG_DARWIN_SYSCALLS
+bool darwin_emulate_int81(struct pt_regs *regs, long error_code);
+#else
+static inline bool darwin_emulate_int81(struct pt_regs *regs, long error_code)
+{
+	return false;
+}
+#endif
+
 #if defined(CONFIG_DARWIN_SYSCALLS) && defined(CONFIG_IA32_EMULATION)
 bool darwin_emulate_sysenter(struct pt_regs *regs);
 #else

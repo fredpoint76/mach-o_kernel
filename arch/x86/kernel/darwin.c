@@ -154,6 +154,35 @@ static void set_return(struct pt_regs *regs, struct darwin_call *call, s64 ret)
 	}
 }
 
+/*
+ * The i386 libSystem of Mac OS X 10.4 does Mach traps with INT $0x81, with the
+ * same registers and stack as for INT $0x80. Linux has no gate for it that user
+ * space may use, so that it raises #GP. Handle it from there: this does not
+ * take the vector away from devices, nor change anything for other processes.
+ *
+ * Called with interrupts enabled. Mach traps do not use system call restarting.
+ */
+bool darwin_emulate_int81(struct pt_regs *regs, long error_code)
+{
+	/* Vector, and the bit saying that this is about the IDT */
+	const long int81_error = (0x81 << 3) | 2;
+	u16 insn;
+
+	if (!darwin_abi_enabled() || error_code != int81_error || user_64bit_mode(regs))
+		return false;
+	if (get_user(insn, (u16 __user *)regs->ip) || insn != 0x81cd)
+		return false;
+
+	regs->ip += sizeof(insn);
+	regs->flags &= ~X86_EFLAGS_RF;
+#ifdef CONFIG_IA32_EMULATION
+	/* For in_ia32_syscall(), cleared on the way back to user space */
+	current_thread_info()->status |= TS_COMPAT;
+#endif
+	regs->ax = (u32)darwin_mach_trap(-(u32)regs->ax, regs);
+	return true;
+}
+
 void darwin_syscall_enter(struct pt_regs *regs)
 {
 	struct darwin_call call = { .abi32 = in_ia32_syscall() };

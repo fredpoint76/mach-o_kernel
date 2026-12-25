@@ -15,6 +15,7 @@ extern unsigned long trap_rval2;
 
 #ifdef __i386__
 long trap_int80(long nr, ...);
+long trap_int81(long nr, ...);
 long trap_sysenter(long nr, ...);
 static long (*trap)(long nr, ...);
 #define UNIX(nr)	(nr)
@@ -389,6 +390,21 @@ static void test_mach(void)
 	page = SYS(197, 0L, 4096L, 3L, 0x1002L, -1L, Q(0));
 	*(volatile char *)page = 1;
 	check("mprotect from a module", trap(MACH(1002), page), 0);
+#ifdef __i386__
+	/* The other way to do Mach traps, up to Mac OS X 10.4 */
+	check("int 0x81, unknown trap", trap_int81(MACH(28), 0L), 4);
+	check("int 0x81, result", trap_int81(MACH(1001), 0L), before + 2);
+	check("int 0x81, argument", trap_int81(MACH(1002), page), 0);
+	check("int 0x81, bad argument", trap_int81(MACH(1002), 1L), -22);
+#else
+	pid = do_fork();
+	if (!pid) {
+		asm volatile("int $0x81" : : "a" (MACH(1001)));
+		do_exit(0);
+	}
+	OK("wait4", pid, 7, (long)pid, P(&status), 0L, 0L);
+	check("no int 0x81 for 64-bit code", status & 0x7f, 11);
+#endif
 	pid = do_fork();
 	if (!pid) {
 		*(volatile char *)page = 2;

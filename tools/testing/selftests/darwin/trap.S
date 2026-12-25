@@ -17,6 +17,14 @@ trap_int80:
 	leal	-4(%esp), %esp
 	jmp	done
 
+	.globl trap_int81
+trap_int81:
+	movl	4(%esp), %eax
+	leal	4(%esp), %esp
+	int	$0x81
+	leal	-4(%esp), %esp
+	ret
+
 	.globl trap_sysenter
 trap_sysenter:
 	movl	4(%esp), %eax
