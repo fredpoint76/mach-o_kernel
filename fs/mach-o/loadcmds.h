@@ -37,6 +37,7 @@ enum {
 	_ENTRY(SEGMENT64,	0x19), /* LC_SEGMENT_64		*/
 	_ENTRY(INITCODE64,	0x1a), /* LC_ROUTINES_64	*/
 	_ENTRY(UUID,		0x1b), /* LC_UUID		*/
+	_ENTRY(MAIN,	  0x80000028), /* LC_MAIN		*/
 # undef _ENTRY
 };
 
@@ -389,6 +390,7 @@ static const struct macho_loadcmd_entry macho_loadcmds[] = {
 	_ENTRY(SEGMENT64,	"memory-mapped file segment (64-bit)"),
 	_ENTRY(INITCODE64,	"shared library init routine (64-bit)"),
 	_ENTRY(UUID,		"linked object UUID"),
+	_ENTRY(MAIN,		"entry point, for the dynamic linker"),
 	{ .name = NULL, }
 #undef _ENTRY
 };
