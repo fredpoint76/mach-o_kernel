@@ -2,10 +2,16 @@
 /*
  * Test helper: writing to /proc/darwin_test makes the caller use the Darwin
  * system call interface, so that it can be tested without a Mach-O loader.
+ * A few made-up Mach traps show what the callbacks have seen.
  */
+#include <linux/atomic.h>
 #include <linux/darwin.h>
+#include <linux/mman.h>
 #include <linux/module.h>
 #include <linux/proc_fs.h>
+#include <linux/uaccess.h>
+
+#include <asm/syscall.h>
 
 static ssize_t enable_write(struct file *file, const char __user *buf,
 			    size_t len, loff_t *pos)
@@ -17,15 +23,78 @@ static const struct proc_ops enable_ops = {
 	.proc_write	= enable_write,
 };
 
+/* Same numbers in darwin_abi.c */
+enum {
+	TRAP_LAST_CHILD	= 1000,
+	TRAP_RELEASES	= 1001,
+	TRAP_READ_ONLY	= 1002,
+};
+
+static atomic_t last_child, releases;
+
+static long first_arg(struct pt_regs *regs)
+{
+#ifdef CONFIG_X86_64
+	if (!in_ia32_syscall())
+		return regs->di;
+#endif
+	u32 arg;
+
+	if (get_user(arg, (u32 __user *)(unsigned long)(u32)regs->sp + 1))
+		return 0;
+	return arg;
+}
+
+static long test_trap(unsigned int nr, struct pt_regs *regs)
+{
+	switch (nr) {
+	case TRAP_LAST_CHILD:
+		return atomic_read(&last_child);
+	case TRAP_RELEASES:
+		return atomic_read(&releases);
+	case TRAP_READ_ONLY:
+		return darwin_mprotect(first_arg(regs), PAGE_SIZE, PROT_READ);
+	}
+	return 4;	/* KERN_INVALID_ARGUMENT */
+}
+
+static void test_fork(struct task_struct *child)
+{
+	might_sleep();
+	atomic_set(&last_child, task_tgid_nr(child));
+}
+
+static void test_release(void)
+{
+	might_sleep();
+	atomic_inc(&releases);
+}
+
+static const struct darwin_mach_ops test_ops = {
+	.owner		= THIS_MODULE,
+	.trap		= test_trap,
+	.fork		= test_fork,
+	.release	= test_release,
+};
+
 static int __init darwin_test_init(void)
 {
-	return proc_create("darwin_test", 0200, NULL, &enable_ops) ? 0 : -ENOMEM;
+	int ret = darwin_mach_register(&test_ops);
+
+	if (ret)
+		return ret;
+	if (!proc_create("darwin_test", 0200, NULL, &enable_ops)) {
+		darwin_mach_unregister(&test_ops);
+		return -ENOMEM;
+	}
+	return 0;
 }
 module_init(darwin_test_init);
 
 static void __exit darwin_test_exit(void)
 {
 	remove_proc_entry("darwin_test", NULL);
+	darwin_mach_unregister(&test_ops);
 }
 module_exit(darwin_test_exit);
 

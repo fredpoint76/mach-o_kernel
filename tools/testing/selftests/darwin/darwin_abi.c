@@ -157,7 +157,7 @@ static void test_convention(void)
 	OK("indirect", pid, 0, 20L);
 	OK("indirect with arguments", 3, 0, 4L, 1L, P("# \n"), 3L);
 
-	/* Mach traps are routed apart, KERN_INVALID_ARGUMENT without a module */
+	/* Mach traps are routed apart, KERN_INVALID_ARGUMENT if unknown */
 	r = trap(MACH(28), 0L, 0L, 0L);
 	check("mach trap", r, 4);
 }
@@ -361,6 +361,45 @@ static void test_processes(void)
 	FAIL("execve ENOENT", 2, 59, P("/nope"), 0L, 0L);
 }
 
+#ifndef MACHO
+/* The traps of module/darwin_test.c, to check what a Mach module can rely on */
+static void test_mach(void)
+{
+	char *argv[] = { "/native", 0 };
+	long before, page;
+	int pid, status;
+
+	before = trap(MACH(1001), 0L);
+	pid = do_fork();
+	if (!pid)
+		do_exit(0);
+	check("fork callback", trap(MACH(1000), 0L), pid);
+	OK("wait4", pid, 7, (long)pid, P(&status), 0L, 0L);
+	check("release on exit", trap(MACH(1001), 0L), before + 1);
+
+	/* The new program is a Linux one: released by exec, not by its exit */
+	pid = do_fork();
+	if (!pid) {
+		SYS(59, P(argv[0]), P(argv), 0L);
+		do_exit(1);
+	}
+	OK("wait4", pid, 7, (long)pid, P(&status), 0L, 0L);
+	check("release on exec", trap(MACH(1001), 0L), before + 2);
+
+	page = SYS(197, 0L, 4096L, 3L, 0x1002L, -1L, Q(0));
+	*(volatile char *)page = 1;
+	check("mprotect from a module", trap(MACH(1002), page), 0);
+	pid = do_fork();
+	if (!pid) {
+		*(volatile char *)page = 2;
+		do_exit(0);
+	}
+	OK("wait4", pid, 7, (long)pid, P(&status), 0L, 0L);
+	check("page is read-only", status & 0x7f, 11);
+	OK("munmap", 0, 73, page, 4096L);
+}
+#endif
+
 static void test_signals(void)
 {
 	u32 set = 1u << 29, old = ~0u;
@@ -427,6 +466,10 @@ static void run(const char *name, long (*fn)(long nr, ...))
 	test_fcntl();
 	section("processes");
 	test_processes();
+#ifndef MACHO
+	section("mach");
+	test_mach();
+#endif
 	section("signals");
 	test_signals();
 	section("time");
