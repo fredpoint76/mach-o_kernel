@@ -11,3 +11,12 @@ config DARWIN_SYSCALLS
 	  are not implemented here, only routed.
 
 	  If unsure, say N.
+
+config DARWIN_SYSCALLS_KUNIT_TEST
+	bool "KUnit tests for the Darwin conversions" if !KUNIT_ALL_TESTS
+	depends on DARWIN_SYSCALLS && KUNIT=y
+	default KUNIT_ALL_TESTS
+	help
+	  Check the conversion tables between Darwin and Linux.
+
+	  If unsure, say N.
