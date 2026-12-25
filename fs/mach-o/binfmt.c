@@ -580,6 +580,26 @@ static int macho_setup_stack(struct linux_binprm *bprm, bool is64)
 }
 
 /*
+ * i386 programs may expect the stack to end exactly at 0xc0000000, as on
+ * Darwin, but setup_arg_pages() lowers it by a random amount. Prevent that for
+ * the call only: the personality is inherited, and mmap() must stay random.
+ */
+static int macho_setup_arg_pages(struct linux_binprm *bprm,
+				 const struct macho_image *img)
+{
+	unsigned int personality = current->personality;
+	int err;
+
+	if (!img->is64)
+		current->personality |= ADDR_NO_RANDOMIZE;
+	err = setup_arg_pages(bprm, macho_arch_stack_top(img->is64),
+			      img->exec_stack ? EXSTACK_ENABLE_X
+					      : EXSTACK_DISABLE_X);
+	current->personality = personality;
+	return err;
+}
+
+/*
  * Load a Mach-O binary
  */
 static int load_macho_binary(struct linux_binprm *bprm)
@@ -618,9 +638,7 @@ static int load_macho_binary(struct linux_binprm *bprm)
 	setup_new_exec(bprm);
 	set_binfmt(&binfmt_macho);
 
-	err = setup_arg_pages(bprm, macho_arch_stack_top(img.is64),
-			      img.exec_stack ? EXSTACK_ENABLE_X
-					     : EXSTACK_DISABLE_X);
+	err = macho_setup_arg_pages(bprm, &img);
 	if (err)
 		goto out;
 
