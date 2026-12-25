@@ -14,6 +14,7 @@
 #include <linux/types.h>
 
 struct kstat;
+struct ktermios;
 struct rusage;
 
 #define DARWIN_MAX_ARGS		6
@@ -53,8 +54,9 @@ s64 darwin_sys_sigreturn(struct darwin_call *call);
 #define KERN_INVALID_ADDRESS	1
 #define KERN_INVALID_ARGUMENT	4
 
-/* sysctl.c */
+/* sysctl.c and ioctl.c */
 s64 darwin_sysctl(struct darwin_call *call);
+s64 darwin_ioctl(struct darwin_call *call);
 
 /* Error numbers */
 #define DARWIN_EAGAIN		35
@@ -268,6 +270,32 @@ struct darwin_rusage64 {
 	s64	ru_long[14];
 };
 
+#define DARWIN_NCCS		20
+#define DARWIN_VDISABLE		0xff
+
+struct darwin_termios32 {
+	u32	c_iflag;
+	u32	c_oflag;
+	u32	c_cflag;
+	u32	c_lflag;
+	u8	c_cc[DARWIN_NCCS];
+	u32	c_ispeed;
+	u32	c_ospeed;
+};
+static_assert(sizeof(struct darwin_termios32) == 44);
+
+struct darwin_termios64 {
+	u64	c_iflag;
+	u64	c_oflag;
+	u64	c_cflag;
+	u64	c_lflag;
+	u8	c_cc[DARWIN_NCCS];
+	u32	pad;
+	u64	c_ispeed;
+	u64	c_ospeed;
+};
+static_assert(sizeof(struct darwin_termios64) == 72);
+
 /* sigaction(): what is passed in has a trampoline, what is returned has not */
 struct darwin_sigaction_in32 {
 	u32	handler;
@@ -343,6 +371,10 @@ size_t darwin_fill_siginfo(union darwin_siginfo *out,
 			   const struct kernel_siginfo *info, bool abi32,
 			   unsigned long sp, unsigned long ip);
 u32 darwin_dev(dev_t dev);
+void linux_to_darwin_termios(struct darwin_termios64 *out,
+			     const struct ktermios *in);
+void darwin_to_linux_termios(struct ktermios *out,
+			     const struct darwin_termios64 *in);
 size_t darwin_fill_stat(union darwin_stat_buf *buf, const struct kstat *stat,
 			bool abi32, bool ino64);
 

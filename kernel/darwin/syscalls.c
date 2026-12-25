@@ -656,6 +656,7 @@ static const struct darwin_sysent darwin_sysent[] = {
 	[48]	= HANDLER("ipp", darwin_sigprocmask),
 	[52]	= HANDLER("p", darwin_sigpending),
 	[53]	= HANDLER("pp", darwin_sigaltstack),
+	[54]	= HANDLER("iip", darwin_ioctl),
 	[57]	= LINUX("pp", symlink),
 	[58]	= LINUX("ppp", readlink),
 	[59]	= HANDLER("ppp", darwin_execve),
