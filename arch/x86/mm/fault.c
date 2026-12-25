@@ -4,6 +4,7 @@
  *  Copyright (C) 2001, 2002 Andi Kleen, SuSE Labs.
  *  Copyright (C) 2008-2009, Red Hat Inc., Ingo Molnar
  */
+#include <linux/darwin.h>		/* darwin_abi_enabled		*/
 #include <linux/sched.h>		/* test_thread_flag(), ...	*/
 #include <linux/sched/task_stack.h>	/* task_stack_*(), ...		*/
 #include <linux/kdebug.h>		/* oops_begin/end, ...		*/
@@ -828,6 +829,9 @@ __bad_area_nosemaphore(struct pt_regs *regs, unsigned long error_code,
 
 	if (si_code == SEGV_PKUERR)
 		force_sig_pkuerr((void __user *)address, pkey);
+	else if (darwin_abi_enabled() && si_code == SEGV_ACCERR)
+		/* Only an unmapped address gives SIGSEGV on Darwin */
+		force_sig_fault(SIGBUS, BUS_ADRERR, (void __user *)address);
 	else
 		force_sig_fault(SIGSEGV, si_code, (void __user *)address);
 }
