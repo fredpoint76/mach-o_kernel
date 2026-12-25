@@ -67,6 +67,25 @@ static s64 darwin_open(struct darwin_call *call)
 	return do_sys_open(AT_FDCWD, user_ptr(call->args[0]), flags, call->args[2]);
 }
 
+static s64 darwin_close(struct darwin_call *call)
+{
+	s64 ret = LINUX_CALL(call, close);
+
+	/* The descriptor is gone, even with another error */
+	if (ret != -EBADF)
+		darwin_kqueue_fd_closed(call->args[0]);
+	return ret;
+}
+
+static s64 darwin_dup2(struct darwin_call *call)
+{
+	s64 ret = LINUX_CALL(call, dup2);
+
+	if (ret >= 0)
+		darwin_kqueue_fd_closed(ret);
+	return ret;
+}
+
 static s64 darwin_pipe(struct darwin_call *call)
 {
 	int fds[2], ret;
@@ -904,7 +923,7 @@ static const struct darwin_sysent darwin_sysent[] = {
 	[3]	= LINUX("ipp", read),
 	[4]	= LINUX("ipp", write),
 	[5]	= HANDLER("pii", darwin_open),
-	[6]	= LINUX("i", close),
+	[6]	= HANDLER("i", darwin_close),
 	[7]	= HANDLER("ipip", darwin_wait4),
 	[9]	= LINUX("pp", link),
 	[10]	= LINUX("p", unlink),
@@ -944,7 +963,7 @@ static const struct darwin_sysent darwin_sysent[] = {
 	[83]	= LINUX32("ipp", setitimer),
 	[86]	= LINUX32("ip", getitimer),
 	[89]	= HANDLER("", darwin_getdtablesize),
-	[90]	= LINUX("ii", dup2),
+	[90]	= HANDLER("ii", darwin_dup2),
 	[92]	= HANDLER("iip", darwin_fcntl),
 	[93]	= HANDLER("ipppp", darwin_select),
 	[95]	= LINUX("i", fsync),
@@ -1005,6 +1024,8 @@ static const struct darwin_sysent darwin_sysent[] = {
 	[346]	= HANDLER("ip", darwin_fstatfs64),
 	[360]	= HANDLER("ppppi", darwin_bsdthread_create),
 	[361]	= HANDLER("ppii", darwin_bsdthread_terminate),
+	[362]	= HANDLER("", darwin_kqueue),
+	[363]	= HANDLER("ipipip", darwin_kevent),
 	[364]	= LINUX2("pii", lchown32, lchown),
 	/* Followed by arguments that Mac OS X 10.5 does not have */
 	[366]	= HANDLER("ppi", darwin_bsdthread_register),
@@ -1015,7 +1036,7 @@ static const struct darwin_sysent darwin_sysent[] = {
 	[396]	= LINUX("ipp", read),
 	[397]	= LINUX("ipp", write),
 	[398]	= HANDLER("pii", darwin_open),
-	[399]	= LINUX("i", close),
+	[399]	= HANDLER("i", darwin_close),
 	[400]	= HANDLER("ipip", darwin_wait4),
 	[405]	= HANDLER("ppi", darwin_msync),
 	[406]	= HANDLER("iip", darwin_fcntl),
@@ -1120,6 +1141,7 @@ void __darwin_release(void)
 {
 	const struct darwin_mach_ops *ops;
 
+	/* First, as this can hold on to ports */
 	darwin_process_release();
 
 	ops = darwin_mach_ops_get();

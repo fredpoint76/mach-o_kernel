@@ -21,6 +21,7 @@
 #include <linux/workqueue.h>
 
 struct darwin_mach_ops;
+struct file;
 struct kstat;
 struct ktermios;
 struct rusage;
@@ -88,7 +89,8 @@ struct darwin_workq {
  */
 struct darwin_process {
 	refcount_t		ref;
-	struct mutex		lock;		/* protects the registration */
+	struct mutex		lock;		/* protects the list of kqueues */
+	struct list_head	kqueues;
 	u64			thread_start;	/* 0 until registered */
 	u64			workq_start;
 	u32			pthread_size;
@@ -104,6 +106,13 @@ s64 darwin_bsdthread_terminate(struct darwin_call *call);
 s64 darwin_workq_open(struct darwin_call *call);
 s64 darwin_workq_kernreturn(struct darwin_call *call);
 s64 darwin_workq_start(struct darwin_call *call);
+
+/* kqueue.c */
+s64 darwin_kqueue(struct darwin_call *call);
+s64 darwin_kevent(struct darwin_call *call);
+void darwin_kqueue_fd_closed(int fd);
+void darwin_kqueue_release(struct darwin_process *process);
+bool is_file_kqueue(struct file *file);
 
 /* Provided by the architecture */
 s64 darwin_linux_syscall(bool abi32, unsigned int nr, const u64 *args);
@@ -518,6 +527,75 @@ struct darwin_sigaltstack64 {
 	s32	flags;
 	u32	pad;
 };
+
+/* kevent() */
+#define DARWIN_EVFILT_READ	(-1)
+#define DARWIN_EVFILT_WRITE	(-2)
+#define DARWIN_EVFILT_PROC	(-5)
+#define DARWIN_EVFILT_TIMER	(-7)
+#define DARWIN_EVFILT_MACHPORT	(-8)
+#define DARWIN_EVFILT_USER	(-10)
+#define DARWIN_EVFILT_LAST	(-12)
+
+#define DARWIN_EV_ADD		0x0001
+#define DARWIN_EV_DELETE	0x0002
+#define DARWIN_EV_ENABLE	0x0004
+#define DARWIN_EV_DISABLE	0x0008
+#define DARWIN_EV_ONESHOT	0x0010
+#define DARWIN_EV_CLEAR		0x0020
+#define DARWIN_EV_RECEIPT	0x0040
+#define DARWIN_EV_DISPATCH	0x0080
+#define DARWIN_EV_SYSFLAGS	0xf000
+#define DARWIN_EV_ERROR		0x4000
+#define DARWIN_EV_EOF		0x8000
+
+/* EVFILT_READ and EVFILT_WRITE */
+#define DARWIN_NOTE_LOWAT	0x00000001
+/* EVFILT_PROC */
+#define DARWIN_NOTE_EXIT	0x80000000
+#define DARWIN_NOTE_EXITSTATUS	0x04000000
+/* EVFILT_TIMER */
+#define DARWIN_NOTE_SECONDS	0x00000001
+#define DARWIN_NOTE_USECONDS	0x00000002
+#define DARWIN_NOTE_NSECONDS	0x00000004
+#define DARWIN_NOTE_ABSOLUTE	0x00000008
+/* EVFILT_USER */
+#define DARWIN_NOTE_TRIGGER	0x01000000
+#define DARWIN_NOTE_FFAND	0x40000000
+#define DARWIN_NOTE_FFOR	0x80000000
+#define DARWIN_NOTE_FFCOPY	0xc0000000
+#define DARWIN_NOTE_FFCTRLMASK	0xc0000000
+#define DARWIN_NOTE_FFLAGSMASK	0x00ffffff
+
+/* Not a user space layout */
+struct darwin_kevent {
+	u64	ident;
+	s16	filter;
+	u16	flags;
+	u32	fflags;
+	s64	data;
+	u64	udata;
+};
+
+struct darwin_kevent32 {
+	u32	ident;
+	s16	filter;
+	u16	flags;
+	u32	fflags;
+	s32	data;
+	u32	udata;
+};
+static_assert(sizeof(struct darwin_kevent32) == 20);
+
+struct darwin_kevent64 {
+	u64	ident;
+	s16	filter;
+	u16	flags;
+	u32	fflags;
+	s64	data;
+	u64	udata;
+};
+static_assert(sizeof(struct darwin_kevent64) == 32);
 
 #define DARWIN_SIGINFO_FIELDS(ulong, slong) {	\
 	s32	signo;				\
