@@ -449,6 +449,42 @@ static bool restore_from_ia32_fxstate(void __user *buf_f, void __user *buf_fx,
 	return success;
 }
 
+#ifdef CONFIG_DARWIN_SYSCALLS
+/*
+ * Set the x87 and SSE state of the current task from a kernel copy, for signal
+ * frames of another layout. The other user states get their initial value.
+ */
+bool fpu_restore_fxregs(const struct fxregs_state *fx)
+{
+	struct fpu *fpu = x86_task_fpu(current);
+	union fpregs_state *fpregs = &fpu->fpstate->regs;
+
+	if (!use_fxsr() || (fx->mxcsr & ~mxcsr_feature_mask))
+		return false;
+
+	/*
+	 * As in restore_from_ia32_fxstate(): make the memory state the current
+	 * one, which is loaded on the way back to user space.
+	 */
+	fpregs_lock();
+	if (!test_thread_flag(TIF_NEED_FPU_LOAD)) {
+		if (xfeatures_mask_supervisor())
+			os_xsave(fpu->fpstate);
+		set_thread_flag(TIF_NEED_FPU_LOAD);
+	}
+	__fpu_invalidate_fpregs_state(fpu);
+	__cpu_invalidate_fpregs_state();
+
+	fpregs->fxsave = *fx;
+	if (use_xsave()) {
+		fpregs->xsave.header.xfeatures &= xfeatures_mask_supervisor();
+		fpregs->xsave.header.xfeatures |= XFEATURE_MASK_FPSSE;
+	}
+	fpregs_unlock();
+	return true;
+}
+#endif
+
 static inline unsigned int xstate_sigframe_size(struct fpstate *fpstate)
 {
 	unsigned int size = fpstate->user_size;

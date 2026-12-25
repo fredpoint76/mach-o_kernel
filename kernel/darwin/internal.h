@@ -46,6 +46,7 @@ long darwin_mach_trap(unsigned int nr, struct pt_regs *regs);
 /* Provided by the architecture */
 s64 darwin_linux_syscall(bool abi32, unsigned int nr, const u64 *args);
 s64 darwin_arch_fork(void);
+s64 darwin_sys_sigreturn(struct darwin_call *call);
 
 /* Results of Mach traps and machine dependent calls */
 #define KERN_INVALID_ADDRESS	1
@@ -133,11 +134,23 @@ s64 darwin_arch_fork(void);
 #define DARWIN_SIGUSR2		31
 #define DARWIN_NSIG		32
 
+#define DARWIN_SA_ONSTACK	0x0001
 #define DARWIN_SA_RESTART	0x0002
 #define DARWIN_SA_RESETHAND	0x0004
 #define DARWIN_SA_NOCLDSTOP	0x0008
 #define DARWIN_SA_NODEFER	0x0010
 #define DARWIN_SA_NOCLDWAIT	0x0020
+#define DARWIN_SA_SIGINFO	0x0040
+
+#define DARWIN_SS_ONSTACK	0x0001
+#define DARWIN_SS_DISABLE	0x0004
+#define DARWIN_MINSIGSTKSZ	8192
+
+#define DARWIN_SI_USER		0x10001
+#define DARWIN_SI_QUEUE		0x10002
+#define DARWIN_SI_TIMER		0x10003
+#define DARWIN_SI_ASYNCIO	0x10004
+#define DARWIN_SI_MESGQ		0x10005
 
 #define DARWIN_SIG_BLOCK	1
 #define DARWIN_SIG_UNBLOCK	2
@@ -278,6 +291,39 @@ struct darwin_sigaction_out64 {
 	s32	flags;
 };
 
+struct darwin_sigaltstack32 {
+	u32	sp;
+	u32	size;
+	s32	flags;
+};
+
+struct darwin_sigaltstack64 {
+	u64	sp;
+	u64	size;
+	s32	flags;
+	u32	pad;
+};
+
+#define DARWIN_SIGINFO_FIELDS(ulong, slong) {	\
+	s32	signo;				\
+	s32	errno;				\
+	s32	code;				\
+	s32	pid;				\
+	u32	uid;				\
+	s32	status;				\
+	ulong	addr;				\
+	ulong	value;				\
+	slong	band;				\
+	ulong	pad[7];	/* the first one is the stack pointer */ \
+}
+
+union darwin_siginfo {
+	struct darwin_siginfo32 DARWIN_SIGINFO_FIELDS(u32, s32) si32;
+	struct darwin_siginfo64 DARWIN_SIGINFO_FIELDS(u64, s64) si64;
+};
+static_assert(sizeof(struct darwin_siginfo32) == 64);
+static_assert(sizeof(struct darwin_siginfo64) == 104);
+
 /* convert.c */
 int darwin_errno(int linux_errno);
 int darwin_to_linux_open_flags(int flags);
@@ -289,6 +335,9 @@ int linux_to_darwin_signal(int sig);
 void darwin_to_linux_sigset(sigset_t *set, u32 mask);
 u32 linux_to_darwin_sigset(sigset_t *set);
 int linux_to_darwin_wait_status(int status);
+size_t darwin_fill_siginfo(union darwin_siginfo *out,
+			   const struct kernel_siginfo *info, bool abi32,
+			   unsigned long sp, unsigned long ip);
 u32 darwin_dev(dev_t dev);
 size_t darwin_fill_stat(union darwin_stat_buf *buf, const struct kstat *stat,
 			bool abi32, bool ino64);

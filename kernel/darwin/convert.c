@@ -275,6 +275,106 @@ u32 linux_to_darwin_sigset(sigset_t *set)
 	return mask;
 }
 
+static int siginfo_code(int sig, int code)
+{
+	static const u8 ill[] = {
+		[ILL_ILLOPC] = 1, [ILL_ILLOPN] = 4, [ILL_ILLADR] = 5, [ILL_ILLTRP] = 2,
+		[ILL_PRVOPC] = 3, [ILL_PRVREG] = 6, [ILL_COPROC] = 7, [ILL_BADSTK] = 8,
+	};
+	static const u8 fpe[] = {
+		[FPE_INTDIV] = 7, [FPE_INTOVF] = 8, [FPE_FLTDIV] = 1, [FPE_FLTOVF] = 2,
+		[FPE_FLTUND] = 3, [FPE_FLTRES] = 4, [FPE_FLTINV] = 5, [FPE_FLTSUB] = 6,
+	};
+
+	switch (code) {
+	case SI_USER:
+	case SI_TKILL:
+		return DARWIN_SI_USER;
+	case SI_QUEUE:
+		return DARWIN_SI_QUEUE;
+	case SI_TIMER:
+		return DARWIN_SI_TIMER;
+	case SI_ASYNCIO:
+		return DARWIN_SI_ASYNCIO;
+	case SI_MESGQ:
+		return DARWIN_SI_MESGQ;
+	case SI_KERNEL:
+		return sig == SIGTRAP ? TRAP_BRKPT : 0;
+	}
+
+	switch (sig) {
+	case SIGILL:
+		return code > 0 && code < ARRAY_SIZE(ill) ? ill[code] : 0;
+	case SIGFPE:
+		return code > 0 && code < ARRAY_SIZE(fpe) ? fpe[code] : 0;
+	}
+	/* The first values for SIGSEGV, SIGBUS, SIGTRAP and SIGCHLD are the same */
+	return code;
+}
+
+/* Returns the size. @sp and @ip are where the signal has interrupted. */
+size_t darwin_fill_siginfo(union darwin_siginfo *out,
+			   const struct kernel_siginfo *info, bool abi32,
+			   unsigned long sp, unsigned long ip)
+{
+	struct darwin_siginfo64 d = {
+		.signo	= linux_to_darwin_signal(info->si_signo),
+		.code	= siginfo_code(info->si_signo, info->si_code),
+		.addr	= ip,
+		.pad	= { sp },
+	};
+
+	switch (siginfo_layout(info->si_signo, info->si_code)) {
+	case SIL_KILL:
+		d.pid = info->si_pid;
+		d.uid = info->si_uid;
+		/* The kernel itself, for a general protection fault */
+		if (info->si_signo == SIGSEGV && info->si_code == SI_KERNEL)
+			d.addr = 0;
+		break;
+	case SIL_TIMER:
+		d.value = (unsigned long)info->si_ptr;
+		break;
+	case SIL_RT:
+		d.pid = info->si_pid;
+		d.uid = info->si_uid;
+		d.value = (unsigned long)info->si_ptr;
+		break;
+	case SIL_CHLD:
+		d.pid = info->si_pid;
+		d.uid = info->si_uid;
+		d.status = info->si_code == CLD_EXITED ? info->si_status :
+			      linux_to_darwin_signal(info->si_status);
+		break;
+	case SIL_POLL:
+		d.band = info->si_band;
+		break;
+	case SIL_SYS:
+		break;
+	default:
+		/* The variants of a fault */
+		d.addr = (unsigned long)info->si_addr;
+		break;
+	}
+
+	memset(out, 0, sizeof(*out));
+	if (!abi32) {
+		out->si64 = d;
+		return sizeof(out->si64);
+	}
+
+	out->si32.signo = d.signo;
+	out->si32.code = d.code;
+	out->si32.pid = d.pid;
+	out->si32.uid = d.uid;
+	out->si32.status = d.status;
+	out->si32.addr = d.addr;
+	out->si32.value = d.value;
+	out->si32.band = d.band;
+	out->si32.pad[0] = d.pad[0];
+	return sizeof(out->si32);
+}
+
 /*
  * The encoding is the same except for the signal numbers and for a continued
  * child: Darwin reports it as stopped by SIGCONT.

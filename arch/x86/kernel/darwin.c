@@ -139,8 +139,7 @@ static void set_return(struct pt_regs *regs, struct darwin_call *call, s64 ret)
 	case -ERESTARTNOHAND:
 		/*
 		 * Left as is for arch_do_signal_or_restart(), which restarts
-		 * the call as long as there is no handler to run. Darwin
-		 * processes cannot install handlers yet.
+		 * the call or uses darwin_interrupt_syscall().
 		 */
 		regs->ax = ret;
 		return;
@@ -257,6 +256,8 @@ void darwin_syscall_enter(struct pt_regs *regs)
 	const struct darwin_sysent *ent;
 	bool indirect;
 	s64 ret = 0;
+
+	current_thread_info()->status &= ~TS_DARWIN_SYSENTER;
 
 	if (call.abi32) {
 		int nr = regs->orig_ax;

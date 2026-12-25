@@ -207,6 +207,7 @@ static inline int arch_within_stack_frames(const void * const stack,
  * have to worry about atomic accesses.
  */
 #define TS_COMPAT		0x0002	/* 32bit syscall active (64BIT)*/
+#define TS_DARWIN_SYSENTER	0x0008	/* Darwin call to restart is a SYSENTER */
 
 #ifndef __ASSEMBLER__
 #ifdef CONFIG_COMPAT

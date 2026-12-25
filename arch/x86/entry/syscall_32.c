@@ -359,16 +359,15 @@ static void darwin_sysenter(struct pt_regs *regs)
 	/* The Darwin ABI bit is set, so this always handles the call itself */
 	syscall_enter_from_user_mode_work(regs, &nr);
 
-	/*
-	 * System call restarting moves EIP back by two bytes, the size of
-	 * INT $0x80. Here EIP is after the five byte CALL to the function
-	 * holding SYSENTER, and that CALL is what has to be executed again.
-	 */
+	if (syscall_get_nr(current, regs) == -1)
+		return;
+
 	switch (syscall_get_error(current, regs)) {
 	case -ERESTARTSYS:
 	case -ERESTARTNOINTR:
 	case -ERESTARTNOHAND:
-		regs->ip -= 5 - 2;
+		regs->ip -= DARWIN_SYSENTER_RESTART;
+		current_thread_info()->status |= TS_DARWIN_SYSENTER;
 		break;
 	}
 }

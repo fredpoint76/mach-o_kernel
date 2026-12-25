@@ -31,6 +31,8 @@ unsigned long fpu__get_fpstate_size(void);
 
 extern bool copy_fpstate_to_sigframe(void __user *buf, void __user *fp, int size, u32 pkru);
 extern void fpu__clear_user_states(struct fpu *fpu);
+struct fxregs_state;
+extern bool fpu_restore_fxregs(const struct fxregs_state *fx);
 extern bool fpu__restore_sig(void __user *buf, int ia32_frame);
 
 extern void restore_fpregs_from_fpstate(struct fpstate *fpstate, u64 mask);

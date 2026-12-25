@@ -138,6 +138,37 @@ static void stat_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, *(s64 *)(raw + 72), stat.size);
 }
 
+static void siginfo_test(struct kunit *test)
+{
+	struct kernel_siginfo info;
+	union darwin_siginfo out;
+
+	clear_siginfo(&info);
+	info.si_signo = SIGCHLD;
+	info.si_code = CLD_KILLED;
+	info.si_pid = 42;
+	info.si_status = SIGBUS;
+	KUNIT_EXPECT_EQ(test, darwin_fill_siginfo(&out, &info, true, 0x1000, 0x2000), 64);
+	KUNIT_EXPECT_EQ(test, out.si32.signo, DARWIN_SIGCHLD);
+	KUNIT_EXPECT_EQ(test, out.si32.code, 2);
+	KUNIT_EXPECT_EQ(test, out.si32.pid, 42);
+	KUNIT_EXPECT_EQ(test, out.si32.status, DARWIN_SIGBUS);
+	KUNIT_EXPECT_EQ(test, out.si32.pad[0], 0x1000);
+
+	/* An exit code is not a signal number */
+	info.si_code = CLD_EXITED;
+	darwin_fill_siginfo(&out, &info, false, 0, 0);
+	KUNIT_EXPECT_EQ(test, out.si64.status, SIGBUS);
+
+	clear_siginfo(&info);
+	info.si_signo = SIGFPE;
+	info.si_code = FPE_INTDIV;
+	info.si_addr = (void __user *)0x1234;
+	KUNIT_EXPECT_EQ(test, darwin_fill_siginfo(&out, &info, false, 0, 0), 104);
+	KUNIT_EXPECT_EQ(test, out.si64.code, 7);
+	KUNIT_EXPECT_EQ(test, out.si64.addr, 0x1234);
+}
+
 static struct kunit_case convert_cases[] = {
 	KUNIT_CASE(errno_test),
 	KUNIT_CASE(open_flags_test),
@@ -145,6 +176,7 @@ static struct kunit_case convert_cases[] = {
 	KUNIT_CASE(signal_test),
 	KUNIT_CASE(wait_status_test),
 	KUNIT_CASE(stat_test),
+	KUNIT_CASE(siginfo_test),
 	{}
 };
 

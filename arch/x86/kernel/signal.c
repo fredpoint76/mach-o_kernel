@@ -10,6 +10,7 @@
 
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
 
+#include <linux/darwin.h>
 #include <linux/sched.h>
 #include <linux/sched/task_stack.h>
 #include <linux/mm.h>
@@ -29,6 +30,7 @@
 #include <linux/syscalls.h>
 #include <linux/rseq.h>
 
+#include <asm/darwin.h>
 #include <asm/processor.h>
 #include <asm/ucontext.h>
 #include <asm/fpu/signal.h>
@@ -239,7 +241,9 @@ setup_rt_frame(struct ksignal *ksig, struct pt_regs *regs)
 	rseq_signal_deliver(ksig, regs);
 
 	/* Set up the stack frame */
-	if (is_ia32_frame(ksig)) {
+	if (darwin_abi_enabled()) {
+		return darwin_setup_frame(ksig, regs);
+	} else if (is_ia32_frame(ksig)) {
 		if (ksig->ka.sa.sa_flags & SA_SIGINFO)
 			return ia32_setup_rt_frame(ksig, regs);
 		else
@@ -261,7 +265,11 @@ handle_signal(struct ksignal *ksig, struct pt_regs *regs)
 		save_v86_state((struct kernel_vm86_regs *) regs, VM86_SIGNAL);
 
 	/* Are we from a system call? */
-	if (syscall_get_nr(current, regs) != -1) {
+	if (syscall_get_nr(current, regs) == -1) {
+		/* Nothing to do */
+	} else if (darwin_abi_enabled()) {
+		darwin_interrupt_syscall(ksig, regs);
+	} else {
 		/* If so, check system call restarting.. */
 		switch (syscall_get_error(current, regs)) {
 		case -ERESTART_RESTARTBLOCK:

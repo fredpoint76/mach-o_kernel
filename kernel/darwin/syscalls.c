@@ -451,8 +451,8 @@ static s64 darwin_sigprocmask(struct darwin_call *call)
 }
 
 /*
- * Only SIG_DFL and SIG_IGN for now. A handler needs a Darwin signal frame, and
- * the restart logic in set_return() relies on there being none.
+ * The kernel does not call the handler itself but the trampoline, which is kept
+ * where Linux has the restorer.
  */
 static s64 darwin_sigaction(struct darwin_call *call)
 {
@@ -460,11 +460,13 @@ static s64 darwin_sigaction(struct darwin_call *call)
 		u32 darwin;
 		unsigned long native;
 	} map[] = {
+		{ DARWIN_SA_ONSTACK,	SA_ONSTACK },
 		{ DARWIN_SA_RESTART,	SA_RESTART },
 		{ DARWIN_SA_RESETHAND,	SA_RESETHAND },
 		{ DARWIN_SA_NOCLDSTOP,	SA_NOCLDSTOP },
 		{ DARWIN_SA_NODEFER,	SA_NODEFER },
 		{ DARWIN_SA_NOCLDWAIT,	SA_NOCLDWAIT },
+		{ DARWIN_SA_SIGINFO,	SA_SIGINFO },
 	};
 	int sig = darwin_to_linux_signal(call->args[0]);
 	void __user *uact = user_ptr(call->args[1]);
@@ -483,6 +485,7 @@ static s64 darwin_sigaction(struct darwin_call *call)
 		if (copy_from_user(&in32, uact, sizeof(in32)))
 			return -EFAULT;
 		in.handler = in32.handler;
+		in.tramp = in32.tramp;
 		in.mask = in32.mask;
 		in.flags = in32.flags;
 	} else if (uact) {
@@ -491,12 +494,9 @@ static s64 darwin_sigaction(struct darwin_call *call)
 	}
 
 	if (uact) {
-		if (in.handler == 0)
-			act.sa.sa_handler = SIG_DFL;
-		else if (in.handler == 1)
-			act.sa.sa_handler = SIG_IGN;
-		else
-			return -ENOSYS;
+		/* SIG_DFL and SIG_IGN have the same values */
+		act.sa.sa_handler = (__sighandler_t)(unsigned long)in.handler;
+		act.sa.sa_restorer = (__sigrestore_t)(unsigned long)in.tramp;
 		darwin_to_linux_sigset(&act.sa.sa_mask, in.mask);
 		for (int i = 0; i < ARRAY_SIZE(map); i++)
 			if (in.flags & map[i].darwin)
@@ -507,7 +507,7 @@ static s64 darwin_sigaction(struct darwin_call *call)
 	if (ret || !uoact)
 		return ret;
 
-	out.handler = oact.sa.sa_handler == SIG_IGN;
+	out.handler = (unsigned long)oact.sa.sa_handler;
 	out.mask = linux_to_darwin_sigset(&oact.sa.sa_mask);
 	for (int i = 0; i < ARRAY_SIZE(map); i++)
 		if (oact.sa.sa_flags & map[i].native)
@@ -522,6 +522,87 @@ static s64 darwin_sigaction(struct darwin_call *call)
 		return copy_to_user(uoact, &out32, sizeof(out32)) ? -EFAULT : 0;
 	}
 	return copy_to_user(uoact, &out, sizeof(out)) ? -EFAULT : 0;
+}
+
+static s64 darwin_sigaltstack(struct darwin_call *call)
+{
+	void __user *unew = user_ptr(call->args[0]);
+	void __user *uold = user_ptr(call->args[1]);
+	unsigned long sp = current_user_stack_pointer();
+	struct darwin_sigaltstack64 new, old = {
+		.sp	= current->sas_ss_sp,
+		.size	= current->sas_ss_size,
+		.flags	= !current->sas_ss_size ? DARWIN_SS_DISABLE :
+			  on_sig_stack(sp) ? DARWIN_SS_ONSTACK : 0,
+	};
+	struct darwin_sigaltstack32 s32;
+
+	if (unew && call->abi32) {
+		if (copy_from_user(&s32, unew, sizeof(s32)))
+			return -EFAULT;
+		new.sp = s32.sp;
+		new.size = s32.size;
+		new.flags = s32.flags;
+	} else if (unew) {
+		if (copy_from_user(&new, unew, sizeof(new)))
+			return -EFAULT;
+	}
+
+	if (uold && call->abi32) {
+		s32.sp = old.sp;
+		s32.size = old.size;
+		s32.flags = old.flags;
+		if (copy_to_user(uold, &s32, sizeof(s32)))
+			return -EFAULT;
+	} else if (uold) {
+		if (copy_to_user(uold, &old, sizeof(old)))
+			return -EFAULT;
+	}
+
+	if (!unew)
+		return 0;
+	if (new.flags & ~DARWIN_SS_DISABLE)
+		return -EINVAL;
+	if (on_sig_stack(sp))
+		return new.flags ? -EINVAL : -EPERM;
+	if (new.flags)
+		new.sp = new.size = 0;
+	else if (new.size < DARWIN_MINSIGSTKSZ)
+		return -ENOMEM;
+
+	current->sas_ss_sp = new.sp;
+	current->sas_ss_size = new.size;
+	current->sas_ss_flags = new.flags ? SS_DISABLE : 0;
+	return 0;
+}
+
+static s64 darwin_sigpending(struct darwin_call *call)
+{
+	sigset_t set;
+
+	scoped_guard(spinlock_irq, &current->sighand->siglock)
+		sigorsets(&set, &current->pending.signal,
+			  &current->signal->shared_pending.signal);
+	sigandsets(&set, &current->blocked, &set);
+
+	return put_user(linux_to_darwin_sigset(&set), (u32 __user *)user_ptr(call->args[0]));
+}
+
+/* The mask is passed by value */
+static s64 darwin_sigsuspend(struct darwin_call *call)
+{
+	sigset_t set;
+
+	darwin_to_linux_sigset(&set, call->args[0]);
+	current->saved_sigmask = current->blocked;
+	set_current_blocked(&set);
+
+	while (!signal_pending(current)) {
+		__set_current_state(TASK_INTERRUPTIBLE);
+		schedule();
+	}
+	set_restore_sigmask();
+	return -ERESTARTNOHAND;
 }
 
 static s64 darwin_issetugid(struct darwin_call *call)
@@ -566,6 +647,8 @@ static const struct darwin_sysent darwin_sysent[] = {
 	[46]	= HANDLER("ipp", darwin_sigaction),
 	[47]	= LINUX2("", getgid32, getgid),
 	[48]	= HANDLER("ipp", darwin_sigprocmask),
+	[52]	= HANDLER("p", darwin_sigpending),
+	[53]	= HANDLER("pp", darwin_sigaltstack),
 	[57]	= LINUX("pp", symlink),
 	[58]	= LINUX("ppp", readlink),
 	[59]	= HANDLER("ppp", darwin_execve),
@@ -577,6 +660,7 @@ static const struct darwin_sysent darwin_sysent[] = {
 	[90]	= LINUX("ii", dup2),
 	[92]	= HANDLER("iip", darwin_fcntl),
 	[95]	= LINUX("i", fsync),
+	[111]	= HANDLER("i", darwin_sigsuspend),
 	[116]	= HANDLER("pp", darwin_gettimeofday),
 	[120]	= LINUX("ipi", readv),
 	[121]	= LINUX("ipi", writev),
@@ -586,6 +670,7 @@ static const struct darwin_sysent darwin_sysent[] = {
 	[137]	= LINUX("p", rmdir),
 	[153]	= HANDLER("ippq", darwin_pread),
 	[154]	= HANDLER("ippq", darwin_pwrite),
+	[184]	= HANDLER("pi", darwin_sys_sigreturn),
 	[188]	= HANDLER("pp", darwin_stat),
 	[189]	= HANDLER("ip", darwin_fstat),
 	[190]	= HANDLER("pp", darwin_lstat),
@@ -594,6 +679,7 @@ static const struct darwin_sysent darwin_sysent[] = {
 	[200]	= HANDLER("pq", darwin_truncate),
 	[201]	= HANDLER("iq", darwin_ftruncate),
 	[327]	= HANDLER("", darwin_issetugid),
+	[329]	= HANDLER("ipp", darwin_sigprocmask),
 	[338]	= HANDLER("pp", darwin_stat64),
 	[339]	= HANDLER("ip", darwin_fstat64),
 	[340]	= HANDLER("pp", darwin_lstat64),
@@ -604,6 +690,7 @@ static const struct darwin_sysent darwin_sysent[] = {
 	[399]	= LINUX("i", close),
 	[400]	= HANDLER("ipip", darwin_wait4),
 	[406]	= HANDLER("iip", darwin_fcntl),
+	[410]	= HANDLER("i", darwin_sigsuspend),
 	[411]	= LINUX("ipi", readv),
 	[412]	= LINUX("ipi", writev),
 };
