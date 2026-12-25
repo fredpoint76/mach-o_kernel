@@ -47,6 +47,10 @@ long darwin_mach_trap(unsigned int nr, struct pt_regs *regs);
 s64 darwin_linux_syscall(bool abi32, unsigned int nr, const u64 *args);
 s64 darwin_arch_fork(void);
 
+/* Results of Mach traps and machine dependent calls */
+#define KERN_INVALID_ADDRESS	1
+#define KERN_INVALID_ARGUMENT	4
+
 /* Error numbers */
 #define DARWIN_EAGAIN		35
 #define DARWIN_ENOTSUP		45

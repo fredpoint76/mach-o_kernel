@@ -16,6 +16,8 @@ extern unsigned long trap_rval2;
 #ifdef __i386__
 long trap_int80(long nr, ...);
 long trap_int81(long nr, ...);
+long trap_int82(long nr, ...);
+#define MACHDEP(nr, ...)	trap_int82(nr, ##__VA_ARGS__)
 long trap_sysenter(long nr, ...);
 static long (*trap)(long nr, ...);
 #define UNIX(nr)	(nr)
@@ -28,6 +30,7 @@ long trap_syscall(long nr, ...);
 static long (*trap)(long nr, ...);
 #define UNIX(nr)	(0x2000000 + (nr))
 #define MACH(nr)	(0x1000000 + (nr))
+#define MACHDEP(nr, ...)	trap(0x3000000 + (nr), ##__VA_ARGS__)
 #define Q(x)		(long)(x)
 #define CARG(x)		(long)(x)
 #endif
@@ -362,6 +365,33 @@ static void test_processes(void)
 	FAIL("execve ENOENT", 2, 59, P("/nope"), 0L, 0L);
 }
 
+/* The data of a thread, reached through GS */
+static void test_thread_data(void)
+{
+	static long data[2][2] = { { 0x1234, 0 }, { 0x5678, 0 } };
+	int pid, status;
+	long value;
+
+#define GS_LONG(value)	asm volatile("mov %%gs:0, %0" : "=r" (value))
+	check("unknown machdep call", MACHDEP(99, 0L), 4);
+	for (int i = 0; i < 2; i++) {
+		MACHDEP(3, P(data[i]));
+		GS_LONG(value);
+		check("thread data", value, data[i][0]);
+	}
+
+	/* The kernel keeps it across a context switch, and for the child */
+	pid = do_fork();
+	if (!pid) {
+		GS_LONG(value);
+		do_exit(value == 0x5678 ? 0 : 1);
+	}
+	OK("wait4", pid, 7, (long)pid, P(&status), 0L, 0L);
+	check("thread data of the child", status, 0);
+	GS_LONG(value);
+	check("thread data after a switch", value, 0x5678);
+}
+
 #ifndef MACHO
 /* The traps of module/darwin_test.c, to check what a Mach module can rely on */
 static void test_mach(void)
@@ -482,6 +512,8 @@ static void run(const char *name, long (*fn)(long nr, ...))
 	test_fcntl();
 	section("processes");
 	test_processes();
+	section("thread data");
+	test_thread_data();
 #ifndef MACHO
 	section("mach");
 	test_mach();

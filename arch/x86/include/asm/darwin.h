@@ -25,9 +25,9 @@ long darwin_ia32_syscall(const struct pt_regs *regs, unsigned int nr);
 long darwin_x64_syscall(const struct pt_regs *regs, unsigned int nr);
 
 #ifdef CONFIG_DARWIN_SYSCALLS
-bool darwin_emulate_int81(struct pt_regs *regs, long error_code);
+bool darwin_emulate_int(struct pt_regs *regs, long error_code);
 #else
-static inline bool darwin_emulate_int81(struct pt_regs *regs, long error_code)
+static inline bool darwin_emulate_int(struct pt_regs *regs, long error_code)
 {
 	return false;
 }

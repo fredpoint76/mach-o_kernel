@@ -7,7 +7,7 @@
  * x86_64	RAX	registers, as on Linux	carry set, positive errno in RAX
  *
  * The number also selects the kind of call. On i386, negative numbers are Mach
- * traps. On x86_64 the high byte holds a class.
+ * traps. On x86_64 the high byte holds a class. See also darwin_emulate_int().
  */
 #include <linux/darwin.h>
 #include <linux/errno.h>
@@ -18,6 +18,11 @@
 #include <linux/uaccess.h>
 
 #include <asm/darwin.h>
+#include <asm/desc.h>
+#include <asm/gsseg.h>
+#include <asm/ldt.h>
+#include <asm/prctl.h>
+#include <asm/proto.h>
 #include <asm/syscall.h>
 
 #include "../../../kernel/darwin/internal.h"
@@ -25,7 +30,14 @@
 #define SYSCALL_CLASS(nr)	(((nr) >> 24) & 0xff)
 #define SYSCALL_CLASS_MACH	1
 #define SYSCALL_CLASS_UNIX	2
+#define SYSCALL_CLASS_MACHDEP	3
 #define SYSCALL_NUMBER(nr)	((nr) & 0xffffff)
+
+/* On i386, the kinds of calls also have their own interrupts */
+#define MACH_VECTOR		0x81
+#define MACHDEP_VECTOR		0x82
+
+#define MACHDEP_SET_CTHREAD_SELF	3
 
 /* Run a Linux system call with arguments that were already converted. */
 s64 darwin_linux_syscall(bool abi32, unsigned int nr, const u64 *args)
@@ -155,22 +167,75 @@ static void set_return(struct pt_regs *regs, struct darwin_call *call, s64 ret)
 }
 
 /*
- * The i386 libSystem of Mac OS X 10.4 does Mach traps with INT $0x81, with the
- * same registers and stack as for INT $0x80. Linux has no gate for it that user
- * space may use, so that it raises #GP. Handle it from there: this does not
- * take the vector away from devices, nor change anything for other processes.
- *
- * Called with interrupts enabled. Mach traps do not use system call restarting.
+ * Machine dependent calls. The one that matters gives the address of the data
+ * of the thread, which user space reads through GS. XNU returns the selector
+ * and has already loaded it, so that its value does not have to be the same.
  */
-bool darwin_emulate_int81(struct pt_regs *regs, long error_code)
+static u32 set_cthread32(u32 base)
 {
-	/* Vector, and the bit saying that this is about the IDT */
-	const long int81_error = (0x81 << 3) | 2;
-	u16 insn;
+	const struct user_desc info = {
+		.base_addr	= base,
+		.limit		= 0xfffff,
+		.limit_in_pages	= 1,
+		.seg_32bit	= 1,
+		.useable	= 1,
+	};
+	struct thread_struct *t = &current->thread;
+	u32 selector = GDT_ENTRY_TLS_MIN * 8 + 3;
 
-	if (!darwin_abi_enabled() || error_code != int81_error || user_64bit_mode(regs))
+	fill_ldt(&t->tls_array[0], &info);
+	load_TLS(t, get_cpu());
+	load_gs_index(selector);
+	put_cpu();
+
+	return selector;
+}
+
+static u32 machdep_call32(unsigned int nr, struct pt_regs *regs)
+{
+	u64 arg;
+
+	if (nr != MACHDEP_SET_CTHREAD_SELF)
+		return KERN_INVALID_ARGUMENT;
+	if (fetch_args32(regs, "p", &arg, false))
+		return KERN_INVALID_ADDRESS;
+	return set_cthread32(arg);
+}
+
+#ifdef CONFIG_X86_64
+static u32 machdep_call64(unsigned int nr, struct pt_regs *regs)
+{
+	if (nr != MACHDEP_SET_CTHREAD_SELF)
+		return KERN_INVALID_ARGUMENT;
+
+	/* As on XNU, an invalid address counts as 0 */
+	if (do_arch_prctl_64(current, ARCH_SET_GS, regs->di))
+		do_arch_prctl_64(current, ARCH_SET_GS, 0);
+	return 0;
+}
+#endif
+
+/*
+ * i386 programs also use INT $0x81 for Mach traps, in Mac OS X 10.4, and
+ * INT $0x82 for machine dependent calls. Registers and stack are the same as
+ * for INT $0x80. Linux has no gate for them that user space may use, so that
+ * they raise #GP. Handle them from there: this does not take the vectors away
+ * from devices, nor change anything for other processes.
+ *
+ * Called with interrupts enabled. These calls do not use system call restarting.
+ */
+bool darwin_emulate_int(struct pt_regs *regs, long error_code)
+{
+	unsigned int vector = error_code >> 3;
+	u8 insn[2];
+
+	/* The low bits say that this is about the IDT */
+	if (!darwin_abi_enabled() || (error_code & 7) != 2 || user_64bit_mode(regs))
 		return false;
-	if (get_user(insn, (u16 __user *)regs->ip) || insn != 0x81cd)
+	if (vector != MACH_VECTOR && vector != MACHDEP_VECTOR)
+		return false;
+	if (copy_from_user(insn, (void __user *)regs->ip, sizeof(insn)) ||
+	    insn[0] != 0xcd || insn[1] != vector)
 		return false;
 
 	regs->ip += sizeof(insn);
@@ -179,7 +244,10 @@ bool darwin_emulate_int81(struct pt_regs *regs, long error_code)
 	/* For in_ia32_syscall(), cleared on the way back to user space */
 	current_thread_info()->status |= TS_COMPAT;
 #endif
-	regs->ax = (u32)darwin_mach_trap(-(u32)regs->ax, regs);
+	if (vector == MACH_VECTOR)
+		regs->ax = (u32)darwin_mach_trap(-(u32)regs->ax, regs);
+	else
+		regs->ax = machdep_call32(regs->ax, regs);
 	return true;
 }
 
@@ -205,6 +273,12 @@ void darwin_syscall_enter(struct pt_regs *regs)
 			regs->ax = darwin_mach_trap(SYSCALL_NUMBER(nr), regs);
 			return;
 		}
+#ifdef CONFIG_X86_64
+		if (SYSCALL_CLASS(nr) == SYSCALL_CLASS_MACHDEP) {
+			regs->ax = machdep_call64(SYSCALL_NUMBER(nr), regs);
+			return;
+		}
+#endif
 		if (SYSCALL_CLASS(nr) != SYSCALL_CLASS_UNIX) {
 			set_return(regs, &call, -ENOSYS);
 			return;

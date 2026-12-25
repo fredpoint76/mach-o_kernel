@@ -937,7 +937,7 @@ DEFINE_IDTENTRY_ERRORCODE(exc_general_protection)
 	}
 
 	if (user_mode(regs)) {
-		if (unlikely(darwin_emulate_int81(regs, error_code)))
+		if (unlikely(darwin_emulate_int(regs, error_code)))
 			goto exit;
 
 		if (fixup_iopl_exception(regs))

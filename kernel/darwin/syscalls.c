@@ -33,8 +33,6 @@
 
 #include "internal.h"
 
-#define KERN_INVALID_ARGUMENT	4
-
 static void __user *user_ptr(u64 arg)
 {
 	return (void __user *)(unsigned long)arg;

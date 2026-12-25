@@ -25,6 +25,14 @@ trap_int81:
 	leal	-4(%esp), %esp
 	ret
 
+	.globl trap_int82
+trap_int82:
+	movl	4(%esp), %eax
+	leal	4(%esp), %esp
+	int	$0x82
+	leal	-4(%esp), %esp
+	ret
+
 	.globl trap_sysenter
 trap_sysenter:
 	movl	4(%esp), %eax
