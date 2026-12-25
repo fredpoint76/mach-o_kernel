@@ -75,6 +75,66 @@ trap_syscall:
 	ret
 #endif
 
+	/*
+	 * long thread_trap(long nr, ...): for threads, as the others use global
+	 * variables. Returns the negative of the error.
+	 */
+	.globl thread_trap
+thread_trap:
+#ifdef __i386__
+	ENTER_TRAP
+	int	$0x80
+	LEAVE_TRAP
+#else
+	movq	%rdi, %rax
+	movq	%rsi, %rdi
+	movq	%rdx, %rsi
+	movq	%rcx, %rdx
+	movq	%r8, %r10
+	movq	%r9, %r8
+	movq	8(%rsp), %r9
+	syscall
+#endif
+	jnc	1f
+#ifdef __i386__
+	negl	%eax
+#else
+	negq	%rax
+#endif
+1:	ret
+
+	/*
+	 * Where the kernel starts threads: call a function with the registers it
+	 * has set, and the stack pointer as the seventh argument.
+	 */
+	.macro THREAD_ENTRY name
+	.globl \name\()_entry
+\name\()_entry:
+#ifdef __i386__
+	movl	%esp, %ebp
+	andl	$-16, %esp
+	subl	$4, %esp
+	pushl	%ebp
+	pushl	%esi
+	pushl	%edi
+	pushl	%edx
+	pushl	%ecx
+	pushl	%ebx
+	pushl	%eax
+	call	\name\()_c
+#else
+	movq	%rsp, %rbp
+	andq	$-16, %rsp
+	pushq	$0
+	pushq	%rbp
+	call	\name\()_c
+#endif
+	hlt
+	.endm
+
+	THREAD_ENTRY thread
+	THREAD_ENTRY workq
+
 	.globl _start
 _start:
 #ifdef __i386__

@@ -28,9 +28,12 @@ enum {
 	TRAP_LAST_CHILD	= 1000,
 	TRAP_RELEASES	= 1001,
 	TRAP_READ_ONLY	= 1002,
+	TRAP_EXIT_PORT	= 1003,
+	TRAP_EXIT_SEM	= 1004,
+	TRAP_THREAD_SELF = 27,	/* the one of Mach */
 };
 
-static atomic_t last_child, releases;
+static atomic_t last_child, releases, exit_port, exit_semaphore;
 
 static long first_arg(struct pt_regs *regs)
 {
@@ -54,6 +57,12 @@ static long test_trap(unsigned int nr, struct pt_regs *regs)
 		return atomic_read(&releases);
 	case TRAP_READ_ONLY:
 		return darwin_mprotect(first_arg(regs), PAGE_SIZE, PROT_READ);
+	case TRAP_EXIT_PORT:
+		return atomic_xchg(&exit_port, 0);
+	case TRAP_EXIT_SEM:
+		return atomic_read(&exit_semaphore);
+	case TRAP_THREAD_SELF:
+		return task_pid_nr(current);
 	}
 	return 4;	/* KERN_INVALID_ARGUMENT */
 }
@@ -70,11 +79,19 @@ static void test_release(void)
 	atomic_inc(&releases);
 }
 
+static void test_thread_exit(u32 port, u32 sem)
+{
+	might_sleep();
+	atomic_set(&exit_semaphore, sem);
+	atomic_set(&exit_port, port);
+}
+
 static const struct darwin_mach_ops test_ops = {
 	.owner		= THIS_MODULE,
 	.trap		= test_trap,
 	.fork		= test_fork,
 	.release	= test_release,
+	.thread_exit	= test_thread_exit,
 };
 
 static int __init darwin_test_init(void)

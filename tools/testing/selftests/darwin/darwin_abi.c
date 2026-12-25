@@ -1146,6 +1146,479 @@ static void test_commpage(void)
 	}
 }
 
+/*
+ * kqueue() and kevent()
+ */
+struct kevent {
+	unsigned long	ident;
+	short		filter;
+	u16		flags;
+	u32		fflags;
+	long		data;
+	unsigned long	udata;
+};
+
+enum { READ = -1, WRITE = -2, VNODE = -4, PROC = -5, TIMER = -7, USER = -10, VM = -12 };
+enum {
+	ADD = 1, DELETE = 2, ENABLE = 4, DISABLE = 8, ONESHOT = 0x10, CLEAR = 0x20,
+	RECEIPT = 0x40, DISPATCH = 0x80, ERROR = 0x4000, EV_EOF = 0x8000,
+};
+#define TRIGGER		0x01000000U
+#define FFOR		0x80000000U
+#define NOTE_EXIT	0x80000000U
+#define NOTE_EXITSTATUS	0x04000000U
+
+static int kq;
+static struct kevent got[4];
+
+/* The result of a change, as an error number */
+static long change(long ident, int filter, int flags, u32 fflags, long data)
+{
+	struct kevent kev = { ident, filter, flags, fflags, data, ident + 1000 };
+	long ret = SYS(363, CARG(kq), P(&kev), 1L, 0L, 0L, 0L);
+
+	return trap_cf ? ret : 0;
+}
+
+/* Get events, waiting up to some milliseconds, or forever if negative */
+static long events(int max, int ms)
+{
+	long ts[2] = { ms / 1000, ms % 1000 * 1000000 };
+	long ret;
+
+	for (int i = 0; i < 4; i++)
+		got[i] = (struct kevent) {};
+	ret = SYS(363, CARG(kq), 0L, 0L, P(got), CARG(max), ms < 0 ? 0L : P(ts));
+	return trap_cf ? -ret : ret;
+}
+
+static void msleep(int ms)
+{
+	struct { long sec, usec; } tv = { ms / 1000, ms % 1000 * 1000 };
+
+	SYS(93, 0L, 0L, 0L, 0L, P(&tv));
+}
+
+static void make_pipe(int *fds)
+{
+	fds[0] = SYS(42);
+	fds[1] = trap_rval2;
+}
+
+static void test_kevent_files(void)
+{
+	struct { int fd; short events, revents; } pfd = { kq, 1, 0 };
+	int fds[2], other[2];
+	char buf[16];
+
+	make_pipe(fds);
+	check("read add", change(fds[0], READ, ADD, 0, 0), 0);
+	check("read empty", events(4, 0), 0);
+	OK("poll empty", 0, 230, P(&pfd), 1L, 0L);
+	OK("write", 5, 4, CARG(fds[1]), P("hello"), 5L);
+	OK("poll", 1, 230, P(&pfd), 1L, 0L);
+	check("poll events", pfd.revents, 1);
+	check("read event", events(4, 0), 1);
+	check("read ident", got[0].ident, fds[0]);
+	check("read filter", got[0].filter, READ);
+	check("read flags", got[0].flags, ADD);
+	check("read fflags", got[0].fflags, 0);
+	check("read data", got[0].data, 5);
+	check("read udata", got[0].udata, fds[0] + 1000);
+	check("read level", events(4, -1), 1);
+
+	check("read disable", change(fds[0], READ, DISABLE, 0, 0), 0);
+	check("read disabled", events(4, 0), 0);
+	check("read enable", change(fds[0], READ, ENABLE, 0, 0), 0);
+	check("read enabled", events(4, 0), 1);
+	OK("read", 5, 3, CARG(fds[0]), P(buf), 16L);
+	check("read again", events(4, 0), 0);
+	check("read lowat", change(fds[0], READ, ADD, 1, 3), 0);
+	SYS(4, CARG(fds[1]), P("ab"), 2L);
+	check("read below", events(4, 0), 0);
+	SYS(4, CARG(fds[1]), P("cd"), 2L);
+	check("read above", events(4, 0), 1);
+	check("read above data", got[0].data, 4);
+
+	/* One that is ready does not hide the other one */
+	make_pipe(other);
+	check("clear add", change(other[0], READ, ADD | CLEAR, 0, 0), 0);
+	check("write add", change(other[1], WRITE, ADD, 0, 0), 0);
+	SYS(4, CARG(other[1]), P("x"), 1L);
+	check("three events", events(4, 0), 3);
+	check("clear event", events(4, 0), 2);
+	check("no more than asked", events(1, 0), 1);
+	check("write delete", change(other[1], WRITE, DELETE, 0, 0), 0);
+	check("deleted twice", change(other[1], WRITE, DELETE, 0, 0), 2);
+
+	/* Closing drops what watches: the other end sees it */
+	check("write add", change(other[1], WRITE, ADD | DISABLE, 0, 0), 0);
+	OK("close", 0, 6, CARG(other[1]));
+	OK("read", 1, 3, CARG(other[0]), P(buf), 16L);
+	OK("read the end", 0, 3, CARG(other[0]), P(buf), 16L);
+	check("closed", change(other[1], WRITE, DELETE, 0, 0), 9);
+	check("read delete", change(fds[0], READ, DELETE, 0, 0), 0);
+	check("end", events(4, 0), 1);
+	check("end flags", got[0].flags, ADD | CLEAR | EV_EOF);
+	check("end data", got[0].data, 0);
+
+	/* dup2() closes too */
+	OK("dup2", other[0], 90, CARG(fds[0]), CARG(other[0]));
+	check("dup2 drops", change(other[0], READ, DELETE, 0, 0), 2);
+
+	check("oneshot add", change(fds[0], READ, ADD | ONESHOT, 0, 0), 0);
+	check("oneshot", events(4, 0), 1);
+	check("oneshot gone", change(fds[0], READ, DELETE, 0, 0), 2);
+	check("dispatch add", change(fds[0], READ, ADD | DISPATCH, 0, 0), 0);
+	check("dispatch", events(4, 0), 1);
+	check("dispatch disabled", events(4, 0), 0);
+	check("dispatch enable", change(fds[0], READ, ENABLE, 0, 0), 0);
+	check("dispatch enabled", events(4, 0), 1);
+	check("kqueue in kqueue", change(kq, READ, ADD, 0, 0), 22);
+
+	SYS(6, CARG(fds[0]));
+	SYS(6, CARG(fds[1]));
+	SYS(6, CARG(other[0]));
+}
+
+static void test_kevent_others(void)
+{
+	struct kevent both[2] = {
+		{ 7, USER, ADD | CLEAR | RECEIPT, 0, 0, 0 },
+		{ 1, VM, ADD, 0, 0, 0 },
+	};
+	int pid, status;
+	long ret;
+
+	/* As libdispatch starts */
+	OK("receipts", 2, 363, CARG(kq), P(both), 2L, P(got), 4L, 0L);
+	check("receipt", got[0].flags, ERROR);
+	check("receipt error", got[0].data, 0);
+	check("receipt ident", got[0].ident, 7);
+	check("VM flags", got[1].flags, ERROR);
+	check("VM error", got[1].data, 45);
+	check("user waits", events(4, 0), 0);
+	check("user or", change(7, USER, 0, FFOR | 5, 9), 0);
+	check("user still waits", events(4, 0), 0);
+	check("user trigger", change(7, USER, 0, TRIGGER, 8), 0);
+	check("user event", events(4, 0), 1);
+	check("user fflags", got[0].fflags, 5);
+	check("user data", got[0].data, 8);
+	check("user clear", events(4, 0), 0);
+	check("user delete", change(7, USER, DELETE, 0, 0), 0);
+
+	check("no such filter", change(1, 3, ADD, 0, 0), 22);
+	check("no such filter", change(1, -13, ADD, 0, 0), 22);
+	check("missing filter", change(1, VNODE, ADD, 0, 0), 45);
+	check("no such fd", change(999, READ, ADD, 0, 0), 9);
+	FAIL("not a kqueue", 9, 363, 1L, 0L, 0L, P(got), 4L, 0L);
+	FAIL("bad list", 14, 363, CARG(kq), 16L, 1L, P(got), 4L, 0L);
+
+	/* 20 ms, periodic */
+	check("timer add", change(1, TIMER, ADD, 0, 20), 0);
+	check("timer early", events(4, 0), 0);
+	check("timer", events(4, -1), 1);
+	check("timer data", got[0].data, 1);
+	msleep(90);
+	check("timer late", events(4, 0), 1);
+	check("timer count", got[0].data >= 4 && got[0].data < 20, 1);
+	check("timer change", change(1, TIMER, ADD, 0, 100000), 0);
+	check("timer changed", events(4, 40), 0);
+	check("timer delete", change(1, TIMER, DELETE, 0, 0), 0);
+	check("timer ns", change(2, TIMER, ADD | ONESHOT, 4, 1000), 0);
+	check("timer s", change(3, TIMER, ADD, 1, 1000), 0);
+	check("timer past", change(4, TIMER, ADD, 1 | 8, 1000), 0);
+	msleep(5);
+	check("two timers", events(4, 0), 2);
+	check("past not again", events(4, 0), 0);
+	check("both units", change(5, TIMER, ADD, 3, 1), 22);
+	SYS(363, CARG(kq), 0L, 0L, 0L, 0L, 0L);
+
+	pid = do_fork();
+	if (!pid) {
+		/* The child has the descriptor, but not the queue */
+		ret = SYS(363, CARG(kq), 0L, 0L, P(got), 4L, 0L);
+		status = trap_cf && ret == 9 ? 3 : 4;
+		msleep(30);
+		do_exit(status);
+	}
+	check("proc add", change(pid, PROC, ADD, NOTE_EXIT | NOTE_EXITSTATUS, 0), 0);
+	check("proc runs", events(4, 0), 0);
+	check("proc exit", events(4, -1), 1);
+	check("proc flags", got[0].flags, ADD | ONESHOT | EV_EOF);
+	check("proc fflags", got[0].fflags, NOTE_EXIT | NOTE_EXITSTATUS);
+	check("proc status", got[0].data, 3 << 8);
+	check("proc once", events(4, 0), 0);
+	check("proc zombie", change(pid, PROC, ADD, NOTE_EXIT, 0), 3);
+	SYS(7, CARG(pid), P(&status), 0L, 0L);
+	check("proc gone", change(pid, PROC, ADD, NOTE_EXIT, 0), 3);
+
+	set_handler(30, handler, 0, 0);
+	pid = do_fork();
+	if (!pid) {
+		msleep(30);
+		pid = SYS(39);
+		SYS(37, CARG(pid), 30L);
+		do_exit(0);
+	}
+	check("interrupted", events(4, -1), -4);
+	SYS(7, CARG(pid), P(&status), 0L, 0L);
+	set_handler(30, 0, 0, 0);
+	check("proc other", change(1, PROC, ADD, NOTE_EXIT | NOTE_EXITSTATUS, 0), 13);
+}
+
+/*
+ * Threads. They only use thread_trap(), and leave the checks to the first one.
+ */
+long thread_trap(long nr, ...);
+#define TSYS(nr, ...)	thread_trap(UNIX(nr), ##__VA_ARGS__, 0L, 0L, 0L, 0L, 0L, 0L)
+
+void thread_entry(void);
+void workq_entry(void);
+
+#define PTHREAD_SIZE	0x1000L
+#define GUARD		0x1000L
+#define WORKQ_STACK	0x80000L
+
+static volatile struct {
+	long self, port, func, arg, stack, flags, sp;
+} seen;
+static volatile u32 thread_count;
+
+/* Sleep until a thread has changed a value */
+static int wait_for(volatile u32 *value, u32 want)
+{
+	for (int i = 0; i < 1000 && *value != want; i++)
+		msleep(2);
+	return *value;
+}
+
+static void kq_trigger(long ident)
+{
+	struct kevent kev = { ident, USER, 0, TRIGGER, 0, 0 };
+
+	TSYS(363, CARG(kq), P(&kev), 1L, 0L, 0L, 0L);
+}
+
+static void tsleep(int ms)
+{
+	struct { long sec, usec; } tv = { 0, ms * 1000 };
+
+	TSYS(93, 0L, 0L, 0L, 0L, P(&tv));
+}
+
+__attribute__((used))
+void thread_c(long self, long port, long func, long arg, long stack, long flags, long sp)
+{
+	long base = self - stack - GUARD;
+
+	if (func == 1) {
+		seen.self = self;
+		seen.port = port;
+		seen.func = func;
+		seen.arg = arg;
+		seen.stack = stack;
+		seen.flags = flags;
+		seen.sp = sp;
+		*(volatile long *)self = 1;
+		tsleep(10);
+		kq_trigger(arg);
+	}
+	if (flags & 0x01000000)
+		base = 0;
+	__atomic_add_fetch(&thread_count, 1, __ATOMIC_SEQ_CST);
+	/* The stack goes away: this does not return */
+	TSYS(361, base, base ? GUARD + stack + PTHREAD_SIZE : 0L, port, 77L);
+}
+
+static void test_threads(void)
+{
+	static char own_stack[8192] __attribute__((aligned(16)));
+	static int registered;
+	long self, port;
+	char vec[8];
+
+	if (!registered) {
+		FAIL("create too early", 22, 360, 1L, 2L, 0x10000L, 0L, 0x04000000L);
+		FAIL("workq too early", 22, 367, 0L);
+		OK("register", 0, 366, P(thread_entry), P(workq_entry), PTHREAD_SIZE);
+		registered = 1;
+	}
+	FAIL("register twice", 22, 366, P(thread_entry), P(workq_entry), PTHREAD_SIZE);
+
+	thread_count = 0;
+	check("user add", change(5, USER, ADD | ONESHOT, 0, 0), 0);
+	self = SYS(360, 1L, 5L, 0x10000L, 0L, 0x04000000L);
+	check("create", trap_cf, 0);
+	/* The thread wakes this one, which does not sleep in the same call */
+	check("wake", events(4, -1), 1);
+	check("wake ident", got[0].ident, 5);
+	check("thread self", seen.self, self);
+	check("thread arg", seen.arg, 5);
+	check("thread stack", seen.stack, 0x10000);
+	check("thread flags", seen.flags, 0x04000000);
+	check("thread sp", seen.sp, self - (sizeof(long) == 4 ? 16 : 128));
+	check("thread port", seen.port && seen.port != (int)trap(MACH(27), 0L), 1);
+	check("thread ends", wait_for(&thread_count, 1), 1);
+	/* A thread of the pool may still be ending too */
+	for (int i = 0; i < 100 && (port = trap(MACH(1003), 0L)) != seen.port; i++)
+		msleep(2);
+	check("exit port", port, seen.port);
+	check("exit semaphore", trap(MACH(1004), 0L), 77);
+	FAIL("stack freed", 12, 78, self - 0x1000, 0x1000L, P(vec));
+
+	self = P(own_stack + 4096);
+	OK("create with a stack", self, 360, 2L, 3L, self, self, 0x01000000L);
+	check("thread ends", wait_for(&thread_count, 2), 2);
+
+	for (int i = 0; i < 40; i++)
+		SYS(360, 2L, 0L, 0x4000L, 0L, 0L);
+	check("many threads", wait_for(&thread_count, 42), 42);
+}
+
+/*
+ * Work queues. The items are these numbers instead of pointers.
+ */
+enum { ITEM_SHOW = 1, ITEM_BLOCK, ITEM_UNBLOCK, ITEM_COUNT, ITEM_PAIR, ITEM_EXIT };
+
+static volatile struct {
+	long self, port, stack, item, reuse, sp;
+} wseen;
+static volatile u32 shown, unblocked, counted, paired, expired;
+
+__attribute__((used))
+void workq_c(long self, long port, long stack, long item, long reuse, long zero, long sp)
+{
+	switch (item) {
+	case ITEM_SHOW:
+		wseen.self = self;
+		wseen.port = port;
+		wseen.stack = stack;
+		wseen.item = item;
+		wseen.reuse = reuse;
+		wseen.sp = sp;
+		*(volatile long *)self = 1;
+		*(volatile long *)stack = 1;
+		shown++;
+		break;
+	case ITEM_BLOCK:
+		while (!unblocked)
+			tsleep(2);
+		__atomic_add_fetch(&counted, 1, __ATOMIC_SEQ_CST);
+		break;
+	case ITEM_UNBLOCK:
+		unblocked = 1;
+		break;
+	case ITEM_COUNT:
+		__atomic_add_fetch(&counted, 1, __ATOMIC_SEQ_CST);
+		break;
+	case ITEM_PAIR:
+		/* Each needs the others, without giving up the processor */
+		__atomic_add_fetch(&paired, 1, __ATOMIC_SEQ_CST);
+		while (paired < 3)
+			asm volatile("pause");
+		break;
+	}
+	if (item != ITEM_EXIT)
+		TSYS(368, 4L, 0L, 0L, 0L);
+	/* Nothing to do for a while */
+	__atomic_add_fetch(&expired, 1, __ATOMIC_SEQ_CST);
+	TSYS(361, stack - GUARD, GUARD + WORKQ_STACK + PTHREAD_SIZE, port, 0L);
+}
+
+static void test_workq(void)
+{
+	static int waited;
+
+	OK("workq open", 0, 367, 0L);
+	OK("workq open twice", 0, 367, 0L);
+	FAIL("not a pool thread", 22, 368, 4L, 0L, 0L, 0L);
+	FAIL("bad command", 22, 368, 16L, 0L, 0L, 0L);
+	FAIL("bad priority", 22, 368, 1L, CARG(ITEM_COUNT), 9L, 9L);
+
+	shown = unblocked = counted = paired = 0;
+	OK("add", 0, 368, 1L, CARG(ITEM_SHOW), 0L, 1L);
+	check("item runs", wait_for(&shown, 1), 1);
+	check("item", wseen.item, ITEM_SHOW);
+	check("item stack", wseen.self - wseen.stack, WORKQ_STACK);
+	check("item sp", wseen.sp, wseen.self - (sizeof(long) == 4 ? 16 : 128));
+	check("item port", wseen.port != 0, 1);
+	msleep(5);
+	OK("add", 0, 368, 1L, CARG(ITEM_SHOW), 0L, 0L);
+	check("item runs", wait_for(&shown, 2), 2);
+	check("item reuses", wseen.reuse, 1);
+#ifdef __i386__
+	/* Mac OS X 10.5 has no affinity */
+	OK("add as in 10.5", 0, 368, 1L, CARG(ITEM_SHOW), 2L, 0x7777L);
+	check("item runs", wait_for(&shown, 3), 3);
+#endif
+
+	/* One processor: the first one has to be seen sleeping, then all of them */
+	for (int i = 0; i < 8; i++)
+		OK("add", 0, 368, 1L, CARG(ITEM_BLOCK), 0L, 1L);
+	OK("add", 0, 368, 1L, CARG(ITEM_UNBLOCK), 0L, 3L);
+	check("sleeping items", wait_for(&counted, 8), 8);
+
+	/* Overcommitted items do not wait for a processor */
+	for (int i = 0; i < 3; i++)
+		OK("add overcommit", 0, 368, 1L, CARG(ITEM_PAIR), 0L, 0x10001L);
+	check("overcommitted items", wait_for(&paired, 3), 3);
+
+	counted = 0;
+	for (int i = 0; i < 600; i++) {
+		/* No more than 64 can wait */
+		while (TSYS(368, 1L, CARG(ITEM_COUNT), 0L, CARG(i % 4)) == -12)
+			msleep(1);
+	}
+	check("many items", wait_for(&counted, 600), 600);
+	OK("concurrency", 0, 368, 8L, 0L, 1L, 4L);
+	OK("add", 0, 368, 1L, CARG(ITEM_EXIT), 0L, 0L);
+
+	/* Five seconds, so do it once */
+	if (waited++)
+		return;
+	msleep(5200);
+	check("idle threads end", expired > 5, 1);
+	counted = 0;
+	OK("add again", 0, 368, 1L, CARG(ITEM_COUNT), 0L, 0L);
+	check("item runs again", wait_for(&counted, 1), 1);
+}
+
+/* A child has no threads, but can have some again */
+static void test_thread_fork(void)
+{
+	int status = -1, pid = do_fork();
+
+	if (!pid) {
+		SYS(366, P(thread_entry), P(workq_entry), PTHREAD_SIZE);
+		if (trap_cf)
+			do_exit(1);
+		SYS(367, 0L);
+		if (trap_cf)
+			do_exit(2);
+		counted = 0;
+		SYS(368, 1L, CARG(ITEM_COUNT), 0L, 0L);
+		do_exit(wait_for(&counted, 1) == 1 ? 0 : 3);
+	}
+	SYS(7, CARG(pid), P(&status), 0L, 0L);
+	check("threads after fork", status, 0);
+}
+
+static void test_events_and_threads(void)
+{
+	section("events");
+	kq = SYS(362, 0L);
+	check("kqueue", trap_cf, 0);
+	test_kevent_files();
+	test_kevent_others();
+	section("threads");
+	test_threads();
+	section("work queues");
+	test_workq();
+	test_thread_fork();
+	OK("close kqueue", 0, 6, CARG(kq));
+}
+
 static void run(const char *name, long (*fn)(long nr, ...))
 {
 	int before = failures, before_checks = checks;
@@ -1187,6 +1660,7 @@ static void run(const char *name, long (*fn)(long nr, ...))
 	section("common page");
 	test_commpage();
 	test_commpage_time();
+	test_events_and_threads();
 	if (failures == before) {
 		put("ok ");
 		put(name);
