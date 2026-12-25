@@ -1,0 +1,673 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Darwin BSD system calls on top of the Linux ones.
+ *
+ * Calls that only differ by their number go straight to the Linux system call
+ * of the same ABI, compat layer included. The others have a handler here.
+ */
+#include <linux/array_size.h>
+#include <linux/compat.h>
+#include <linux/darwin.h>
+#include <linux/export.h>
+#include <linux/fcntl.h>
+#include <linux/file.h>
+#include <linux/filelock.h>
+#include <linux/fs.h>
+#include <linux/mman.h>
+#include <linux/module.h>
+#include <linux/nospec.h>
+#include <linux/resource.h>
+#include <linux/sched/signal.h>
+#include <linux/sched/task.h>
+#include <linux/security.h>
+#include <linux/seccomp.h>
+#include <linux/signal.h>
+#include <linux/stat.h>
+#include <linux/syscalls.h>
+#include <linux/time64.h>
+#include <linux/timekeeping.h>
+#include <linux/uaccess.h>
+#include <uapi/linux/wait.h>
+
+#include <asm/darwin.h>
+
+#include "internal.h"
+
+#define KERN_INVALID_ARGUMENT	4
+
+static void __user *user_ptr(u64 arg)
+{
+	return (void __user *)(unsigned long)arg;
+}
+
+#define LINUX_CALL(call, name) \
+	darwin_linux_syscall((call)->abi32, \
+			     (call)->abi32 ? DARWIN_NR32(name) : DARWIN_NR64(name), \
+			     (call)->args)
+
+static s64 darwin_fork(struct darwin_call *call)
+{
+	return darwin_arch_fork();
+}
+
+static s64 darwin_execve(struct darwin_call *call)
+{
+	s64 ret = LINUX_CALL(call, execve);
+
+	/* On success the registers belong to the new program */
+	call->keep_regs = !ret;
+	return ret;
+}
+
+static s64 darwin_open(struct darwin_call *call)
+{
+	int flags = darwin_to_linux_open_flags(call->args[1]);
+
+	if (flags < 0)
+		return flags;
+	return do_sys_open(AT_FDCWD, user_ptr(call->args[0]), flags, call->args[2]);
+}
+
+static s64 darwin_pipe(struct darwin_call *call)
+{
+	int fds[2], ret;
+
+	/* The descriptors come back in registers, there is no argument */
+	ret = do_pipe_flags(fds, 0);
+	if (ret)
+		return ret;
+	call->rval2 = fds[1];
+	return fds[0];
+}
+
+static s64 darwin_kill(struct darwin_call *call)
+{
+	if (call->args[1]) {
+		int sig = darwin_to_linux_signal(call->args[1]);
+
+		if (!sig)
+			return -EINVAL;
+		call->args[1] = sig;
+	}
+	return LINUX_CALL(call, kill);
+}
+
+#define FILL_TIMEVAL(dst, src) do {	\
+	(dst).tv_sec = (src).tv_sec;	\
+	(dst).tv_usec = (src).tv_usec;	\
+} while (0)
+
+static int put_rusage(u64 uaddr, const struct rusage *ru, bool abi32)
+{
+	union {
+		struct darwin_rusage32 r32;
+		struct darwin_rusage64 r64;
+	} out = {};
+	/* Same order on both sides, starting with ru_maxrss */
+	const __kernel_long_t *longs = &ru->ru_maxrss;
+	size_t size;
+
+	if (abi32) {
+		FILL_TIMEVAL(out.r32.ru_utime, ru->ru_utime);
+		FILL_TIMEVAL(out.r32.ru_stime, ru->ru_stime);
+		for (int i = 0; i < ARRAY_SIZE(out.r32.ru_long); i++)
+			out.r32.ru_long[i] = longs[i];
+		/* Bytes on Darwin, kilobytes on Linux */
+		out.r32.ru_long[0] = min_t(u64, (u64)ru->ru_maxrss << 10, S32_MAX);
+		size = sizeof(out.r32);
+	} else {
+		FILL_TIMEVAL(out.r64.ru_utime, ru->ru_utime);
+		FILL_TIMEVAL(out.r64.ru_stime, ru->ru_stime);
+		for (int i = 0; i < ARRAY_SIZE(out.r64.ru_long); i++)
+			out.r64.ru_long[i] = longs[i];
+		out.r64.ru_long[0] = (u64)ru->ru_maxrss << 10;
+		size = sizeof(out.r64);
+	}
+	return copy_to_user(user_ptr(uaddr), &out, size) ? -EFAULT : 0;
+}
+
+static s64 darwin_wait4(struct darwin_call *call)
+{
+	int __user *ustatus = user_ptr(call->args[1]);
+	int dopts = call->args[2], options = 0, status;
+	struct rusage ru = {};
+	long pid;
+
+	if (dopts & ~(DARWIN_WNOHANG | DARWIN_WUNTRACED | DARWIN_WCONTINUED))
+		return -EINVAL;
+	if (dopts & DARWIN_WNOHANG)
+		options |= WNOHANG;
+	if (dopts & DARWIN_WUNTRACED)
+		options |= WUNTRACED;
+	if (dopts & DARWIN_WCONTINUED)
+		options |= WCONTINUED;
+
+	pid = kernel_wait4(call->args[0], ustatus, options, &ru);
+	if (pid <= 0)
+		return pid;
+
+	if (ustatus && (get_user(status, ustatus) ||
+			put_user(linux_to_darwin_wait_status(status), ustatus)))
+		return -EFAULT;
+	if (call->args[3] && put_rusage(call->args[3], &ru, call->abi32))
+		return -EFAULT;
+	return pid;
+}
+
+static s64 do_stat(struct darwin_call *call, int error, struct kstat *stat,
+		   bool ino64)
+{
+	union darwin_stat_buf buf;
+	size_t size;
+
+	if (error)
+		return error;
+	size = darwin_fill_stat(&buf, stat, call->abi32, ino64);
+	return copy_to_user(user_ptr(call->args[1]), &buf, size) ? -EFAULT : 0;
+}
+
+static s64 stat_path(struct darwin_call *call, int flags, bool ino64)
+{
+	struct kstat stat;
+	int error = vfs_fstatat(AT_FDCWD, user_ptr(call->args[0]), &stat, flags);
+
+	return do_stat(call, error, &stat, ino64);
+}
+
+static s64 stat_fd(struct darwin_call *call, bool ino64)
+{
+	struct kstat stat;
+	int error = vfs_fstat(call->args[0], &stat);
+
+	return do_stat(call, error, &stat, ino64);
+}
+
+static s64 darwin_stat(struct darwin_call *call)
+{
+	return stat_path(call, 0, false);
+}
+
+static s64 darwin_lstat(struct darwin_call *call)
+{
+	return stat_path(call, AT_SYMLINK_NOFOLLOW, false);
+}
+
+static s64 darwin_fstat(struct darwin_call *call)
+{
+	return stat_fd(call, false);
+}
+
+static s64 darwin_stat64(struct darwin_call *call)
+{
+	return stat_path(call, 0, true);
+}
+
+static s64 darwin_lstat64(struct darwin_call *call)
+{
+	return stat_path(call, AT_SYMLINK_NOFOLLOW, true);
+}
+
+static s64 darwin_fstat64(struct darwin_call *call)
+{
+	return stat_fd(call, true);
+}
+
+static int fcntl_lock(int fd, int cmd, u64 uaddr)
+{
+	static const s16 to_linux[] = {
+		[DARWIN_F_RDLCK] = F_RDLCK,
+		[DARWIN_F_UNLCK] = F_UNLCK,
+		[DARWIN_F_WRLCK] = F_WRLCK,
+	};
+	struct darwin_flock dfl;
+#if BITS_PER_LONG == 32
+	struct flock64 fl = {};
+#else
+	struct flock fl = {};
+#endif
+	int ret;
+
+	CLASS(fd, f)(fd);
+	if (fd_empty(f))
+		return -EBADF;
+	if (copy_from_user(&dfl, user_ptr(uaddr), sizeof(dfl)))
+		return -EFAULT;
+	if (dfl.l_type < DARWIN_F_RDLCK || dfl.l_type > DARWIN_F_WRLCK)
+		return -EINVAL;
+
+	fl.l_type = to_linux[dfl.l_type];
+	fl.l_whence = dfl.l_whence;
+	fl.l_start = dfl.l_start;
+	fl.l_len = dfl.l_len;
+
+	ret = security_file_fcntl(fd_file(f), cmd, uaddr);
+	if (ret)
+		return ret;
+
+#if BITS_PER_LONG == 32
+	cmd += F_GETLK64 - F_GETLK;
+	if (cmd != F_GETLK64)
+		return fcntl_setlk64(fd, fd_file(f), cmd, &fl);
+	ret = fcntl_getlk64(fd_file(f), cmd, &fl);
+#else
+	if (cmd != F_GETLK)
+		return fcntl_setlk(fd, fd_file(f), cmd, &fl);
+	ret = fcntl_getlk(fd_file(f), cmd, &fl);
+#endif
+	if (ret)
+		return ret;
+
+	for (int i = DARWIN_F_RDLCK; i <= DARWIN_F_WRLCK; i++)
+		if (to_linux[i] == fl.l_type)
+			dfl.l_type = i;
+	if (fl.l_type != F_UNLCK) {
+		dfl.l_whence = fl.l_whence;
+		dfl.l_start = fl.l_start;
+		dfl.l_len = fl.l_len;
+		dfl.l_pid = fl.l_pid;
+	}
+	return copy_to_user(user_ptr(uaddr), &dfl, sizeof(dfl)) ? -EFAULT : 0;
+}
+
+static s64 linux_fcntl(struct darwin_call *call, int cmd, u64 arg)
+{
+	call->args[1] = cmd;
+	call->args[2] = arg;
+	if (call->abi32)
+		return darwin_linux_syscall(true, DARWIN_NR32(fcntl64), call->args);
+	return darwin_linux_syscall(false, DARWIN_NR64(fcntl), call->args);
+}
+
+static s64 darwin_fcntl(struct darwin_call *call)
+{
+	int fd = call->args[0], flags;
+	u64 arg = call->args[2];
+	s64 ret;
+
+	switch ((int)call->args[1]) {
+	case DARWIN_F_DUPFD:
+		return linux_fcntl(call, F_DUPFD, arg);
+	case DARWIN_F_DUPFD_CLOEXEC:
+		return linux_fcntl(call, F_DUPFD_CLOEXEC, arg);
+	case DARWIN_F_GETFD:
+		return linux_fcntl(call, F_GETFD, 0);
+	case DARWIN_F_SETFD:
+		return linux_fcntl(call, F_SETFD, arg);
+	case DARWIN_F_GETFL:
+		ret = linux_fcntl(call, F_GETFL, 0);
+		return ret < 0 ? ret : linux_to_darwin_open_flags(ret);
+	case DARWIN_F_SETFL:
+		flags = darwin_to_linux_open_flags(arg);
+		return flags < 0 ? flags : linux_fcntl(call, F_SETFL, flags);
+	case DARWIN_F_GETOWN:
+		return linux_fcntl(call, F_GETOWN, 0);
+	case DARWIN_F_SETOWN:
+		return linux_fcntl(call, F_SETOWN, arg);
+	case DARWIN_F_GETLK:
+		return fcntl_lock(fd, F_GETLK, arg);
+	case DARWIN_F_SETLK:
+		return fcntl_lock(fd, F_SETLK, arg);
+	case DARWIN_F_SETLKW:
+		return fcntl_lock(fd, F_SETLKW, arg);
+	case DARWIN_F_FULLFSYNC:
+		return LINUX_CALL(call, fsync);
+	case DARWIN_F_RDAHEAD:
+	case DARWIN_F_NOCACHE:
+		/* Hints. F_GETFD is only there to check the descriptor. */
+		ret = linux_fcntl(call, F_GETFD, 0);
+		return ret < 0 ? ret : 0;
+	default:
+		return -EINVAL;
+	}
+}
+
+static s64 darwin_mmap(struct darwin_call *call)
+{
+	int flags = darwin_to_linux_mmap_flags(call->args[3]);
+	int fd = call->args[4];
+	u64 off = call->args[5];
+
+	/* An anonymous mapping can have a Mach VM tag in place of the fd */
+	if (flags & MAP_ANONYMOUS) {
+		fd = -1;
+		off = 0;
+	}
+	if (off & ~PAGE_MASK)
+		return -EINVAL;
+	if (off >> PAGE_SHIFT > ULONG_MAX)
+		return -EOVERFLOW;
+
+	/* The PROT_* values are the same */
+	return ksys_mmap_pgoff(call->args[0], call->args[1], call->args[2],
+			       flags, fd, off >> PAGE_SHIFT);
+}
+
+static s64 darwin_msync(struct darwin_call *call)
+{
+	call->args[2] = darwin_to_linux_msync_flags(call->args[2]);
+	return LINUX_CALL(call, msync);
+}
+
+static s64 darwin_lseek(struct darwin_call *call)
+{
+	int whence = call->args[2];
+
+	if (whence == DARWIN_SEEK_HOLE)
+		whence = SEEK_HOLE;
+	else if (whence == DARWIN_SEEK_DATA)
+		whence = SEEK_DATA;
+	else if (whence < 0 || whence > SEEK_END)
+		return -EINVAL;
+
+	CLASS(fd_pos, f)(call->args[0]);
+	if (fd_empty(f))
+		return -EBADF;
+	return vfs_llseek(fd_file(f), call->args[1], whence);
+}
+
+static s64 darwin_pread(struct darwin_call *call)
+{
+	return ksys_pread64(call->args[0], user_ptr(call->args[1]),
+			    call->args[2], call->args[3]);
+}
+
+static s64 darwin_pwrite(struct darwin_call *call)
+{
+	return ksys_pwrite64(call->args[0], user_ptr(call->args[1]),
+			     call->args[2], call->args[3]);
+}
+
+static s64 darwin_truncate(struct darwin_call *call)
+{
+	return ksys_truncate(user_ptr(call->args[0]), call->args[1]);
+}
+
+static s64 darwin_ftruncate(struct darwin_call *call)
+{
+	return ksys_ftruncate(call->args[0], call->args[1], FTRUNCATE_LFS);
+}
+
+static s64 darwin_gettimeofday(struct darwin_call *call)
+{
+	struct timespec64 ts;
+	int error = 0;
+
+	ktime_get_real_ts64(&ts);
+	if (call->args[0] && call->abi32) {
+		struct darwin_timeval32 tv = {
+			.tv_sec = ts.tv_sec,
+			.tv_usec = ts.tv_nsec / NSEC_PER_USEC,
+		};
+		error = copy_to_user(user_ptr(call->args[0]), &tv, sizeof(tv));
+	} else if (call->args[0]) {
+		struct darwin_timeval64 tv = {
+			.tv_sec = ts.tv_sec,
+			.tv_usec = ts.tv_nsec / NSEC_PER_USEC,
+		};
+		error = copy_to_user(user_ptr(call->args[0]), &tv, sizeof(tv));
+	}
+	if (error)
+		return -EFAULT;
+	if (call->args[1] &&
+	    copy_to_user(user_ptr(call->args[1]), &sys_tz, sizeof(sys_tz)))
+		return -EFAULT;
+	return 0;
+}
+
+static s64 darwin_sigprocmask(struct darwin_call *call)
+{
+	u32 __user *uset = user_ptr(call->args[1]);
+	u32 __user *uoset = user_ptr(call->args[2]);
+	sigset_t set, oset;
+	int how, ret;
+	u32 mask;
+
+	if (uset) {
+		switch ((int)call->args[0]) {
+		case DARWIN_SIG_BLOCK:
+			how = SIG_BLOCK;
+			break;
+		case DARWIN_SIG_UNBLOCK:
+			how = SIG_UNBLOCK;
+			break;
+		case DARWIN_SIG_SETMASK:
+			how = SIG_SETMASK;
+			break;
+		default:
+			return -EINVAL;
+		}
+		if (get_user(mask, uset))
+			return -EFAULT;
+		darwin_to_linux_sigset(&set, mask);
+		sigdelsetmask(&set, sigmask(SIGKILL) | sigmask(SIGSTOP));
+		ret = sigprocmask(how, &set, &oset);
+		if (ret)
+			return ret;
+	} else {
+		oset = current->blocked;
+	}
+
+	if (uoset && put_user(linux_to_darwin_sigset(&oset), uoset))
+		return -EFAULT;
+	return 0;
+}
+
+/*
+ * Only SIG_DFL and SIG_IGN for now. A handler needs a Darwin signal frame, and
+ * the restart logic in set_return() relies on there being none.
+ */
+static s64 darwin_sigaction(struct darwin_call *call)
+{
+	static const struct flag_pair {
+		u32 darwin;
+		unsigned long native;
+	} map[] = {
+		{ DARWIN_SA_RESTART,	SA_RESTART },
+		{ DARWIN_SA_RESETHAND,	SA_RESETHAND },
+		{ DARWIN_SA_NOCLDSTOP,	SA_NOCLDSTOP },
+		{ DARWIN_SA_NODEFER,	SA_NODEFER },
+		{ DARWIN_SA_NOCLDWAIT,	SA_NOCLDWAIT },
+	};
+	int sig = darwin_to_linux_signal(call->args[0]);
+	void __user *uact = user_ptr(call->args[1]);
+	void __user *uoact = user_ptr(call->args[2]);
+	struct darwin_sigaction_in64 in = {};
+	struct darwin_sigaction_out64 out = {};
+	struct k_sigaction act = {}, oact = {};
+	int ret;
+
+	if (!sig)
+		return -EINVAL;
+
+	if (uact && call->abi32) {
+		struct darwin_sigaction_in32 in32;
+
+		if (copy_from_user(&in32, uact, sizeof(in32)))
+			return -EFAULT;
+		in.handler = in32.handler;
+		in.mask = in32.mask;
+		in.flags = in32.flags;
+	} else if (uact) {
+		if (copy_from_user(&in, uact, sizeof(in)))
+			return -EFAULT;
+	}
+
+	if (uact) {
+		if (in.handler == 0)
+			act.sa.sa_handler = SIG_DFL;
+		else if (in.handler == 1)
+			act.sa.sa_handler = SIG_IGN;
+		else
+			return -ENOSYS;
+		darwin_to_linux_sigset(&act.sa.sa_mask, in.mask);
+		for (int i = 0; i < ARRAY_SIZE(map); i++)
+			if (in.flags & map[i].darwin)
+				act.sa.sa_flags |= map[i].native;
+	}
+
+	ret = do_sigaction(sig, uact ? &act : NULL, uoact ? &oact : NULL);
+	if (ret || !uoact)
+		return ret;
+
+	out.handler = oact.sa.sa_handler == SIG_IGN;
+	out.mask = linux_to_darwin_sigset(&oact.sa.sa_mask);
+	for (int i = 0; i < ARRAY_SIZE(map); i++)
+		if (oact.sa.sa_flags & map[i].native)
+			out.flags |= map[i].darwin;
+
+	if (call->abi32) {
+		struct darwin_sigaction_out32 out32 = {
+			.handler = out.handler,
+			.mask = out.mask,
+			.flags = out.flags,
+		};
+		return copy_to_user(uoact, &out32, sizeof(out32)) ? -EFAULT : 0;
+	}
+	return copy_to_user(uoact, &out, sizeof(out)) ? -EFAULT : 0;
+}
+
+static s64 darwin_issetugid(struct darwin_call *call)
+{
+	const struct cred *cred = current_cred();
+
+	return !uid_eq(cred->uid, cred->euid) || !gid_eq(cred->gid, cred->egid);
+}
+
+static s64 darwin_getdtablesize(struct darwin_call *call)
+{
+	return min(rlimit(RLIMIT_NOFILE), (unsigned long)INT_MAX);
+}
+
+#define HANDLER(types, handler)	{ .args = types, .fn = handler }
+#define LINUX2(types, name32, name64) \
+	{ .args = types, .linux32 = DARWIN_NR32(name32), .linux64 = DARWIN_NR64(name64) }
+#define LINUX(types, name)	LINUX2(types, name, name)
+
+static const struct darwin_sysent darwin_sysent[] = {
+	[1]	= LINUX("i", exit_group),
+	[2]	= HANDLER("", darwin_fork),
+	[3]	= LINUX("ipp", read),
+	[4]	= LINUX("ipp", write),
+	[5]	= HANDLER("pii", darwin_open),
+	[6]	= LINUX("i", close),
+	[7]	= HANDLER("ipip", darwin_wait4),
+	[9]	= LINUX("pp", link),
+	[10]	= LINUX("p", unlink),
+	[12]	= LINUX("p", chdir),
+	[13]	= LINUX("i", fchdir),
+	[15]	= LINUX("pi", chmod),
+	[20]	= LINUX("", getpid),
+	[24]	= LINUX2("", getuid32, getuid),
+	[25]	= LINUX2("", geteuid32, geteuid),
+	[33]	= LINUX("pi", access),
+	[37]	= HANDLER("ii", darwin_kill),
+	[39]	= LINUX("", getppid),
+	[41]	= LINUX("i", dup),
+	[42]	= HANDLER("", darwin_pipe),
+	[43]	= LINUX2("", getegid32, getegid),
+	[46]	= HANDLER("ipp", darwin_sigaction),
+	[47]	= LINUX2("", getgid32, getgid),
+	[48]	= HANDLER("ipp", darwin_sigprocmask),
+	[57]	= LINUX("pp", symlink),
+	[58]	= LINUX("ppp", readlink),
+	[59]	= HANDLER("ppp", darwin_execve),
+	[60]	= LINUX("i", umask),
+	[65]	= HANDLER("ppi", darwin_msync),
+	[73]	= LINUX("pp", munmap),
+	[74]	= LINUX("ppi", mprotect),
+	[89]	= HANDLER("", darwin_getdtablesize),
+	[90]	= LINUX("ii", dup2),
+	[92]	= HANDLER("iip", darwin_fcntl),
+	[95]	= LINUX("i", fsync),
+	[116]	= HANDLER("pp", darwin_gettimeofday),
+	[120]	= LINUX("ipi", readv),
+	[121]	= LINUX("ipi", writev),
+	[124]	= LINUX("ii", fchmod),
+	[128]	= LINUX("pp", rename),
+	[136]	= LINUX("pi", mkdir),
+	[137]	= LINUX("p", rmdir),
+	[153]	= HANDLER("ippq", darwin_pread),
+	[154]	= HANDLER("ippq", darwin_pwrite),
+	[188]	= HANDLER("pp", darwin_stat),
+	[189]	= HANDLER("ip", darwin_fstat),
+	[190]	= HANDLER("pp", darwin_lstat),
+	[197]	= HANDLER("ppiiiq", darwin_mmap),
+	[199]	= HANDLER("iqi", darwin_lseek),
+	[200]	= HANDLER("pq", darwin_truncate),
+	[201]	= HANDLER("iq", darwin_ftruncate),
+	[327]	= HANDLER("", darwin_issetugid),
+	[338]	= HANDLER("pp", darwin_stat64),
+	[339]	= HANDLER("ip", darwin_fstat64),
+	[340]	= HANDLER("pp", darwin_lstat64),
+	/* The _nocancel variants only differ by pthread cancellation */
+	[396]	= LINUX("ipp", read),
+	[397]	= LINUX("ipp", write),
+	[398]	= HANDLER("pii", darwin_open),
+	[399]	= LINUX("i", close),
+	[400]	= HANDLER("ipip", darwin_wait4),
+	[406]	= HANDLER("iip", darwin_fcntl),
+	[411]	= LINUX("ipi", readv),
+	[412]	= LINUX("ipi", writev),
+};
+
+const struct darwin_sysent *darwin_sysent_lookup(unsigned int nr)
+{
+	if (nr >= ARRAY_SIZE(darwin_sysent))
+		return NULL;
+	nr = array_index_nospec(nr, ARRAY_SIZE(darwin_sysent));
+	return darwin_sysent[nr].args ? &darwin_sysent[nr] : NULL;
+}
+
+static const struct darwin_mach_ops *mach_ops;
+static DEFINE_SPINLOCK(mach_ops_lock);
+
+int darwin_mach_register(const struct darwin_mach_ops *ops)
+{
+	guard(spinlock)(&mach_ops_lock);
+	if (mach_ops)
+		return -EBUSY;
+	mach_ops = ops;
+	return 0;
+}
+EXPORT_SYMBOL_GPL(darwin_mach_register);
+
+/* A trap in progress holds a reference on the module, so it cannot be here. */
+void darwin_mach_unregister(const struct darwin_mach_ops *ops)
+{
+	guard(spinlock)(&mach_ops_lock);
+	if (mach_ops == ops)
+		mach_ops = NULL;
+}
+EXPORT_SYMBOL_GPL(darwin_mach_unregister);
+
+long darwin_mach_trap(unsigned int nr, struct pt_regs *regs)
+{
+	const struct darwin_mach_ops *ops;
+	long ret;
+
+	scoped_guard(spinlock, &mach_ops_lock) {
+		ops = mach_ops;
+		if (ops && !try_module_get(ops->owner))
+			ops = NULL;
+	}
+	if (!ops)
+		return KERN_INVALID_ARGUMENT;
+
+	ret = ops->trap(nr, regs);
+	module_put(ops->owner);
+	return ret;
+}
+
+int darwin_abi_enable(void)
+{
+	/*
+	 * Filters are written for Linux system call numbers, so they would be
+	 * bypassed. Darwin processes have no way to install one afterwards.
+	 */
+	if (seccomp_mode(&current->seccomp) != SECCOMP_MODE_DISABLED)
+		return -EPERM;
+
+	set_syscall_work(DARWIN_ABI);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(darwin_abi_enable);

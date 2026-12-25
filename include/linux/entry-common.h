@@ -3,6 +3,7 @@
 #define __LINUX_ENTRYCOMMON_H
 
 #include <linux/audit.h>
+#include <linux/darwin.h>
 #include <linux/irq-entry-common.h>
 #include <linux/livepatch.h>
 #include <linux/ptrace.h>
@@ -28,7 +29,8 @@
 				 SYSCALL_WORK_SYSCALL_EMU |		\
 				 SYSCALL_WORK_SYSCALL_AUDIT |		\
 				 SYSCALL_WORK_SYSCALL_USER_DISPATCH |	\
-				 SYSCALL_WORK_SYSCALL_RSEQ_SLICE)
+				 SYSCALL_WORK_SYSCALL_RSEQ_SLICE |	\
+				 SYSCALL_WORK_DARWIN_ABI)
 /*
  * SYSCALL_WORK flags handled in syscall_exit_to_user_mode()
  */
@@ -91,6 +93,16 @@ static __always_inline bool syscall_trace_enter(struct pt_regs *regs, unsigned l
 
 		/* ptrace might have changed work flags */
 		work = READ_ONCE(current_thread_info()->syscall_work);
+	}
+
+	/*
+	 * Darwin system calls have their own numbers and arguments, which mean
+	 * nothing to seccomp, tracepoints and audit. Such a process cannot have
+	 * a seccomp filter, see darwin_abi_enable().
+	 */
+	if (work & SYSCALL_WORK_DARWIN_ABI) {
+		darwin_syscall_enter(regs);
+		return false;
 	}
 
 	/* Do seccomp after ptrace, to catch any tracer changes. */

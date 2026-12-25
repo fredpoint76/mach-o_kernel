@@ -57,6 +57,7 @@ obj-y += livepatch/
 obj-y += liveupdate/
 obj-y += dma/
 obj-y += entry/
+obj-$(CONFIG_DARWIN_SYSCALLS) += darwin/
 obj-y += unwind/
 obj-$(CONFIG_MODULES) += module/
 

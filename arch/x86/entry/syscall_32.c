@@ -4,11 +4,13 @@
 #include <linux/linkage.h>
 #include <linux/sys.h>
 #include <linux/cache.h>
+#include <linux/darwin.h>
 #include <linux/syscalls.h>
 #include <linux/entry-common.h>
 #include <linux/nospec.h>
 #include <linux/uaccess.h>
 #include <asm/apic.h>
+#include <asm/darwin.h>
 #include <asm/traps.h>
 #include <asm/cpufeature.h>
 #include <asm/syscall.h>
@@ -337,9 +339,56 @@ __visible noinstr bool do_fast_syscall_32(struct pt_regs *regs)
 	return true;
 }
 
+#ifdef CONFIG_DARWIN_SYSCALLS
+long darwin_ia32_syscall(const struct pt_regs *regs, unsigned int nr)
+{
+	return nr < IA32_NR_syscalls ? ia32_sys_call(regs, nr) : -ENOSYS;
+}
+
+/*
+ * Darwin does not go through the vDSO: it passes the return address in EDX and
+ * the stack pointer in ECX. EBP is just a preserved register.
+ */
+static noinstr void do_darwin_SYSENTER_32(struct pt_regs *regs)
+{
+	long nr = syscall_32_enter(regs);
+
+	regs->ip = (u32)regs->dx;
+	regs->sp = (u32)regs->cx;
+
+	/* The Darwin ABI bit is set, so this always handles the call itself */
+	syscall_enter_from_user_mode_randomize_stack(regs, &nr);
+
+	instrumentation_begin();
+	/*
+	 * System call restarting moves EIP back by two bytes, the size of
+	 * INT $0x80. Here EIP is after the five byte CALL to the function
+	 * holding SYSENTER, and that CALL is what has to be executed again.
+	 */
+	switch (syscall_get_error(current, regs)) {
+	case -ERESTARTSYS:
+	case -ERESTARTNOINTR:
+	case -ERESTARTNOHAND:
+		regs->ip -= 5 - 2;
+		break;
+	}
+	instrumentation_end();
+
+	syscall_exit_to_user_mode(regs);
+}
+#endif
+
 /* Returns true to return using SYSEXIT/SYSRETL, or false to use IRET */
 __visible noinstr bool do_SYSENTER_32(struct pt_regs *regs)
 {
+#ifdef CONFIG_DARWIN_SYSCALLS
+	if (unlikely(darwin_abi_enabled())) {
+		regs->flags |= X86_EFLAGS_IF;
+		do_darwin_SYSENTER_32(regs);
+		return false;
+	}
+#endif
+
 	/* SYSENTER loses RSP, but the vDSO saved it in RBP. */
 	regs->sp = regs->bp;
 

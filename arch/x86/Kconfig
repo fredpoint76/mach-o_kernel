@@ -3134,6 +3134,8 @@ config COMPAT_FOR_U64_ALIGNMENT
 	def_bool y
 	depends on COMPAT
 
+source "kernel/darwin/Kconfig"
+
 endmenu
 
 config HAVE_ATOMIC_IOMAP

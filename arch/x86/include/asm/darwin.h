@@ -1,0 +1,25 @@
+/* SPDX-License-Identifier: GPL-2.0 */
+#ifndef _ASM_X86_DARWIN_H
+#define _ASM_X86_DARWIN_H
+
+#include <asm/unistd.h>
+
+/* Linux system call numbers for i386 and x86_64 callers */
+#ifdef CONFIG_X86_64
+# ifdef CONFIG_IA32_EMULATION
+#  include <asm/unistd_32_ia32.h>
+#  define DARWIN_NR32(name)	__NR_ia32_##name
+# else
+#  define DARWIN_NR32(name)	-1
+# endif
+# define DARWIN_NR64(name)	__NR_##name
+#else
+# define DARWIN_NR32(name)	__NR_##name
+# define DARWIN_NR64(name)	-1
+#endif
+
+struct pt_regs;
+long darwin_ia32_syscall(const struct pt_regs *regs, unsigned int nr);
+long darwin_x64_syscall(const struct pt_regs *regs, unsigned int nr);
+
+#endif /* _ASM_X86_DARWIN_H */

@@ -7,6 +7,7 @@
 #include <linux/syscalls.h>
 #include <linux/entry-common.h>
 #include <linux/nospec.h>
+#include <asm/darwin.h>
 #include <asm/syscall.h>
 
 #define __SYSCALL(nr, sym) extern long __x64_##sym(const struct pt_regs *);
@@ -53,6 +54,13 @@ static noinline long x32_sys_call(const struct pt_regs *regs, unsigned int nr)
 	return -ENOSYS;
 #endif
 }
+
+#ifdef CONFIG_DARWIN_SYSCALLS
+long darwin_x64_syscall(const struct pt_regs *regs, unsigned int nr)
+{
+	return nr < NR_syscalls ? x64_sys_call(regs, nr) : -ENOSYS;
+}
+#endif
 
 static __always_inline bool do_syscall_x64(struct pt_regs *regs, unsigned long nr)
 {

@@ -1,0 +1,292 @@
+/* SPDX-License-Identifier: GPL-2.0 */
+/*
+ * Darwin side of the system call interface.
+ *
+ * The values and layouts below are the documented user space ABI of Darwin,
+ * restated here. No XNU source code is included.
+ */
+#ifndef _KERNEL_DARWIN_INTERNAL_H
+#define _KERNEL_DARWIN_INTERNAL_H
+
+#include <linux/build_bug.h>
+#include <linux/compiler.h>
+#include <linux/signal_types.h>
+#include <linux/types.h>
+
+struct kstat;
+struct rusage;
+
+#define DARWIN_MAX_ARGS		6
+
+struct darwin_call {
+	unsigned int	nr;
+	bool		abi32;		/* i386 caller, as opposed to x86_64 */
+	bool		keep_regs;	/* the handler has set the registers */
+	u64		args[DARWIN_MAX_ARGS];
+	u64		rval2;		/* second return register */
+};
+
+struct darwin_sysent {
+	/*
+	 * One character per argument:
+	 *  'i': int, sign extended
+	 *  'p': pointer or size, as wide as the caller's long
+	 *  'q': 64-bit integer, two stack slots on i386
+	 */
+	const char	*args;
+	/* Either a handler, or the equivalent Linux system calls */
+	s64		(*fn)(struct darwin_call *call);
+	short		linux32;
+	short		linux64;
+};
+
+const struct darwin_sysent *darwin_sysent_lookup(unsigned int nr);
+long darwin_mach_trap(unsigned int nr, struct pt_regs *regs);
+
+/* Provided by the architecture */
+s64 darwin_linux_syscall(bool abi32, unsigned int nr, const u64 *args);
+s64 darwin_arch_fork(void);
+
+/* Error numbers */
+#define DARWIN_EAGAIN		35
+#define DARWIN_ENOTSUP		45
+#define DARWIN_ENOSYS		78
+#define DARWIN_ELAST		107
+
+/* open() flags */
+#define DARWIN_O_ACCMODE	0x00000003
+#define DARWIN_O_NONBLOCK	0x00000004
+#define DARWIN_O_APPEND		0x00000008
+#define DARWIN_O_SHLOCK		0x00000010
+#define DARWIN_O_EXLOCK		0x00000020
+#define DARWIN_O_ASYNC		0x00000040
+#define DARWIN_O_SYNC		0x00000080
+#define DARWIN_O_NOFOLLOW	0x00000100
+#define DARWIN_O_CREAT		0x00000200
+#define DARWIN_O_TRUNC		0x00000400
+#define DARWIN_O_EXCL		0x00000800
+#define DARWIN_O_EVTONLY	0x00008000
+#define DARWIN_O_NOCTTY		0x00020000
+#define DARWIN_O_DIRECTORY	0x00100000
+#define DARWIN_O_SYMLINK	0x00200000
+#define DARWIN_O_DSYNC		0x00400000
+#define DARWIN_O_CLOEXEC	0x01000000
+
+/* mmap() flags */
+#define DARWIN_MAP_SHARED	0x0001
+#define DARWIN_MAP_PRIVATE	0x0002
+#define DARWIN_MAP_FIXED	0x0010
+#define DARWIN_MAP_NORESERVE	0x0040
+#define DARWIN_MAP_ANON		0x1000
+#define DARWIN_MAP_32BIT	0x8000
+
+/* msync() flags */
+#define DARWIN_MS_ASYNC		0x0001
+#define DARWIN_MS_INVALIDATE	0x0002
+#define DARWIN_MS_SYNC		0x0010
+
+/* fcntl() commands */
+#define DARWIN_F_DUPFD		0
+#define DARWIN_F_GETFD		1
+#define DARWIN_F_SETFD		2
+#define DARWIN_F_GETFL		3
+#define DARWIN_F_SETFL		4
+#define DARWIN_F_GETOWN		5
+#define DARWIN_F_SETOWN		6
+#define DARWIN_F_GETLK		7
+#define DARWIN_F_SETLK		8
+#define DARWIN_F_SETLKW		9
+#define DARWIN_F_RDAHEAD	45
+#define DARWIN_F_NOCACHE	48
+#define DARWIN_F_FULLFSYNC	51
+#define DARWIN_F_DUPFD_CLOEXEC	67
+
+#define DARWIN_F_RDLCK		1
+#define DARWIN_F_UNLCK		2
+#define DARWIN_F_WRLCK		3
+
+/* lseek(): the last two are swapped compared with Linux */
+#define DARWIN_SEEK_HOLE	3
+#define DARWIN_SEEK_DATA	4
+
+/* wait4() */
+#define DARWIN_WNOHANG		0x01
+#define DARWIN_WUNTRACED	0x02
+#define DARWIN_WCONTINUED	0x10
+
+/* Signals */
+#define DARWIN_SIGEMT		7
+#define DARWIN_SIGBUS		10
+#define DARWIN_SIGSYS		12
+#define DARWIN_SIGURG		16
+#define DARWIN_SIGSTOP		17
+#define DARWIN_SIGTSTP		18
+#define DARWIN_SIGCONT		19
+#define DARWIN_SIGCHLD		20
+#define DARWIN_SIGIO		23
+#define DARWIN_SIGINFO		29
+#define DARWIN_SIGUSR1		30
+#define DARWIN_SIGUSR2		31
+#define DARWIN_NSIG		32
+
+#define DARWIN_SA_RESTART	0x0002
+#define DARWIN_SA_RESETHAND	0x0004
+#define DARWIN_SA_NOCLDSTOP	0x0008
+#define DARWIN_SA_NODEFER	0x0010
+#define DARWIN_SA_NOCLDWAIT	0x0020
+
+#define DARWIN_SIG_BLOCK	1
+#define DARWIN_SIG_UNBLOCK	2
+#define DARWIN_SIG_SETMASK	3
+
+/*
+ * Structures. The 32 suffix is the i386 layout, where 64-bit integers are only
+ * aligned on four bytes.
+ */
+struct darwin_timespec32 {
+	s32	tv_sec;
+	s32	tv_nsec;
+};
+
+struct darwin_timespec64 {
+	s64	tv_sec;
+	s64	tv_nsec;
+};
+
+struct darwin_timeval32 {
+	s32	tv_sec;
+	s32	tv_usec;
+};
+
+struct darwin_timeval64 {
+	s64	tv_sec;
+	s32	tv_usec;
+	u32	pad;
+};
+
+#define DARWIN_STAT_TAIL			\
+	s64	st_size;			\
+	s64	st_blocks;			\
+	s32	st_blksize;			\
+	u32	st_flags;			\
+	u32	st_gen;				\
+	s32	st_lspare;			\
+	s64	st_qspare[2]
+
+/* stat(), with 32-bit inode numbers */
+#define DARWIN_STAT(timespec) {			\
+	s32	st_dev;				\
+	u32	st_ino;				\
+	u16	st_mode;			\
+	u16	st_nlink;			\
+	u32	st_uid;				\
+	u32	st_gid;				\
+	s32	st_rdev;			\
+	timespec st_atimespec;			\
+	timespec st_mtimespec;			\
+	timespec st_ctimespec;			\
+	DARWIN_STAT_TAIL;			\
+}
+
+/* stat64(), with 64-bit inode numbers and a birth time */
+#define DARWIN_STAT64(timespec) {		\
+	s32	st_dev;				\
+	u16	st_mode;			\
+	u16	st_nlink;			\
+	u64	st_ino;				\
+	u32	st_uid;				\
+	u32	st_gid;				\
+	s32	st_rdev;			\
+	timespec st_atimespec;			\
+	timespec st_mtimespec;			\
+	timespec st_ctimespec;			\
+	timespec st_birthtimespec;		\
+	DARWIN_STAT_TAIL;			\
+}
+
+struct darwin_stat_ino32_i386
+	DARWIN_STAT(struct darwin_timespec32) __packed __aligned(4);
+struct darwin_stat_ino32_x86_64
+	DARWIN_STAT(struct darwin_timespec64) __aligned(8);
+struct darwin_stat_ino64_i386
+	DARWIN_STAT64(struct darwin_timespec32) __packed __aligned(4);
+struct darwin_stat_ino64_x86_64
+	DARWIN_STAT64(struct darwin_timespec64) __aligned(8);
+
+static_assert(sizeof(struct darwin_stat_ino32_i386) == 96);
+static_assert(sizeof(struct darwin_stat_ino32_x86_64) == 120);
+static_assert(sizeof(struct darwin_stat_ino64_i386) == 108);
+static_assert(sizeof(struct darwin_stat_ino64_x86_64) == 144);
+
+union darwin_stat_buf {
+	struct darwin_stat_ino32_i386	ino32_i386;
+	struct darwin_stat_ino32_x86_64	ino32_x86_64;
+	struct darwin_stat_ino64_i386	ino64_i386;
+	struct darwin_stat_ino64_x86_64	ino64_x86_64;
+};
+
+/* Same layout for both ABIs */
+struct darwin_flock {
+	s64	l_start;
+	s64	l_len;
+	s32	l_pid;
+	s16	l_type;
+	s16	l_whence;
+};
+static_assert(sizeof(struct darwin_flock) == 24);
+
+struct darwin_rusage32 {
+	struct darwin_timeval32	ru_utime;
+	struct darwin_timeval32	ru_stime;
+	s32	ru_long[14];
+};
+
+struct darwin_rusage64 {
+	struct darwin_timeval64	ru_utime;
+	struct darwin_timeval64	ru_stime;
+	s64	ru_long[14];
+};
+
+/* sigaction(): what is passed in has a trampoline, what is returned has not */
+struct darwin_sigaction_in32 {
+	u32	handler;
+	u32	tramp;
+	u32	mask;
+	s32	flags;
+};
+
+struct darwin_sigaction_in64 {
+	u64	handler;
+	u64	tramp;
+	u32	mask;
+	s32	flags;
+};
+
+struct darwin_sigaction_out32 {
+	u32	handler;
+	u32	mask;
+	s32	flags;
+};
+
+struct darwin_sigaction_out64 {
+	u64	handler;
+	u32	mask;
+	s32	flags;
+};
+
+/* convert.c */
+int darwin_errno(int linux_errno);
+int darwin_to_linux_open_flags(int flags);
+int linux_to_darwin_open_flags(int flags);
+int darwin_to_linux_mmap_flags(int flags);
+int darwin_to_linux_msync_flags(int flags);
+int darwin_to_linux_signal(int sig);
+int linux_to_darwin_signal(int sig);
+void darwin_to_linux_sigset(sigset_t *set, u32 mask);
+u32 linux_to_darwin_sigset(sigset_t *set);
+int linux_to_darwin_wait_status(int status);
+u32 darwin_dev(dev_t dev);
+size_t darwin_fill_stat(union darwin_stat_buf *buf, const struct kstat *stat,
+			bool abi32, bool ino64);
+
+#endif /* _KERNEL_DARWIN_INTERNAL_H */
