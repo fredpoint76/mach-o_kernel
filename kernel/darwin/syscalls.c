@@ -16,6 +16,7 @@
 #include <linux/mman.h>
 #include <linux/module.h>
 #include <linux/nospec.h>
+#include <linux/poll.h>
 #include <linux/resource.h>
 #include <linux/sched/signal.h>
 #include <linux/sched/task.h>
@@ -630,10 +631,211 @@ static s64 darwin_getdtablesize(struct darwin_call *call)
 	return min(rlimit(RLIMIT_NOFILE), (unsigned long)INT_MAX);
 }
 
+static s64 darwin_madvise(struct darwin_call *call)
+{
+	int advice = call->args[2];
+	s64 ret;
+
+	switch (advice) {
+	case DARWIN_MADV_NORMAL ... DARWIN_MADV_WILLNEED:
+		/* The same values */
+		break;
+	case DARWIN_MADV_DONTNEED:
+		/* Linux would throw the contents away */
+		advice = MADV_COLD;
+		break;
+	case DARWIN_MADV_FREE:
+	case DARWIN_MADV_FREE_REUSABLE:
+		advice = MADV_FREE;
+		break;
+	case DARWIN_MADV_FREE_REUSE:
+	case DARWIN_MADV_CAN_REUSE:
+		/* Nothing to do for pages that MADV_FREE was used on */
+		return 0;
+	default:
+		return -EINVAL;
+	}
+	call->args[2] = advice;
+	ret = LINUX_CALL(call, madvise);
+	/* Linux refuses the last two for some mappings, but these are only hints */
+	return ret == -EINVAL && advice >= MADV_FREE &&
+	       !(call->args[0] & ~PAGE_MASK) ? 0 : ret;
+}
+
+static int linux_rlimit(unsigned int which)
+{
+	/* Libc adds a flag for programs that want the POSIX behaviour */
+	which &= ~DARWIN_RLIMIT_POSIX_FLAG;
+
+	switch (which) {
+	case RLIMIT_CPU:
+	case RLIMIT_FSIZE:
+	case RLIMIT_DATA:
+	case RLIMIT_STACK:
+	case RLIMIT_CORE:
+		return which;
+	case DARWIN_RLIMIT_AS:
+		return RLIMIT_AS;
+	case DARWIN_RLIMIT_MEMLOCK:
+		return RLIMIT_MEMLOCK;
+	case DARWIN_RLIMIT_NPROC:
+		return RLIMIT_NPROC;
+	case DARWIN_RLIMIT_NOFILE:
+		return RLIMIT_NOFILE;
+	}
+	return -EINVAL;
+}
+
+/* The structure is the one of prlimit64(), with a smaller infinity */
+static s64 darwin_getrlimit(struct darwin_call *call)
+{
+	int which = linux_rlimit(call->args[0]);
+	struct rlimit rlim;
+	u64 out[2];
+
+	if (which < 0)
+		return which;
+	scoped_guard(task_lock, current->group_leader)
+		rlim = current->signal->rlim[which];
+	out[0] = min_t(u64, rlim.rlim_cur, DARWIN_RLIM_INFINITY);
+	out[1] = min_t(u64, rlim.rlim_max, DARWIN_RLIM_INFINITY);
+	if (BITS_PER_LONG == 32) {
+		if (rlim.rlim_cur == RLIM_INFINITY)
+			out[0] = DARWIN_RLIM_INFINITY;
+		if (rlim.rlim_max == RLIM_INFINITY)
+			out[1] = DARWIN_RLIM_INFINITY;
+	}
+	return copy_to_user(user_ptr(call->args[1]), out, sizeof(out)) ? -EFAULT : 0;
+}
+
+static s64 darwin_setrlimit(struct darwin_call *call)
+{
+	int which = linux_rlimit(call->args[0]);
+
+	if (which < 0)
+		return which;
+	/* The infinity of Darwin is as good as infinite */
+	call->args[2] = call->args[1];
+	call->args[0] = 0;
+	call->args[1] = which;
+	call->args[3] = 0;
+	return LINUX_CALL(call, prlimit64);
+}
+
+static s64 darwin_getrusage(struct darwin_call *call)
+{
+	int who = call->args[0];
+	struct rusage ru;
+
+	/* The same values */
+	if (who != RUSAGE_SELF && who != RUSAGE_CHILDREN)
+		return -EINVAL;
+	getrusage(current, who, &ru);
+	return put_rusage(call->args[1], &ru, call->abi32);
+}
+
+static s64 darwin_getpriority(struct darwin_call *call)
+{
+	s64 ret = LINUX_CALL(call, getpriority);
+
+	/* From 40 to 1, so as not to look like an error. Do that differently. */
+	return ret < 0 ? ret : (u32)(20 - (s32)ret);
+}
+
+/* The other two identities stay */
+static void set_effective_id(struct darwin_call *call)
+{
+	call->args[1] = call->args[0];
+	call->args[0] = -1;
+	call->args[2] = -1;
+}
+
+static s64 darwin_seteuid(struct darwin_call *call)
+{
+	set_effective_id(call);
+	if (call->abi32)
+		return darwin_linux_syscall(true, DARWIN_NR32(setresuid32), call->args);
+	return darwin_linux_syscall(false, DARWIN_NR64(setresuid), call->args);
+}
+
+static s64 darwin_setegid(struct darwin_call *call)
+{
+	set_effective_id(call);
+	if (call->abi32)
+		return darwin_linux_syscall(true, DARWIN_NR32(setresgid32), call->args);
+	return darwin_linux_syscall(false, DARWIN_NR64(setresgid), call->args);
+}
+
+/* Darwin does not write the remaining time, and programs may rely on it */
+static s64 darwin_select(struct darwin_call *call)
+{
+	void __user *utv = user_ptr(call->args[4]);
+	struct darwin_timeval32 tv32;
+	struct darwin_timeval64 tv64;
+	struct timespec64 end;
+	s64 ret;
+
+	if (call->abi32) {
+		if (utv && copy_from_user(&tv32, utv, sizeof(tv32)))
+			return -EFAULT;
+		ret = darwin_linux_syscall(true, DARWIN_NR32(_newselect), call->args);
+		if (utv && copy_to_user(utv, &tv32, sizeof(tv32)))
+			return -EFAULT;
+		return ret;
+	}
+
+	if (utv) {
+		if (copy_from_user(&tv64, utv, sizeof(tv64)))
+			return -EFAULT;
+		if (tv64.tv_usec < 0 || tv64.tv_usec >= USEC_PER_SEC ||
+		    poll_select_set_timeout(&end, tv64.tv_sec,
+					    tv64.tv_usec * NSEC_PER_USEC))
+			return -EINVAL;
+	}
+	return core_sys_select(call->args[0], user_ptr(call->args[1]),
+			       user_ptr(call->args[2]), user_ptr(call->args[3]),
+			       utv ? &end : NULL);
+}
+
+/*
+ * None of the file systems has the attributes of HFS+. Libc falls back on
+ * lstat() with this error.
+ */
+static s64 darwin_getattrlist(struct darwin_call *call)
+{
+	return -EOPNOTSUPP;
+}
+
+/* Called by a thread that is about to exit */
+static s64 darwin_disable_threadsignal(struct darwin_call *call)
+{
+	sigset_t set;
+
+	if (call->args[0]) {
+		sigfillset(&set);
+		sigdelsetmask(&set, sigmask(SIGKILL) | sigmask(SIGSTOP));
+		set_current_blocked(&set);
+	}
+	return 0;
+}
+
+/*
+ * Set whether the thread can be cancelled (1 or 2), or tell that it is, by not
+ * failing (0). There is no way to cancel one yet: Libc only asks for it on
+ * threads that it has created.
+ */
+static s64 darwin_pthread_canceled(struct darwin_call *call)
+{
+	return call->args[0] == 1 || call->args[0] == 2 ? 0 : -EINVAL;
+}
+
 #define HANDLER(types, handler)	{ .args = types, .fn = handler }
 #define LINUX2(types, name32, name64) \
 	{ .args = types, .linux32 = DARWIN_NR32(name32), .linux64 = DARWIN_NR64(name64) }
 #define LINUX(types, name)	LINUX2(types, name, name)
+/* For structures that only match on i386 so far */
+#define LINUX32(types, name) \
+	{ .args = types, .linux32 = DARWIN_NR32(name), .linux64 = -1 }
 
 static const struct darwin_sysent darwin_sysent[] = {
 	[1]	= LINUX("i", exit_group),
@@ -648,7 +850,9 @@ static const struct darwin_sysent darwin_sysent[] = {
 	[12]	= LINUX("p", chdir),
 	[13]	= LINUX("i", fchdir),
 	[15]	= LINUX("pi", chmod),
+	[16]	= LINUX2("pii", chown32, chown),
 	[20]	= LINUX("", getpid),
+	[23]	= LINUX2("i", setuid32, setuid),
 	[24]	= LINUX2("", getuid32, getuid),
 	[25]	= LINUX2("", geteuid32, geteuid),
 	[33]	= LINUX("pi", access),
@@ -670,53 +874,91 @@ static const struct darwin_sysent darwin_sysent[] = {
 	[65]	= HANDLER("ppi", darwin_msync),
 	[73]	= LINUX("pp", munmap),
 	[74]	= LINUX("ppi", mprotect),
+	[75]	= HANDLER("ppi", darwin_madvise),
+	[78]	= LINUX("ppp", mincore),
+	[79]	= LINUX2("ip", getgroups32, getgroups),
+	[80]	= LINUX2("ip", setgroups32, setgroups),
+	[81]	= LINUX("", getpgrp),
+	[82]	= LINUX("ii", setpgid),
+	[83]	= LINUX32("ipp", setitimer),
+	[86]	= LINUX32("ip", getitimer),
 	[89]	= HANDLER("", darwin_getdtablesize),
 	[90]	= LINUX("ii", dup2),
 	[92]	= HANDLER("iip", darwin_fcntl),
+	[93]	= HANDLER("ipppp", darwin_select),
 	[95]	= LINUX("i", fsync),
+	[96]	= LINUX("iii", setpriority),
+	[100]	= HANDLER("ii", darwin_getpriority),
 	[111]	= HANDLER("i", darwin_sigsuspend),
 	[116]	= HANDLER("pp", darwin_gettimeofday),
+	[117]	= HANDLER("ip", darwin_getrusage),
 	[120]	= LINUX("ipi", readv),
 	[121]	= LINUX("ipi", writev),
+	[123]	= LINUX2("iii", fchown32, fchown),
 	[124]	= LINUX("ii", fchmod),
+	[126]	= LINUX2("ii", setreuid32, setreuid),
+	[127]	= LINUX2("ii", setregid32, setregid),
 	[128]	= LINUX("pp", rename),
+	[131]	= LINUX("ii", flock),
 	[132]	= HANDLER("pi", darwin_mkfifo),
 	[136]	= LINUX("pi", mkdir),
 	[137]	= LINUX("p", rmdir),
 	[138]	= HANDLER("pp", darwin_utimes),
 	[139]	= HANDLER("ip", darwin_futimes),
+	[147]	= LINUX("", setsid),
+	[151]	= LINUX("i", getpgid),
 	[153]	= HANDLER("ippq", darwin_pread),
 	[154]	= HANDLER("ippq", darwin_pwrite),
 	[157]	= HANDLER("pp", darwin_statfs),
 	[158]	= HANDLER("ip", darwin_fstatfs),
+	[181]	= LINUX2("i", setgid32, setgid),
+	[182]	= HANDLER("i", darwin_setegid),
+	[183]	= HANDLER("i", darwin_seteuid),
 	[184]	= HANDLER("pi", darwin_sys_sigreturn),
 	[188]	= HANDLER("pp", darwin_stat),
 	[189]	= HANDLER("ip", darwin_fstat),
 	[190]	= HANDLER("pp", darwin_lstat),
+	[194]	= HANDLER("ip", darwin_getrlimit),
+	[195]	= HANDLER("ip", darwin_setrlimit),
 	[196]	= HANDLER("ipip", darwin_getdirentries),
 	[197]	= HANDLER("ppiiiq", darwin_mmap),
 	[199]	= HANDLER("iqi", darwin_lseek),
 	[200]	= HANDLER("pq", darwin_truncate),
 	[201]	= HANDLER("iq", darwin_ftruncate),
 	[202]	= HANDLER("pipppp", darwin_sysctl),
+	[203]	= LINUX("pp", mlock),
+	[204]	= LINUX("pp", munlock),
+	[220]	= HANDLER("ppppp", darwin_getattrlist),
+	[230]	= LINUX("pii", poll),
+	[310]	= LINUX("i", getsid),
 	[327]	= HANDLER("", darwin_issetugid),
 	[329]	= HANDLER("ipp", darwin_sigprocmask),
+	[331]	= HANDLER("i", darwin_disable_threadsignal),
+	[333]	= HANDLER("i", darwin_pthread_canceled),
 	[338]	= HANDLER("pp", darwin_stat64),
 	[339]	= HANDLER("ip", darwin_fstat64),
 	[340]	= HANDLER("pp", darwin_lstat64),
 	[344]	= HANDLER("ippp", darwin_getdirentries64),
 	[345]	= HANDLER("pp", darwin_statfs64),
 	[346]	= HANDLER("ip", darwin_fstatfs64),
+	[364]	= LINUX2("pii", lchown32, lchown),
+	[372]	= LINUX("", gettid),
 	/* The _nocancel variants only differ by pthread cancellation */
 	[396]	= LINUX("ipp", read),
 	[397]	= LINUX("ipp", write),
 	[398]	= HANDLER("pii", darwin_open),
 	[399]	= LINUX("i", close),
 	[400]	= HANDLER("ipip", darwin_wait4),
+	[405]	= HANDLER("ppi", darwin_msync),
 	[406]	= HANDLER("iip", darwin_fcntl),
+	[407]	= HANDLER("ipppp", darwin_select),
+	[408]	= LINUX("i", fsync),
 	[410]	= HANDLER("i", darwin_sigsuspend),
 	[411]	= LINUX("ipi", readv),
 	[412]	= LINUX("ipi", writev),
+	[414]	= HANDLER("ippq", darwin_pread),
+	[415]	= HANDLER("ippq", darwin_pwrite),
+	[417]	= LINUX("pii", poll),
 };
 
 const struct darwin_sysent *darwin_sysent_lookup(unsigned int nr)

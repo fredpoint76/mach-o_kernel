@@ -10,6 +10,7 @@
 
 #include <linux/build_bug.h>
 #include <linux/compiler.h>
+#include <linux/limits.h>
 #include <linux/signal_types.h>
 #include <linux/stddef.h>
 #include <linux/types.h>
@@ -139,6 +140,23 @@ int darwin_get_path(int fd, u64 uaddr);
 #define DARWIN_WNOHANG		0x01
 #define DARWIN_WUNTRACED	0x02
 #define DARWIN_WCONTINUED	0x10
+
+/* madvise(). DONTNEED does not lose the contents, unlike the Linux one. */
+#define DARWIN_MADV_NORMAL	0
+#define DARWIN_MADV_WILLNEED	3
+#define DARWIN_MADV_DONTNEED	4
+#define DARWIN_MADV_FREE	5
+#define DARWIN_MADV_FREE_REUSABLE	7
+#define DARWIN_MADV_FREE_REUSE	8
+#define DARWIN_MADV_CAN_REUSE	9
+
+/* getrlimit(). The numbers before RLIMIT_AS are the Linux ones. */
+#define DARWIN_RLIMIT_AS	5
+#define DARWIN_RLIMIT_MEMLOCK	6
+#define DARWIN_RLIMIT_NPROC	7
+#define DARWIN_RLIMIT_NOFILE	8
+#define DARWIN_RLIMIT_POSIX_FLAG	0x1000
+#define DARWIN_RLIM_INFINITY	S64_MAX
 
 /* Flags of statfs() */
 #define DARWIN_MNT_RDONLY	0x00000001
