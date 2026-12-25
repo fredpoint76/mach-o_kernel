@@ -8,6 +8,7 @@
 #include <linux/types.h>
 
 struct module;
+struct pid;
 struct wait_queue_entry;
 struct pt_regs;
 
@@ -47,6 +48,11 @@ struct darwin_mach_ops {
 	 * the semaphore @sem. Either can be 0.
 	 */
 	void (*thread_exit)(u32 port, u32 sem);
+	/*
+	 * The thread that a port of the current process is for, for pthread_kill().
+	 * Returns a reference, or NULL.
+	 */
+	struct pid *(*thread_pid)(u32 port);
 	/*
 	 * Look at a port set of the current process without receiving from it,
 	 * for kevent(). On success, *@set is a reference and @wait is in the

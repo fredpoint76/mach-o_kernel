@@ -24,6 +24,7 @@ struct darwin_mach_ops;
 struct file;
 struct kstat;
 struct ktermios;
+struct pid;
 struct rusage;
 struct task_struct;
 
@@ -56,6 +57,7 @@ const struct darwin_sysent *darwin_sysent_lookup(unsigned int nr);
 long darwin_mach_trap(unsigned int nr, struct pt_regs *regs);
 int darwin_mach_semwait(u32 wait, u32 signal, const ktime_t *timeout);
 void darwin_mach_thread_exit(u32 port, u32 sem);
+struct pid *darwin_mach_thread_pid(u32 port);
 /* With a reference on the module, or NULL */
 const struct darwin_mach_ops *darwin_mach_ops_get(void);
 

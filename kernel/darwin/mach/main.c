@@ -299,6 +299,21 @@ static void mach_thread_exit(u32 port, u32 sem)
 		mach_semaphore_signal(space, sem, false);
 }
 
+static struct pid *mach_thread_pid(u32 name)
+{
+	struct mach_space *space;
+	struct mach_entry *entry;
+	struct pid *pid = NULL;
+
+	mach_lock();
+	space = mach_space_find(current->signal);
+	entry = space ? mach_entry_find(space, name) : NULL;
+	if (entry && !IS_ERR_OR_NULL(entry->port) && entry->port->kind == MACH_PORT_THREAD)
+		pid = get_pid(entry->port->thread);
+	mach_unlock();
+	return pid;
+}
+
 static int mach_set_watch(u32 name, struct wait_queue_entry *wait, void **ret)
 {
 	struct mach_space *space;
@@ -353,6 +368,7 @@ static const struct darwin_mach_ops mach_ops = {
 	.release	= mach_release,
 	.semwait	= mach_semwait,
 	.thread_exit	= mach_thread_exit,
+	.thread_pid	= mach_thread_pid,
 	.set_watch	= mach_set_watch,
 	.set_ready	= mach_set_ready,
 	.set_unwatch	= mach_set_unwatch,

@@ -16,6 +16,7 @@
 #include <linux/mman.h>
 #include <linux/module.h>
 #include <linux/nospec.h>
+#include <linux/pid.h>
 #include <linux/poll.h>
 #include <linux/resource.h>
 #include <linux/sched/signal.h>
@@ -108,6 +109,28 @@ static s64 darwin_kill(struct darwin_call *call)
 		call->args[1] = sig;
 	}
 	return LINUX_CALL(call, kill);
+}
+
+/* A signal for a thread, given by its port. abort() relies on it. */
+static s64 darwin_pthread_kill(struct darwin_call *call)
+{
+	struct pid *pid;
+	int sig = 0;
+
+	if (call->args[1]) {
+		sig = darwin_to_linux_signal(call->args[1]);
+		if (!sig)
+			return -EINVAL;
+	}
+	pid = darwin_mach_thread_pid(call->args[0]);
+	if (!pid)
+		return -ESRCH;
+	call->args[0] = task_tgid_vnr(current);
+	call->args[1] = pid_vnr(pid);
+	call->args[2] = sig;
+	put_pid(pid);
+	/* This also checks that the thread is one of this process */
+	return LINUX_CALL(call, tgkill);
 }
 
 #define FILL_TIMEVAL(dst, src) do {	\
@@ -1019,6 +1042,7 @@ static const struct darwin_sysent darwin_sysent[] = {
 	[310]	= LINUX("i", getsid),
 	[312]	= HANDLER("piiiiii", darwin_psynch_cvclrprepost),
 	[327]	= HANDLER("", darwin_issetugid),
+	[328]	= HANDLER("ii", darwin_pthread_kill),
 	[329]	= HANDLER("ipp", darwin_sigprocmask),
 	[331]	= HANDLER("i", darwin_disable_threadsignal),
 	[333]	= HANDLER("i", darwin_pthread_canceled),
@@ -1131,6 +1155,19 @@ void darwin_mach_thread_exit(u32 port, u32 sem)
 	if (ops->thread_exit)
 		ops->thread_exit(port, sem);
 	module_put(ops->owner);
+}
+
+struct pid *darwin_mach_thread_pid(u32 port)
+{
+	const struct darwin_mach_ops *ops = darwin_mach_ops_get();
+	struct pid *pid = NULL;
+
+	if (!ops)
+		return NULL;
+	if (ops->thread_pid)
+		pid = ops->thread_pid(port);
+	module_put(ops->owner);
+	return pid;
 }
 
 void __darwin_fork(struct task_struct *child)
