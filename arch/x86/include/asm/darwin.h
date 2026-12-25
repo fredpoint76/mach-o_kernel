@@ -2,6 +2,21 @@
 #ifndef _ASM_X86_DARWIN_H
 #define _ASM_X86_DARWIN_H
 
+/*
+ * Common page of i386 and x86_64 processes. The data comes first, then the
+ * routines, at the same offsets in both.
+ */
+#define DARWIN_COMMPAGE32		0xffff0000
+#define DARWIN_COMMPAGE64		0x7fffffe00000
+#define DARWIN_COMMPAGE_SIZE		0x2000
+#define DARWIN_COMMPAGE_DATA_SIZE	0x80
+
+/* System calls that only the common page does, out of the range of Darwin */
+#define DARWIN_COMMPAGE_TIME		0x7fff0000
+#define DARWIN_COMMPAGE_YIELD		0x7fff0001
+
+#ifndef __ASSEMBLER__
+
 #include <linux/types.h>
 
 #include <asm/unistd.h>
@@ -50,6 +65,10 @@ static inline bool darwin_emulate_int(struct pt_regs *regs, long error_code)
 }
 #endif
 
+extern char darwin_commpage32_image[];
+extern char darwin_commpage64_image[];
+int darwin_map_commpage(void);
+
 #if defined(CONFIG_DARWIN_SYSCALLS) && defined(CONFIG_IA32_EMULATION)
 bool darwin_emulate_sysenter(struct pt_regs *regs);
 #else
@@ -59,4 +78,5 @@ static inline bool darwin_emulate_sysenter(struct pt_regs *regs)
 }
 #endif
 
+#endif /* !__ASSEMBLER__ */
 #endif /* _ASM_X86_DARWIN_H */

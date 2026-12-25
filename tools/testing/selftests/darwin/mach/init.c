@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/mount.h>
+#include <sys/personality.h>
 #include <sys/reboot.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -25,6 +26,8 @@ static void run(const char *path)
 
 	fflush(stdout);
 	if (!fork()) {
+		/* Keep the stack away from the common page of Darwin */
+		personality(ADDR_LIMIT_3GB);
 		execl(path, path, NULL);
 		_exit(127);
 	}

@@ -14,7 +14,9 @@
 #include <linux/signal.h>
 #include <linux/stat.h>
 #include <linux/string.h>
+#include <linux/termios.h>
 #include <linux/time64.h>
+#include <linux/tty.h>
 #include <linux/uidgid.h>
 
 #include "internal.h"
@@ -452,4 +454,169 @@ size_t darwin_fill_stat(union darwin_stat_buf *buf, const struct kstat *stat,
 	}
 	FILL_STAT(&buf->ino32_x86_64, stat);
 	return sizeof(buf->ino32_x86_64);
+}
+
+/*
+ * Terminal settings. Darwin has flags for what is a delay mode on Linux: only
+ * the expansion of tabs is converted, as nothing implements the others.
+ */
+struct tty_flag {
+	u32 darwin;
+	tcflag_t native;
+};
+
+static const struct tty_flag tty_iflags[] = {
+	{ 0x0001, IGNBRK },
+	{ 0x0002, BRKINT },
+	{ 0x0004, IGNPAR },
+	{ 0x0008, PARMRK },
+	{ 0x0010, INPCK },
+	{ 0x0020, ISTRIP },
+	{ 0x0040, INLCR },
+	{ 0x0080, IGNCR },
+	{ 0x0100, ICRNL },
+	{ 0x0200, IXON },
+	{ 0x0400, IXOFF },
+	{ 0x0800, IXANY },
+	{ 0x2000, IMAXBEL },
+	{ 0x4000, IUTF8 },
+};
+
+static const struct tty_flag tty_oflags[] = {
+	{ 0x00001, OPOST },
+	{ 0x00002, ONLCR },
+	{ 0x00004, XTABS },
+	{ 0x00010, OCRNL },
+	{ 0x00020, ONOCR },
+	{ 0x00040, ONLRET },
+	{ 0x00080, OFILL },
+	{ 0x20000, OFDEL },
+};
+
+static const struct tty_flag tty_cflags[] = {
+	/* The character size has two bits on both sides */
+	{ 0x00100, CS6 },
+	{ 0x00200, CS7 },
+	{ 0x00400, CSTOPB },
+	{ 0x00800, CREAD },
+	{ 0x01000, PARENB },
+	{ 0x02000, PARODD },
+	{ 0x04000, HUPCL },
+	{ 0x08000, CLOCAL },
+	{ 0x30000, CRTSCTS },
+};
+
+static const struct tty_flag tty_lflags[] = {
+	{ 0x00000001, ECHOKE },
+	{ 0x00000002, ECHOE },
+	{ 0x00000004, ECHOK },
+	{ 0x00000008, ECHO },
+	{ 0x00000010, ECHONL },
+	{ 0x00000020, ECHOPRT },
+	{ 0x00000040, ECHOCTL },
+	{ 0x00000080, ISIG },
+	{ 0x00000100, ICANON },
+	{ 0x00000400, IEXTEN },
+	{ 0x00000800, EXTPROC },
+	{ 0x00400000, TOSTOP },
+	{ 0x00800000, FLUSHO },
+	{ 0x20000000, PENDIN },
+	{ 0x80000000, NOFLSH },
+};
+
+static u32 tty_flags_out(const struct tty_flag *map, size_t len, tcflag_t flags)
+{
+	u32 ret = 0;
+
+	for (size_t i = 0; i < len; i++)
+		if ((flags & map[i].native) == map[i].native)
+			ret |= map[i].darwin;
+	return ret;
+}
+
+/* Leaves the flags that Darwin does not have as they are */
+static tcflag_t tty_flags_in(const struct tty_flag *map, size_t len,
+			     tcflag_t old, u32 flags)
+{
+	for (size_t i = 0; i < len; i++) {
+		old &= ~map[i].native;
+		if (flags & map[i].darwin)
+			old |= map[i].native;
+	}
+	return old;
+}
+
+/* Darwin index of the control characters, without VMIN and VTIME */
+static const u8 tty_chars[] = {
+	[VEOF]		= 0,
+	[VEOL]		= 1,
+	[VEOL2]		= 2,
+	[VERASE]	= 3,
+	[VWERASE]	= 4,
+	[VKILL]		= 5,
+	[VREPRINT]	= 6,
+	[VINTR]		= 8,
+	[VQUIT]		= 9,
+	[VSUSP]		= 10,
+	[VSTART]	= 12,
+	[VSTOP]		= 13,
+	[VLNEXT]	= 14,
+	[VDISCARD]	= 15,
+};
+#define DARWIN_VMIN	16
+#define DARWIN_VTIME	17
+
+static bool tty_char_exists(int i)
+{
+	return i != VMIN && i != VTIME && (tty_chars[i] || i == VEOF);
+}
+
+void linux_to_darwin_termios(struct darwin_termios64 *out,
+			     const struct ktermios *in)
+{
+	memset(out, 0, sizeof(*out));
+	out->c_iflag = tty_flags_out(tty_iflags, ARRAY_SIZE(tty_iflags), in->c_iflag);
+	out->c_oflag = tty_flags_out(tty_oflags, ARRAY_SIZE(tty_oflags), in->c_oflag);
+	out->c_cflag = tty_flags_out(tty_cflags, ARRAY_SIZE(tty_cflags), in->c_cflag);
+	out->c_lflag = tty_flags_out(tty_lflags, ARRAY_SIZE(tty_lflags), in->c_lflag);
+
+	/* A character that is not in use is 0 on Linux */
+	memset(out->c_cc, DARWIN_VDISABLE, sizeof(out->c_cc));
+	for (int i = 0; i < ARRAY_SIZE(tty_chars); i++)
+		if (tty_char_exists(i) && in->c_cc[i])
+			out->c_cc[tty_chars[i]] = in->c_cc[i];
+	out->c_cc[DARWIN_VMIN] = in->c_cc[VMIN];
+	out->c_cc[DARWIN_VTIME] = in->c_cc[VTIME];
+
+	/* Speeds are plain numbers on Darwin */
+	out->c_ispeed = in->c_ispeed;
+	out->c_ospeed = in->c_ospeed;
+}
+
+void darwin_to_linux_termios(struct ktermios *out,
+			     const struct darwin_termios64 *in)
+{
+	out->c_iflag = tty_flags_in(tty_iflags, ARRAY_SIZE(tty_iflags),
+				    out->c_iflag, in->c_iflag);
+	out->c_oflag = tty_flags_in(tty_oflags, ARRAY_SIZE(tty_oflags),
+				    out->c_oflag, in->c_oflag);
+	out->c_cflag = tty_flags_in(tty_cflags, ARRAY_SIZE(tty_cflags),
+				    out->c_cflag, in->c_cflag);
+	out->c_lflag = tty_flags_in(tty_lflags, ARRAY_SIZE(tty_lflags),
+				    out->c_lflag, in->c_lflag);
+
+	for (int i = 0; i < ARRAY_SIZE(tty_chars); i++) {
+		u8 c;
+
+		if (!tty_char_exists(i))
+			continue;
+		c = in->c_cc[tty_chars[i]];
+		out->c_cc[i] = c == DARWIN_VDISABLE ? 0 : c;
+	}
+	out->c_cc[VMIN] = in->c_cc[DARWIN_VMIN];
+	out->c_cc[VTIME] = in->c_cc[DARWIN_VTIME];
+
+#ifdef CONFIG_TTY
+	tty_termios_encode_baud_rate(out, in->c_ispeed, in->c_ospeed);
+#endif
 }

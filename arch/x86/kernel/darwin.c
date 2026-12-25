@@ -15,6 +15,7 @@
 #include <linux/sched/signal.h>
 #include <linux/sched/task.h>
 #include <linux/sched/task_stack.h>
+#include <linux/timekeeping.h>
 #include <linux/uaccess.h>
 
 #include <asm/darwin.h>
@@ -86,6 +87,39 @@ s64 darwin_arch_fork(void)
 	regs->flags = flags;
 
 	return pid;
+}
+
+/*
+ * Set up what the address space of a Darwin process has besides its program.
+ *
+ * On a 32-bit kernel, the kernel itself is where the common page should be:
+ * only programs that do without it can run there.
+ */
+int darwin_arch_setup_mm(void)
+{
+	return IS_ENABLED(CONFIG_X86_64) ? darwin_map_commpage() : 0;
+}
+
+/* System calls of the common page. Returns false if this is not one of them. */
+static bool commpage_syscall(unsigned int nr, bool abi32, struct pt_regs *regs)
+{
+	static const u64 no_args[DARWIN_MAX_ARGS];
+	u64 now;
+
+	switch (nr) {
+	case DARWIN_COMMPAGE_TIME:
+		/* The unit is what mach_timebase_info() says: nanoseconds */
+		now = ktime_get_ns();
+		regs->ax = abi32 ? lower_32_bits(now) : now;
+		if (abi32)
+			regs->dx = upper_32_bits(now);
+		return true;
+	case DARWIN_COMMPAGE_YIELD:
+		darwin_linux_syscall(abi32, abi32 ? DARWIN_NR32(sched_yield) :
+						    DARWIN_NR64(sched_yield), no_args);
+		return true;
+	}
+	return false;
 }
 
 static int fetch_args32(struct pt_regs *regs, const char *types, u64 *args,
@@ -266,10 +300,14 @@ void darwin_syscall_enter(struct pt_regs *regs)
 			regs->ax = (u32)darwin_mach_trap(-(u32)nr, regs);
 			return;
 		}
+		if (commpage_syscall(nr, true, regs))
+			return;
 		call.nr = nr & 0xffff;
 	} else {
 		unsigned int nr = regs->orig_ax;
 
+		if (commpage_syscall(nr, false, regs))
+			return;
 		if (SYSCALL_CLASS(nr) == SYSCALL_CLASS_MACH) {
 			regs->ax = darwin_mach_trap(SYSCALL_NUMBER(nr), regs);
 			return;

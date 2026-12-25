@@ -667,9 +667,483 @@ static void test_time(void)
 	struct { s64 sec; int usec, pad; } tv = { 0, -1, 0 };
 #endif
 
-	OK("gettimeofday", 0, 116, P(&tv), 0L, 0L);
+	long sec = SYS(116, P(&tv), 0L, 0L);
+
+	/* In registers for the stub of libSystem, and in memory */
+	check("gettimeofday carry", trap_cf, 0);
+	check("gettimeofday seconds", sec, tv.sec);
+	check("gettimeofday microseconds", trap_rval2, tv.usec);
 	check("seconds", tv.sec > 0, 1);
 	check("microseconds", tv.usec >= 0 && tv.usec < 1000000, 1);
+}
+
+static int same(const char *a, const char *b)
+{
+	while (*a && *a == *b) {
+		a++;
+		b++;
+	}
+	return *a == *b;
+}
+
+/* sysctlbyname(), as Libc does it: get the numbers, then the value */
+static long sysctl_name(const char *name, void *old, long *oldlen)
+{
+	int query[2] = { 0, 3 }, mib[14];
+	long miblen = sizeof(mib), ret;
+
+	ret = SYS(202, P(query), 2L, P(mib), P(&miblen), P(name), len(name));
+	if (trap_cf)
+		return -ret;
+	ret = SYS(202, P(mib), miblen / 4, P(old), P(oldlen));
+	return trap_cf ? -ret : 0;
+}
+
+static void test_sysctl(void)
+{
+	static char buf[256];
+	int mib[3], value;
+	long size, stack = P(&size);
+	u64 mem = 0;
+
+	mib[0] = 1;
+	mib[1] = 1;
+	size = sizeof(buf);
+	OK("sysctl kern.ostype", 0, 202, P(mib), 2L, P(buf), P(&size));
+	check("ostype", same(buf, "Darwin"), 1);
+	check("ostype size", size, 7);
+	size = 3;
+	FAIL("sysctl ENOMEM", 12, 202, P(mib), 2L, P(buf), P(&size));
+	OK("sysctl size only", 0, 202, P(mib), 2L, 0L, P(&size));
+	check("size only", size, 7);
+	FAIL("sysctl EPERM", 1, 202, P(mib), 2L, 0L, 0L, P(buf), 1L);
+
+	/* The two questions of dyld */
+	size = 4;
+	check("hw.cputype", sysctl_name("hw.cputype", &value, &size), 0);
+	check("cputype", value, 7);
+	check("shared region", sysctl_name("vm.shared_region_version", &value, &size), -2);
+	size = 8;
+	check("hw.memsize", sysctl_name("hw.memsize", &mem, &size), 0);
+	check("memsize", mem > (64 << 20), 1);
+	/* 64 bits by name, 32 by number, and what fits when asked by name */
+	size = 8;
+	check("hw.pagesize", sysctl_name("hw.pagesize", &mem, &size), 0);
+	check("pagesize", mem, 4096);
+	size = 4;
+	check("hw.pagesize int", sysctl_name("hw.pagesize", &value, &size), 0);
+	check("pagesize int", value, 4096);
+
+	/* The end of the stack, for pthread_init() */
+	mib[1] = sizeof(long) == 4 ? 35 : 59;
+	size = sizeof(long);
+	OK("sysctl usrstack", 0, 202, P(mib), 2L, P(buf), P(&size));
+	check("usrstack", *(unsigned long *)buf > (unsigned long)stack &&
+			  *(unsigned long *)buf - stack < (1 << 20), 1);
+
+	/* KERN_CLASSIC, for isRosetta() */
+	mib[1] = 44;
+	mib[2] = SYS(20);
+	value = 1;
+	size = 4;
+	OK("sysctl classic", 0, 202, P(mib), 3L, P(&value), P(&size));
+	check("classic", value, 0);
+
+	mib[1] = 62;
+	OK("sysctl procname", 0, 202, P(mib), 2L, 0L, 0L, P("renamed"), 7L);
+	size = sizeof(buf);
+	OK("sysctl procname", 0, 202, P(mib), 2L, P(buf), P(&size));
+	check("procname", same(buf, "renamed"), 1);
+}
+
+#define TERMIOS_SIZE	(sizeof(long) == 4 ? 44 : 72)
+#define TIOCGETA	(0x40007413 | TERMIOS_SIZE << 16)
+#define TIOCSETA	(0x80007414 | TERMIOS_SIZE << 16)
+#define TIOCSETAW	(0x80007415 | TERMIOS_SIZE << 16)
+
+/* The standard output is the console */
+static void test_ioctl(void)
+{
+	static unsigned long tio[18], tio2[18];
+	u8 *cc = (u8 *)&tio[4];
+	long fd, avail = 0;
+	unsigned short win[4] = { 24, 80 };
+
+	OK("TIOCGETA", 0, 54, 1L, (long)TIOCGETA, P(tio));
+	check("VEOF", cc[0], 4);
+	check("VINTR", cc[8], 3);
+	check("VSTATUS", cc[18], 0xff);
+	/* Without VINTR, ICANON nor ECHO */
+	check("lflag", tio[3] & 0x188, 0x188);
+	check("speed", tio[sizeof(long) == 4 ? 9 : 7] >= 9600, 1);
+	tio[3] &= ~0x108UL;
+	cc[8] = 0xff;
+	cc[16] = 7;
+	OK("TIOCSETAW", 0, 54, 1L, (long)(u32)TIOCSETAW, P(tio));
+	OK("TIOCGETA", 0, 54, 1L, (long)TIOCGETA, P(tio2));
+	for (int i = 0; i < TERMIOS_SIZE / (int)sizeof(long); i++)
+		check("termios", tio2[i], tio[i]);
+	tio[3] |= 0x108;
+	cc[8] = 3;
+	cc[16] = 1;
+	OK("TIOCSETA", 0, 54, 1L, (long)(u32)TIOCSETA, P(tio));
+	OK("TIOCSWINSZ", 0, 54, 1L, (long)(u32)0x80087467, P(win));
+	win[1] = 0;
+	OK("TIOCGWINSZ", 0, 54, 1L, (long)0x40087468, P(win));
+	check("columns", win[1], 80);
+	OK("TIOCDRAIN", 0, 54, 1L, (long)0x2000745e);
+
+	fd = SYS(5, P("/tmp/i"), 0xa02L, 0600L);
+	SYS(4, fd, P("hello"), 5L);
+	SYS(199, fd, Q(2), 0L);
+	FAIL("isatty", 25, 54, fd, (long)TIOCGETA, P(tio));
+	OK("FIONREAD", 0, 54, fd, (long)0x4004667f, P(&avail));
+	check("available", (int)avail, 3);
+	OK("FIOCLEX", 0, 54, fd, (long)0x20006601);
+	OK("F_GETFD", 1, 92, fd, 1L);
+	OK("close", 0, 6, fd);
+	FAIL("ioctl EBADF", 9, 54, fd, (long)TIOCGETA, P(tio));
+	OK("unlink", 0, 10, P("/tmp/i"));
+}
+
+static void test_directories(void)
+{
+	static u8 buf[512] __attribute__((aligned(8)));
+	static u8 st[2200] __attribute__((aligned(8)));
+	static char path[1024];
+	int entries = 0, files = 0, seen = 0;
+	long fd, n, r;
+	s64 base = -1;
+
+	OK("mkdir", 0, 136, P("/tmp/d"), 0755L);
+	OK("mkfifo", 0, 132, P("/tmp/d/fifo"), 0600L);
+	fd = SYS(5, P("/tmp/d/file"), 0xa02L, 0600L);
+	OK("close", 0, 6, fd);
+	fd = SYS(5, P("/tmp/d"), 0L, 0L);
+
+	/* Small enough to take several calls */
+	while ((n = SYS(196, fd, P(buf), 40L, P(&base))) > 0 && !trap_cf) {
+		check("read size", n <= 40, 1);
+		for (long i = 0; i < n; i += *(u16 *)(buf + i + 4)) {
+			char *name = (char *)buf + i + 8;
+
+			check("reclen", *(u16 *)(buf + i + 4) & 3, 0);
+			check("namlen", buf[i + 7], len(name));
+			check("ino", *(u32 *)(buf + i) != 0, 1);
+			entries++;
+			if (same(name, "file"))
+				files += buf[i + 6] == 8;
+			if (same(name, "fifo"))
+				files += buf[i + 6] == 1;
+		}
+	}
+	check("getdirentries", n, 0);
+	check("entries", entries, 4);
+	check("types", files, 2);
+	check("base", (int)base != -1, 1);
+	SYS(199, fd, Q(0), 0L);
+	FAIL("getdirentries small", 22, 196, fd, P(buf), 4L, P(&base));
+
+	SYS(199, fd, Q(0), 0L);
+	base = -1;
+	n = SYS(344, fd, P(buf), 512L, P(&base));
+	check("getdirentries64", trap_cf, 0);
+	check("position", base, 0);
+	for (long i = 0; i < n; i += *(u16 *)(buf + i + 16)) {
+		check("reclen64", *(u16 *)(buf + i + 16) & 7, 0);
+		check("namlen64", *(u16 *)(buf + i + 18), len((char *)buf + i + 21));
+		seen++;
+	}
+	check("entries64", seen, 4);
+
+	OK("F_GETPATH", 0, 92, fd, 50L, P(path));
+	check("path", same(path, "/tmp/d"), 1);
+
+	OK("statfs", 0, 157, P("/tmp/d"), P(st));
+#ifdef __i386__
+	check("fstypename", same((char *)st + 60, "tmpfs"), 1);
+	check("mntonname", same((char *)st + 75, "/tmp"), 1);
+	check("blocks", *(int *)(st + 12) > 0, 1);
+#else
+	check("fstypename", same((char *)st + 104, "tmpfs"), 1);
+	check("mntonname", same((char *)st + 119, "/tmp"), 1);
+#endif
+	OK("fstatfs64", 0, 346, fd, P(st));
+	check("bsize64", *(u32 *)st, 4096);
+	check("fstypename64", same((char *)st + 72, "tmpfs"), 1);
+	check("mntonname64", same((char *)st + 88, "/tmp"), 1);
+	OK("close", 0, 6, fd);
+
+	{
+#ifdef __i386__
+		struct { int sec, usec; } tv[2] = { { 1000, 5 }, { 2000, 7 } };
+		const int mtime = 32;
+#else
+		struct { s64 sec; int usec, pad; } tv[2] = {
+			{ 1000, 5, -1 }, { 2000, 7, -1 }
+		};
+		const int mtime = 40;
+#endif
+		OK("utimes", 0, 138, P("/tmp/d/file"), P(tv));
+		OK("stat", 0, 188, P("/tmp/d/file"), P(st));
+		check("mtime", *(int *)(st + mtime), 2000);
+		check("mtime nsec", *(int *)(st + mtime + sizeof(long)), 7000);
+		tv[0].usec = 1000000;
+		FAIL("utimes EINVAL", 22, 138, P("/tmp/d/file"), P(tv));
+	}
+
+	/* Libc then uses lstat() */
+	FAIL("getattrlist", 45, 220, P("/tmp"), P(buf), P(buf), 512L, 0L);
+
+	r = SYS(5, P("/tmp/d/file"), 0L, 0L);
+	FAIL("getdirentries file", 22, 196, r, P(buf), 512L, P(&base));
+	OK("flock", 0, 131, r, 6L);
+	OK("close", 0, 6, r);
+	OK("unlink", 0, 10, P("/tmp/d/file"));
+	OK("unlink", 0, 10, P("/tmp/d/fifo"));
+	OK("rmdir", 0, 137, P("/tmp/d"));
+}
+
+static void test_limits(void)
+{
+	u64 rlim[2], old[2];
+#ifdef __i386__
+	struct { int sec, usec; } tv = { 0, 2000 };
+#else
+	struct { s64 sec; int usec, pad; } tv = { 0, 2000, -1 };
+#endif
+	static u32 page[1024] __attribute__((aligned(4096)));
+	long pid = SYS(20), r;
+
+	/* RLIMIT_NOFILE is 8 */
+	OK("getrlimit", 0, 194, 8L, P(old));
+	check("nofile", SYS(89), old[0]);
+	rlim[0] = 20;
+	rlim[1] = old[1];
+	OK("setrlimit", 0, 195, 0x1008L, P(rlim));
+	check("getdtablesize", SYS(89), 20);
+	OK("setrlimit", 0, 195, 8L, P(old));
+	OK("getrlimit", 0, 194, 5L, P(rlim));
+	check("infinity", rlim[0], ~0ULL >> 1);
+	FAIL("getrlimit EINVAL", 22, 194, 9L, P(rlim));
+
+	OK("getrusage", 0, 117, 0L, P(page));
+	OK("setpriority", 0, 96, 0L, 0L, 5L);
+	OK("getpriority", 5, 100, 0L, 0L);
+
+	/* Not a multiple of the time slice, to see that it is given back */
+	OK("select", 0, 93, 0L, 0L, 0L, 0L, P(&tv));
+	check("select time", tv.usec, 2000);
+	OK("poll", 0, 230, 0L, 0L, 1L);
+
+	/* MADV_DONTNEED keeps the contents */
+	page[0] = 42;
+	OK("madvise DONTNEED", 0, 75, P(page), 4096L, 4L);
+	check("contents", page[0], 42);
+	OK("madvise FREE", 0, 75, P(page), 4096L, 5L);
+	OK("madvise REUSE", 0, 75, P(page), 4096L, 8L);
+	FAIL("madvise EINVAL", 22, 75, P(page), 4096L, 6L);
+
+	OK("thread_selfid", pid, 372);
+	r = SYS(81);
+	OK("getpgid", r, 151, 0L);
+	OK("seteuid", 0, 183, 10L);
+	OK("geteuid", 10, 25);
+	OK("getuid", 0, 24);
+	OK("issetugid", 1, 327);
+	OK("seteuid", 0, 183, 0L);
+	OK("pthread_canceled", 0, 333, 1L);
+	FAIL("pthread_canceled", 22, 333, 0L);
+}
+
+#ifdef __i386__
+#define COMMPAGE(offset)	(0xffff0000UL + (offset))
+#define COMMPAGE_SIGNATURE	"commpage 32-bit"
+#else
+#define COMMPAGE(offset)	(0x7fffffe00000UL + (offset))
+#define COMMPAGE_SIGNATURE	"commpage 64-bit"
+#endif
+#define ROUTINE(offset, type)	((type)COMMPAGE(offset))
+
+/* mach_absolute_time() as dyld of Mac OS X 10.7 does it */
+static u64 commpage_time(void)
+{
+	volatile u32 *generation = (u32 *)COMMPAGE(0x68);
+	volatile u64 *tsc_base = (u64 *)COMMPAGE(0x50), *ns_base = (u64 *)COMMPAGE(0x60);
+	volatile u32 *scale = (u32 *)COMMPAGE(0x58);
+	u32 start, low, high;
+	u64 tsc, ns;
+
+	do {
+		start = *generation;
+		asm volatile("lfence; rdtsc; lfence" : "=a" (low), "=d" (high));
+		tsc = ((u64)high << 32 | low) - *tsc_base;
+		ns = (tsc >> 32) * *scale + ((tsc & ~0U) * *scale >> 32) + *ns_base;
+	} while (!start || start != *generation);
+	return ns;
+}
+
+static void test_commpage_time(void)
+{
+	u64 (*mach_absolute_time)(void) = ROUTINE(0x200, u64 (*)(void));
+	u64 start = mach_absolute_time(), before, now, after, last = 0;
+	u32 generation = *(volatile u32 *)COMMPAGE(0x68), error = 0, back = 0;
+
+	/* Long enough for many updates */
+	do {
+		before = mach_absolute_time();
+		now = commpage_time();
+		after = mach_absolute_time();
+		if (now < before && before - now > error)
+			error = before - now;
+		if (now > after && now - after > error)
+			error = now - after;
+		if (now < last && last - now > back)
+			back = last - now;
+		last = now;
+	} while (after - start < 200000000);
+	/* The time only moves at each tick when the TSC is not usable */
+	check("time from the TSC", error < 20000000, 1);
+	check("time never goes back", back < 1000, 1);
+	check("updates of the time", *(volatile u32 *)COMMPAGE(0x68) != generation, 1);
+}
+
+#ifdef __i386__
+/* Atomic operations take registers, and go through a pointer on i386 */
+static void test_commpage_atomic(void)
+{
+	u64 wide = 0x100000002ULL;
+	u32 word = 5, old;
+	u8 ok;
+
+	asm volatile("call *0xffff0080; sete %1" : "=a" (old), "=q" (ok)
+		     : "a" (5), "d" (9), "c" (&word) : "memory", "cc");
+	check("cas32", ok && word == 9, 1);
+	asm volatile("call *0xffff0080; sete %1" : "=a" (old), "=q" (ok)
+		     : "a" (5), "d" (1), "c" (&word) : "memory", "cc");
+	check("cas32 fails", !ok && old == 9 && word == 9, 1);
+	asm volatile("call *0xffff00c0; sete %0" : "=q" (ok)
+		     : "A" (0x100000002ULL), "b" (3), "c" (4), "S" (&wide)
+		     : "memory", "cc");
+	check("cas64", ok && wide == 0x400000003ULL, 1);
+	asm volatile("call *0xffff01a0" : "=a" (old)
+		     : "a" (-4), "d" (&word) : "memory", "cc");
+	check("add32", old == 9 && word == 5, 1);
+	asm volatile("call *0xffff05e0; setc %0" : "=q" (ok)
+		     : "a" (1), "d" (&word) : "memory", "cc");
+	check("bts", !ok && word == 7, 1);
+	asm volatile("call *0xffff05f0; setc %0" : "=q" (ok)
+		     : "a" (0), "d" (&word) : "memory", "cc");
+	check("btc", ok && word == 6, 1);
+}
+#else
+static void test_commpage_atomic(void)
+{
+	u64 wide = 0x100000002ULL, amount = 1ULL << 40, rax;
+	u32 word = 5, old, count = -4;
+	u8 ok;
+
+	asm volatile("call *%4; sete %1" : "=&a" (old), "=q" (ok)
+		     : "D" (5), "S" (9), "c" (COMMPAGE(0x80)), "d" (&word) : "memory", "cc");
+	check("cas32", ok && word == 9, 1);
+	asm volatile("call *%4; sete %1" : "=&a" (old), "=q" (ok)
+		     : "D" (5), "S" (1), "c" (COMMPAGE(0x80)), "d" (&word) : "memory", "cc");
+	check("cas32 fails", !ok && old == 9 && word == 9, 1);
+	asm volatile("call *%4; sete %1" : "=&a" (rax), "=q" (ok)
+		     : "D" (wide), "S" (0x400000003ULL), "c" (COMMPAGE(0xc0)), "d" (&wide)
+		     : "memory", "cc");
+	check("cas64", ok && wide == 0x400000003ULL, 1);
+	/* Libc has the amount in EAX too, and returns the sum of both */
+	asm volatile("call *%3" : "+D" (count), "=a" (old)
+		     : "S" (&word), "c" (COMMPAGE(0x1a0)), "1" (-4) : "memory", "cc");
+	check("add32", count + old == 5 && word == 5, 1);
+	asm volatile("call *%3" : "+D" (amount), "=a" (rax)
+		     : "S" (&wide), "c" (COMMPAGE(0x1c0)), "1" (amount) : "memory", "cc");
+	check("add64", amount + rax == wide && wide == 0x10400000003ULL, 1);
+	asm volatile("call *%1; setc %0" : "=q" (ok)
+		     : "c" (COMMPAGE(0x5e0)), "D" (1), "S" (&word) : "memory", "cc");
+	check("bts", !ok && word == 7, 1);
+	asm volatile("call *%1; setc %0" : "=q" (ok)
+		     : "c" (COMMPAGE(0x5f0)), "D" (0), "S" (&word) : "memory", "cc");
+	check("btc", ok && word == 6, 1);
+}
+#endif
+
+/* Everything that libSystem calls there */
+static void test_commpage(void)
+{
+	static char src[70], dst[70], want[70];
+	u32 caps = *(u32 *)COMMPAGE(0x20);
+	u32 word, pattern[4] = { 1, 2, 3, 4 };
+	u64 before, after;
+
+	check("signature", same((char *)COMMPAGE(0), COMMPAGE_SIGNATURE), 1);
+	check("version", *(u16 *)COMMPAGE(0x1e), 11);
+	check("SSE2", caps & 4, 4);
+	check("processors", caps >> 16 & 0xff, 1);
+	check("active processors", *(u8 *)COMMPAGE(0x34), 1);
+	check("memory", *(u64 *)COMMPAGE(0x38) >> 20 > 200, 1);
+	check("line", *(u16 *)COMMPAGE(0x26) >= 32, 1);
+
+	test_commpage_atomic();
+	ROUTINE(0x180, void (*)(void))();
+
+	word = 0;
+	check("spin try", ROUTINE(0x220, int (*)(u32 *))(&word), 1);
+	check("spin locked", ROUTINE(0x220, int (*)(u32 *))(&word), 0);
+	ROUTINE(0x2a0, void (*)(u32 *))(&word);
+	check("spin unlock", word, 0);
+	ROUTINE(0x260, void (*)(u32 *))(&word);
+	check("spin lock", word, ~0U);
+
+	check("cpu number", ROUTINE(0x1e0, int (*)(void))(), 0);
+	before = ROUTINE(0x200, u64 (*)(void))();
+	after = ROUTINE(0x1700, u64 (*)(void))();
+	check("time", before && after >= before && after - before < 1000000000, 1);
+	check("gettimeofday", ROUTINE(0x2e0, int (*)(void *))(src) != 0, 1);
+
+	/* Every way to overlap, against a plain copy */
+	for (int from = 0; from < 20; from += 3) {
+		for (int to = 0; to < 20; to++) {
+			for (int n = 0; n < 45; n += 1 + n / 8) {
+				int bad = 0;
+
+				for (int i = 0; i < 70; i++)
+					src[i] = want[i] = i + 1;
+				for (int i = 0; i < n; i++)
+					want[to + i] = from + i + 1;
+				if (ROUTINE(0x7a0, void *(*)(void *, void *, long))
+				    (src + to, src + from, n) != src + to)
+					bad = 1;
+				for (int i = 0; i < 70; i++)
+					bad |= src[i] != want[i];
+				if (bad)
+					check("memmove", n, ~0U);
+			}
+		}
+	}
+	checks++;
+
+	ROUTINE(0x780, void (*)(const void *, void *, long))("abcdefg", dst, 8);
+	check("bcopy", same(dst, "abcdefg"), 1);
+	check("bzero", P(ROUTINE(0x600, void *(*)(void *, long))(dst + 1, 5)), P(dst + 1));
+	check("bzero", dst[0] == 'a' && !dst[1] && !dst[5] && dst[6] == 'g', 1);
+
+	for (int n = 0; n < 60; n += 7) {
+		int bad = 0;
+		void *di = src;
+		long dx = n, si, cx, ax;
+
+		for (int i = 0; i < 70; i++)
+			src[i] = 99;
+		asm volatile("movups %5, %%xmm0; call *%4"
+			     : "+D" (di), "+d" (dx), "=S" (si), "=c" (cx), "=a" (ax)
+			     : "m" (pattern), "4" (COMMPAGE(0x1000))
+			     : "memory", "cc");
+		for (int i = 0; i < 70; i++)
+			bad |= src[i] != (i < n ? ((char *)pattern)[i % 16] : 99);
+		check("memset pattern", bad, 0);
+	}
 }
 
 static void run(const char *name, long (*fn)(long nr, ...))
@@ -688,6 +1162,12 @@ static void run(const char *name, long (*fn)(long nr, ...))
 	test_mmap();
 	section("fcntl");
 	test_fcntl();
+	section("directories");
+	test_directories();
+	section("sysctl");
+	test_sysctl();
+	section("ioctl");
+	test_ioctl();
 	section("processes");
 	test_processes();
 	section("thread data");
@@ -702,6 +1182,11 @@ static void run(const char *name, long (*fn)(long nr, ...))
 	test_handlers();
 	section("time");
 	test_time();
+	section("limits");
+	test_limits();
+	section("common page");
+	test_commpage();
+	test_commpage_time();
 	if (failures == before) {
 		put("ok ");
 		put(name);

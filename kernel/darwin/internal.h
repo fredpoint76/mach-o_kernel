@@ -10,10 +10,14 @@
 
 #include <linux/build_bug.h>
 #include <linux/compiler.h>
+#include <linux/ktime.h>
+#include <linux/limits.h>
 #include <linux/signal_types.h>
+#include <linux/stddef.h>
 #include <linux/types.h>
 
 struct kstat;
+struct ktermios;
 struct rusage;
 
 #define DARWIN_MAX_ARGS		6
@@ -42,15 +46,34 @@ struct darwin_sysent {
 
 const struct darwin_sysent *darwin_sysent_lookup(unsigned int nr);
 long darwin_mach_trap(unsigned int nr, struct pt_regs *regs);
+int darwin_mach_semwait(u32 wait, u32 signal, const ktime_t *timeout);
 
 /* Provided by the architecture */
 s64 darwin_linux_syscall(bool abi32, unsigned int nr, const u64 *args);
 s64 darwin_arch_fork(void);
+int darwin_arch_setup_mm(void);
 s64 darwin_sys_sigreturn(struct darwin_call *call);
 
 /* Results of Mach traps and machine dependent calls */
+#define KERN_SUCCESS		0
 #define KERN_INVALID_ADDRESS	1
 #define KERN_INVALID_ARGUMENT	4
+#define KERN_ABORTED		14
+#define KERN_OPERATION_TIMED_OUT 49
+
+/* sysctl.c, ioctl.c and files.c */
+s64 darwin_sysctl(struct darwin_call *call);
+s64 darwin_ioctl(struct darwin_call *call);
+s64 darwin_getdirentries(struct darwin_call *call);
+s64 darwin_getdirentries64(struct darwin_call *call);
+s64 darwin_statfs(struct darwin_call *call);
+s64 darwin_fstatfs(struct darwin_call *call);
+s64 darwin_statfs64(struct darwin_call *call);
+s64 darwin_fstatfs64(struct darwin_call *call);
+s64 darwin_mkfifo(struct darwin_call *call);
+s64 darwin_utimes(struct darwin_call *call);
+s64 darwin_futimes(struct darwin_call *call);
+int darwin_get_path(int fd, u64 uaddr);
 
 /* Error numbers */
 #define DARWIN_EAGAIN		35
@@ -101,9 +124,13 @@ s64 darwin_sys_sigreturn(struct darwin_call *call);
 #define DARWIN_F_GETLK		7
 #define DARWIN_F_SETLK		8
 #define DARWIN_F_SETLKW		9
+#define DARWIN_F_RDADVISE	44
 #define DARWIN_F_RDAHEAD	45
 #define DARWIN_F_NOCACHE	48
+#define DARWIN_F_GETPATH	50
 #define DARWIN_F_FULLFSYNC	51
+#define DARWIN_F_ADDSIGS	59
+#define DARWIN_F_ADDFILESIGS	61
 #define DARWIN_F_DUPFD_CLOEXEC	67
 
 #define DARWIN_F_RDLCK		1
@@ -118,6 +145,32 @@ s64 darwin_sys_sigreturn(struct darwin_call *call);
 #define DARWIN_WNOHANG		0x01
 #define DARWIN_WUNTRACED	0x02
 #define DARWIN_WCONTINUED	0x10
+
+/* madvise(). DONTNEED does not lose the contents, unlike the Linux one. */
+#define DARWIN_MADV_NORMAL	0
+#define DARWIN_MADV_WILLNEED	3
+#define DARWIN_MADV_DONTNEED	4
+#define DARWIN_MADV_FREE	5
+#define DARWIN_MADV_FREE_REUSABLE	7
+#define DARWIN_MADV_FREE_REUSE	8
+#define DARWIN_MADV_CAN_REUSE	9
+
+/* getrlimit(). The numbers before RLIMIT_AS are the Linux ones. */
+#define DARWIN_RLIMIT_AS	5
+#define DARWIN_RLIMIT_MEMLOCK	6
+#define DARWIN_RLIMIT_NPROC	7
+#define DARWIN_RLIMIT_NOFILE	8
+#define DARWIN_RLIMIT_POSIX_FLAG	0x1000
+#define DARWIN_RLIM_INFINITY	S64_MAX
+
+/* Flags of statfs() */
+#define DARWIN_MNT_RDONLY	0x00000001
+#define DARWIN_MNT_NOEXEC	0x00000004
+#define DARWIN_MNT_NOSUID	0x00000008
+#define DARWIN_MNT_NODEV	0x00000010
+#define DARWIN_MNT_LOCAL	0x00001000
+#define DARWIN_MNT_ROOTFS	0x00004000
+#define DARWIN_MNT_NOATIME	0x10000000
 
 /* Signals */
 #define DARWIN_SIGEMT		7
@@ -264,6 +317,101 @@ struct darwin_rusage64 {
 	s64	ru_long[14];
 };
 
+#define DARWIN_NCCS		20
+#define DARWIN_VDISABLE		0xff
+
+struct darwin_termios32 {
+	u32	c_iflag;
+	u32	c_oflag;
+	u32	c_cflag;
+	u32	c_lflag;
+	u8	c_cc[DARWIN_NCCS];
+	u32	c_ispeed;
+	u32	c_ospeed;
+};
+static_assert(sizeof(struct darwin_termios32) == 44);
+
+struct darwin_termios64 {
+	u64	c_iflag;
+	u64	c_oflag;
+	u64	c_cflag;
+	u64	c_lflag;
+	u8	c_cc[DARWIN_NCCS];
+	u32	pad;
+	u64	c_ispeed;
+	u64	c_ospeed;
+};
+static_assert(sizeof(struct darwin_termios64) == 72);
+
+/* The header of directory entries, with 32-bit then 64-bit inode numbers */
+struct darwin_dirent32 {
+	u32	d_ino;
+	u16	d_reclen;
+	u8	d_type;
+	u8	d_namlen;
+	char	d_name[];
+};
+static_assert(offsetof(struct darwin_dirent32, d_name) == 8);
+
+struct darwin_dirent64 {
+	u64	d_ino;
+	u64	d_seekoff;
+	u16	d_reclen;
+	u16	d_namlen;
+	u8	d_type;
+	char	d_name[];
+};
+static_assert(offsetof(struct darwin_dirent64, d_name) == 21);
+
+/* statfs(). The layout with 64-bit inode numbers is the same for both ABIs. */
+struct darwin_statfs64 {
+	u32	f_bsize;
+	s32	f_iosize;
+	u64	f_blocks;
+	u64	f_bfree;
+	u64	f_bavail;
+	u64	f_files;
+	u64	f_ffree;
+	s32	f_fsid[2];
+	u32	f_owner;
+	u32	f_type;
+	u32	f_flags;
+	u32	f_fssubtype;
+	char	f_fstypename[16];
+	char	f_mntonname[1024];
+	char	f_mntfromname[1024];
+	u32	f_reserved[8];
+};
+static_assert(sizeof(struct darwin_statfs64) == 2168);
+
+#define DARWIN_STATFS(slong) {			\
+	s16	f_otype;			\
+	s16	f_oflags;			\
+	slong	f_bsize __aligned(sizeof(slong)); \
+	slong	f_iosize;			\
+	slong	f_blocks;			\
+	slong	f_bfree;			\
+	slong	f_bavail;			\
+	slong	f_files;			\
+	slong	f_ffree;			\
+	s32	f_fsid[2];			\
+	u32	f_owner;			\
+	s16	f_reserved1;			\
+	s16	f_type;				\
+	slong	f_flags;			\
+	slong	f_reserved2[2];			\
+	char	f_fstypename[15];		\
+	char	f_mntonname[90];		\
+	char	f_mntfromname[90];		\
+	char	f_reserved3;			\
+	slong	f_reserved4[4] __aligned(sizeof(slong)); \
+}
+
+struct darwin_statfs_i386 DARWIN_STATFS(s32);
+struct darwin_statfs_x86_64 DARWIN_STATFS(s64);
+static_assert(sizeof(struct darwin_statfs_i386) == 272);
+static_assert(sizeof(struct darwin_statfs_x86_64) == 336);
+
 /* sigaction(): what is passed in has a trampoline, what is returned has not */
 struct darwin_sigaction_in32 {
 	u32	handler;
@@ -339,6 +487,10 @@ size_t darwin_fill_siginfo(union darwin_siginfo *out,
 			   const struct kernel_siginfo *info, bool abi32,
 			   unsigned long sp, unsigned long ip);
 u32 darwin_dev(dev_t dev);
+void linux_to_darwin_termios(struct darwin_termios64 *out,
+			     const struct ktermios *in);
+void darwin_to_linux_termios(struct ktermios *out,
+			     const struct darwin_termios64 *in);
 size_t darwin_fill_stat(union darwin_stat_buf *buf, const struct kstat *stat,
 			bool abi32, bool ino64);
 

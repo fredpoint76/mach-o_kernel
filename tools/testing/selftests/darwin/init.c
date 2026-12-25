@@ -5,7 +5,9 @@
 #include <fcntl.h>
 #include <linux/seccomp.h>
 #include <stdio.h>
+#include <string.h>
 #include <sys/mount.h>
+#include <sys/personality.h>
 #include <sys/prctl.h>
 #include <sys/reboot.h>
 #include <sys/stat.h>
@@ -25,6 +27,9 @@ static void run(char *path)
 	fflush(stdout);
 	pid = fork();
 	if (!pid) {
+		/* As on Darwin, the stack ends at 3 GB: keep it off the common page */
+		if (!strcmp(path, "/abi32"))
+			personality(ADDR_LIMIT_3GB);
 		execve(path, argv, envp);
 		_exit(127);
 	}
