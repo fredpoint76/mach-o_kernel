@@ -441,7 +441,8 @@ static void test_mach(void)
 		do_exit(0);
 	}
 	OK("wait4", pid, 7, (long)pid, P(&status), 0L, 0L);
-	check("page is read-only", status & 0x7f, 11);
+	/* SIGBUS, SIGSEGV is for unmapped addresses */
+	check("page is read-only", status & 0x7f, 10);
 	OK("munmap", 0, 73, page, 4096L);
 }
 #endif
@@ -475,10 +476,187 @@ static void test_signals(void)
 	OK("wait4", pid, 7, CARG(pid), P(&status), 0L, 0L);
 	check("SIGUSR1 ignored", status, 3 << 8);
 	act.handler = 0x1000;
-	FAIL("sigaction with a handler", 78, 46, 30L, P(&act), 0L);
-	/* The next variant runs in the same process */
-	act.handler = 0;
 	OK("sigaction SIG_DFL", 0, 46, 30L, P(&act), 0L);
+}
+
+/* As in libSystem: the kernel calls this, with the handler as an argument */
+static volatile long sig_style, sig_count, sig_number, sig_stack;
+static struct { int signo, err, code, pid; u32 uid; int status; unsigned long addr; } sig_info;
+
+typedef void handler_t(int sig, void *info, long *uctx);
+
+static void sigtramp(handler_t *handler, int style, int sig, void *info, long *uctx)
+{
+	sig_style = style;
+	handler(sig, info, uctx);
+	SYS(184, P(uctx), (long)style);
+	do_exit(99);
+}
+
+static void handler(int sig, void *info, long *uctx)
+{
+	long local;
+
+	sig_count++;
+	sig_number = sig;
+	sig_stack = P(&local);
+	__builtin_memcpy(&sig_info, info, sizeof(sig_info));
+	asm volatile("pxor %%xmm3, %%xmm3" : : : "memory");
+}
+
+/* Skips the three byte instruction that has faulted */
+static void fault_handler(int sig, void *info, long *uctx)
+{
+#ifdef __i386__
+	int *mctx = (int *)uctx[7];
+
+	mctx[13] += 3;
+#else
+	long *mctx = (long *)uctx[6];
+
+	mctx[18] += 3;
+#endif
+	handler(sig, info, uctx);
+}
+
+static long set_handler(int sig, handler_t *fn, u32 mask, int flags)
+{
+	struct { handler_t *fn; void *tramp; u32 mask; int flags; } act = {
+		fn, sigtramp, mask, flags
+	};
+
+	return SYS(46, (long)sig, P(&act), 0L);
+}
+
+static void delay(void)
+{
+#ifdef __i386__
+	struct { int sec, usec; } a, b;
+#else
+	struct { s64 sec; int usec, pad; } a, b;
+#endif
+	SYS(116, P(&a), 0L);
+	do {
+		SYS(116, P(&b), 0L);
+	} while ((b.sec - a.sec) * 1000000 + b.usec - a.usec < 100000);
+}
+
+static void store(long addr)
+{
+	asm volatile("movb $1, (%0)" : : "a" (addr) : "memory");
+}
+
+static void test_handlers(void)
+{
+	static char stack[16384];
+	struct { long sp, size; int flags; } ss = { P(stack), sizeof(stack), 0 }, oss;
+	struct { handler_t *fn; u32 mask; int flags; } oact;
+	int pid, self = SYS(20), status, fds[2], xmm;
+	long r, page;
+	u32 mask;
+	char c;
+
+	/* The arguments, the mask during the handler and afterwards, SSE */
+	check("sigaction", set_handler(30, handler, 1 << 14, 0x42), 0);
+	OK("sigaction, get", 0, 46, 30L, 0L, P(&oact));
+	check("handler", P(oact.fn), P(handler));
+	check("handler mask", oact.mask, 1 << 14);
+	check("handler flags", oact.flags, 0x42);
+	sig_count = 0;
+	asm volatile("movd %0, %%xmm3" : : "r" (0x1234567));
+	r = SYS(37, (long)self, 30L);
+	asm volatile("movd %%xmm3, %0" : "=r" (xmm));
+	check("kill, with a handler", r | trap_cf, 0);
+	check("handler called", sig_count, 1);
+	check("handler signal", sig_number, 30);
+	check("handler style", sig_style, 30);
+	check("siginfo signal", sig_info.signo, 30);
+	check("siginfo code", sig_info.code, 0x10001);
+	check("siginfo pid", sig_info.pid, self);
+	check("SSE register", xmm, 0x1234567);
+	OK("sigprocmask, get", 0, 48, 1L, 0L, P(&mask));
+	check("mask after the handler", mask, 0);
+
+	/* Without siginfo */
+	set_handler(30, handler, 0, 0);
+	SYS(37, (long)self, 30L);
+	check("traditional style", sig_style, 1);
+
+	/* Faults, where the handler changes the context */
+	page = SYS(197, 0L, 4096L, 1L, 0x1002L, -1L, Q(0));
+	set_handler(10, fault_handler, 0, 0x40);
+	set_handler(11, fault_handler, 0, 0x40);
+	store(page + 5);
+	check("read-only page: SIGBUS", sig_number, 10);
+	check("fault address", sig_info.addr, (unsigned long)page + 5);
+	OK("munmap", 0, 73, page, 4096L);
+	store(page + 6);
+	check("unmapped page: SIGSEGV", sig_number, 11);
+	check("fault code", sig_info.code, 1);
+	check("fault address", sig_info.addr, (unsigned long)page + 6);
+	set_handler(10, 0, 0, 0);
+	set_handler(11, 0, 0, 0);
+
+	/* Alternate stack */
+	OK("sigaltstack", 0, 53, P(&ss), P(&oss));
+	check("no alternate stack before", oss.flags, 4);
+	set_handler(30, handler, 0, 1);
+	SYS(37, (long)self, 30L);
+	check("on the alternate stack", sig_stack >= P(stack) &&
+	      sig_stack < P(stack) + (long)sizeof(stack), 1);
+	set_handler(30, handler, 0, 0);
+	SYS(37, (long)self, 30L);
+	check("on the normal stack", sig_stack >= P(stack) &&
+	      sig_stack < P(stack) + (long)sizeof(stack), 0);
+	ss.size = 100;
+	FAIL("sigaltstack, too small", 12, 53, P(&ss), 0L);
+	ss.flags = 4;
+	OK("sigaltstack, disable", 0, 53, P(&ss), P(&oss));
+	check("alternate stack", oss.sp, P(stack));
+
+	/* A system call is interrupted, or restarted */
+	r = SYS(42);
+	fds[0] = r;
+	fds[1] = trap_rval2;
+	for (int restart = 0; restart < 2; restart++) {
+		set_handler(30, handler, 0, restart ? 2 : 0);
+		sig_count = 0;
+		pid = do_fork();
+		if (!pid) {
+			delay();
+			SYS(37, (long)self, 30L);
+			delay();
+			SYS(4, (long)fds[1], P("x"), 1L);
+			do_exit(0);
+		}
+		if (!restart)
+			FAIL("read interrupted", 4, 3, (long)fds[0], P(&c), 1L);
+		OK(restart ? "read restarted" : "read again", 1, 3, (long)fds[0], P(&c), 1L);
+		check("handler called once", sig_count, 1);
+		OK("wait4", pid, 7, (long)pid, P(&status), 0L, 0L);
+	}
+	SYS(6, (long)fds[0]);
+	SYS(6, (long)fds[1]);
+
+	/* Blocked, then let in by sigsuspend() */
+	mask = 1 << 29;
+	OK("sigprocmask", 0, 48, 1L, P(&mask), 0L);
+	sig_count = 0;
+	SYS(37, (long)self, 30L);
+	check("blocked", sig_count, 0);
+	mask = 0;
+	OK("sigpending", 0, 52, P(&mask));
+	check("pending", mask, 1 << 29);
+	FAIL("sigsuspend", 4, 111, 0L);
+	check("handler called by sigsuspend", sig_count, 1);
+	mask = 0;
+	OK("sigprocmask", 0, 48, 3L, P(&mask), P(&mask));
+	check("mask after sigsuspend", mask, 1 << 29);
+
+	/* A handler can be left by longjmp(), which says so */
+	OK("sigreturn, stack only", 0, 184, 0L, 0x80000000L);
+	FAIL("sigreturn, bad address", 14, 184, 1L, 1L);
+	set_handler(30, 0, 0, 0);
 }
 
 static void test_time(void)
@@ -520,6 +698,8 @@ static void run(const char *name, long (*fn)(long nr, ...))
 #endif
 	section("signals");
 	test_signals();
+	section("signal handlers");
+	test_handlers();
 	section("time");
 	test_time();
 	if (failures == before) {

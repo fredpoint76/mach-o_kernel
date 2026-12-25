@@ -7,40 +7,46 @@
 	.section .note.GNU-stack, "", @progbits
 	.text
 #ifdef __i386__
-	/* The arguments must follow one slot: use the one holding nr */
+	/*
+	 * The arguments must follow one slot: use the one holding nr. It gets the
+	 * return address, as a signal overwrites what is below the stack pointer.
+	 */
+	.macro ENTER_TRAP
+	movl	4(%esp), %eax
+	popl	(%esp)
+	.endm
+	.macro LEAVE_TRAP
+	pushl	(%esp)
+	.endm
+
 	.globl trap_int80
 trap_int80:
-	movl	4(%esp), %eax
-	leal	4(%esp), %esp
+	ENTER_TRAP
 	stc
 	int	$0x80
-	leal	-4(%esp), %esp
+	LEAVE_TRAP
 	jmp	done
 
 	.globl trap_int81
 trap_int81:
-	movl	4(%esp), %eax
-	leal	4(%esp), %esp
+	ENTER_TRAP
 	int	$0x81
-	leal	-4(%esp), %esp
+	LEAVE_TRAP
 	ret
 
 	.globl trap_int82
 trap_int82:
-	movl	4(%esp), %eax
-	leal	4(%esp), %esp
+	ENTER_TRAP
 	int	$0x82
-	leal	-4(%esp), %esp
+	LEAVE_TRAP
 	ret
 
 	.globl trap_sysenter
 trap_sysenter:
-	movl	4(%esp), %eax
-	/* CALL overwrites the return address, which is just below the slot */
-	popl	saved_ret
+	ENTER_TRAP
 	stc
 	call	sysenter_trap
-	pushl	saved_ret
+	LEAVE_TRAP
 	jmp	done
 
 sysenter_trap:
@@ -83,8 +89,6 @@ _start:
 	.bss
 	.globl trap_cf
 trap_cf:
-	.long	0
-saved_ret:
 	.long	0
 	.globl trap_rval2
 	.balign 8
