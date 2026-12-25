@@ -3,6 +3,7 @@
 #define _LINUX_DARWIN_H
 
 #include <linux/errno.h>
+#include <linux/ktime.h>
 #include <linux/sched.h>
 #include <linux/types.h>
 
@@ -33,6 +34,13 @@ struct darwin_mach_ops {
 	 * which case there is no further call for this process.
 	 */
 	void (*release)(void);
+	/*
+	 * Wait on a semaphore of the current process, given by its port name,
+	 * for the BSD calls that do it. Unless @signal is 0, that semaphore is
+	 * signalled once the wait has begun. @timeout is relative, or NULL.
+	 * Returns a kern_return_t.
+	 */
+	int (*semwait)(u32 wait, u32 signal, const ktime_t *timeout);
 };
 
 #ifdef CONFIG_DARWIN_SYSCALLS

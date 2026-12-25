@@ -188,11 +188,25 @@ static void mach_release(void)
 	mach_unlock();
 }
 
+/* The 32-bit names are all it takes: this works for 64-bit programs too */
+static int mach_semwait(u32 wait, u32 signal, const ktime_t *timeout)
+{
+	struct mach_space *space;
+
+	mach_lock();
+	space = mach_space_current();
+	mach_unlock();
+	if (!space)
+		return KERN_RESOURCE_SHORTAGE;
+	return mach_semaphore_wait(space, wait, signal ? &signal : NULL, timeout);
+}
+
 static const struct darwin_mach_ops mach_ops = {
 	.owner		= THIS_MODULE,
 	.trap		= mach_trap,
 	.fork		= mach_fork,
 	.release	= mach_release,
+	.semwait	= mach_semwait,
 };
 
 static int __init mach_init(void)

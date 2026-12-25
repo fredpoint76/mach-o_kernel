@@ -45,6 +45,7 @@ struct darwin_sysent {
 
 const struct darwin_sysent *darwin_sysent_lookup(unsigned int nr);
 long darwin_mach_trap(unsigned int nr, struct pt_regs *regs);
+int darwin_mach_semwait(u32 wait, u32 signal, const ktime_t *timeout);
 
 /* Provided by the architecture */
 s64 darwin_linux_syscall(bool abi32, unsigned int nr, const u64 *args);

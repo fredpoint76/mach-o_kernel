@@ -1012,6 +1012,19 @@ long darwin_mach_trap(unsigned int nr, struct pt_regs *regs)
 	return ret;
 }
 
+int darwin_mach_semwait(u32 wait, u32 signal, const ktime_t *timeout)
+{
+	const struct darwin_mach_ops *ops = mach_ops_get();
+	int ret = KERN_INVALID_ARGUMENT;
+
+	if (!ops)
+		return ret;
+	if (ops->semwait)
+		ret = ops->semwait(wait, signal, timeout);
+	module_put(ops->owner);
+	return ret;
+}
+
 void __darwin_fork(struct task_struct *child)
 {
 	const struct darwin_mach_ops *ops = mach_ops_get();
