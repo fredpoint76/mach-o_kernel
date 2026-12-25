@@ -16,7 +16,7 @@ config DARWIN_MACH
 	tristate "Mach traps for Darwin processes"
 	depends on DARWIN_SYSCALLS && IA32_EMULATION
 	help
-	  Ports, messages, semaphores and the requests to the kernel that the
+	  Ports, messages, semaphores, timers and the requests that the
 	  libraries of Mac OS X 10.4 to 10.7 depend on. 32-bit and 64-bit
 	  Intel programs can use them.
 

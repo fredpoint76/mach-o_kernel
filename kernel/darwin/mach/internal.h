@@ -17,6 +17,7 @@
 
 #include "abi.h"
 
+struct mach_timer;
 struct pid;
 struct signal_struct;
 
@@ -69,6 +70,7 @@ struct mach_port {
 			u64			context;
 			wait_queue_head_t	senders;
 			struct list_head	sets;		/* struct mach_member */
+			struct mach_timer	*timer;
 		};
 		/* The first member is the next to be received from */
 		struct list_head	members;		/* struct mach_member */
@@ -260,6 +262,16 @@ int mach_vm_allocate(u64 *address, u64 size, u32 flags);
 int mach_vm_deallocate(u64 address, u64 size);
 int mach_vm_protect(u64 address, u64 size, u32 prot);
 int mach_vm_map(u64 *address, u64 size, u64 mask, u32 flags, u32 prot, u32 inherit);
+
+/* timer.c */
+int __init mach_timer_init(void);
+void mach_timer_exit(void);
+void mach_timer_stop(struct mach_timer *timer);	/* Lock held */
+u32 mach_timer_create(struct mach_space *space);
+int mach_timer_destroy(struct mach_space *space, u32 name);
+int mach_timer_arm(struct mach_space *space, u32 name, u64 deadline);
+int mach_timer_cancel(struct mach_space *space, u32 name, u64 __user *result);
+int mach_wait_until(u64 deadline);
 
 /* semaphore.c */
 void mach_semaphore_init(struct mach_port *port, int count);

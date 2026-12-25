@@ -29,7 +29,7 @@ make -s -C "$build" M="$tmp/module" KBUILD_MODPOST_WARN=1 modules >"$tmp/log" 2>
 cp "$tmp/module/darwin_enable.ko" "$build/kernel/darwin/mach/mach.ko" "$tmp/root"
 
 (cd "$tmp/root" && find . | cpio -o -H newc --quiet | gzip -1) >"$tmp/initrd"
-timeout "${TIMEOUT:-120}" qemu-system-x86_64 -cpu "${CPU:-Haswell}" -smp 2 -m 1024 \
+timeout "${TIMEOUT:-180}" qemu-system-x86_64 -cpu "${CPU:-Haswell}" -smp 2 -m 1024 \
 	-nographic -no-reboot \
 	-kernel "$build/arch/x86/boot/bzImage" -initrd "$tmp/initrd" \
 	-append "console=ttyS0 rdinit=/init panic=-1" </dev/null 2>/dev/null |

@@ -30,7 +30,15 @@ enum {
 	TRAP_SEMAPHORE_WAIT_SIGNAL	= 37,
 	TRAP_SEMAPHORE_TIMEDWAIT	= 38,
 	TRAP_SEMAPHORE_TIMEDWAIT_SIGNAL	= 39,
+	TRAP_SWTCH_PRI			= 59,
+	TRAP_SWTCH			= 60,
+	TRAP_THREAD_SWITCH		= 61,
 	TRAP_MACH_TIMEBASE_INFO		= 89,
+	TRAP_MACH_WAIT_UNTIL		= 90,
+	TRAP_MK_TIMER_CREATE		= 91,
+	TRAP_MK_TIMER_DESTROY		= 92,
+	TRAP_MK_TIMER_ARM		= 93,
+	TRAP_MK_TIMER_CANCEL		= 94,
 };
 
 #define MAX_ARGS	8
@@ -44,7 +52,13 @@ static const u8 trap_nr_args[] = {
 	[TRAP_SEMAPHORE_WAIT_SIGNAL]		= 2,
 	[TRAP_SEMAPHORE_TIMEDWAIT]		= 3,
 	[TRAP_SEMAPHORE_TIMEDWAIT_SIGNAL]	= 4,
+	[TRAP_THREAD_SWITCH]			= 3,
 	[TRAP_MACH_TIMEBASE_INFO]		= 1,
+	/* A time takes two arguments in 32-bit programs */
+	[TRAP_MACH_WAIT_UNTIL]			= 2,
+	[TRAP_MK_TIMER_DESTROY]			= 1,
+	[TRAP_MK_TIMER_ARM]			= 3,
+	[TRAP_MK_TIMER_CANCEL]			= 2,
 };
 
 /* A name for one more right on a port that the kernel hands out */
@@ -92,6 +106,26 @@ static int timebase_info(void __user *to)
 	static const u32 info[2] = { 1, 1 };
 
 	return copy_to_user(to, info, sizeof(info)) ? KERN_FAILURE : KERN_SUCCESS;
+}
+
+static u64 time_arg(const unsigned long *arg)
+{
+	return mach_is_64bit() ? arg[0] : arg[0] | (u64)arg[1] << 32;
+}
+
+/* Let others run. The thread to switch to is only a hint, and is ignored. */
+static int thread_switch(u32 option, u32 ms)
+{
+	switch (option) {
+	case SWITCH_OPTION_WAIT:
+		schedule_timeout_interruptible(msecs_to_jiffies(ms));
+		return KERN_SUCCESS;
+	case SWITCH_OPTION_NONE:
+	case SWITCH_OPTION_DEPRESS:
+		yield();
+		return KERN_SUCCESS;
+	}
+	return KERN_INVALID_ARGUMENT;
 }
 
 /* Those on the stack follow a return address */
@@ -169,6 +203,22 @@ static long mach_trap(unsigned int nr, struct pt_regs *regs)
 		return timedwait(space, args[0], &signal, args[2], args[3]);
 	case TRAP_MACH_TIMEBASE_INFO:
 		return timebase_info((void __user *)args[0]);
+	case TRAP_SWTCH_PRI:
+	case TRAP_SWTCH:
+		yield();
+		return 0;
+	case TRAP_THREAD_SWITCH:
+		return thread_switch(args[1], args[2]);
+	case TRAP_MACH_WAIT_UNTIL:
+		return mach_wait_until(time_arg(args));
+	case TRAP_MK_TIMER_CREATE:
+		return mach_timer_create(space);
+	case TRAP_MK_TIMER_DESTROY:
+		return mach_timer_destroy(space, args[0]);
+	case TRAP_MK_TIMER_ARM:
+		return mach_timer_arm(space, args[0], time_arg(&args[1]));
+	case TRAP_MK_TIMER_CANCEL:
+		return mach_timer_cancel(space, args[0], (void __user *)args[1]);
 	}
 
 	pr_info_ratelimited("%s[%d]: trap %u is not implemented\n",
@@ -234,13 +284,22 @@ static const struct darwin_mach_ops mach_ops = {
 
 static int __init mach_init(void)
 {
-	int ret = mach_port_init();
+	int ret = mach_timer_init();
 
 	if (ret)
 		return ret;
+	ret = mach_port_init();
+	if (ret)
+		goto exit_timer;
 	ret = darwin_mach_register(&mach_ops);
 	if (ret)
-		mach_port_exit();
+		goto exit_port;
+	return 0;
+
+exit_port:
+	mach_port_exit();
+exit_timer:
+	mach_timer_exit();
 	return ret;
 }
 module_init(mach_init);
@@ -250,6 +309,7 @@ static void __exit mach_exit(void)
 	/* No callback is in progress: each holds a reference on the module */
 	darwin_mach_unregister(&mach_ops);
 	mach_port_exit();
+	mach_timer_exit();
 }
 module_exit(mach_exit);
 

@@ -116,6 +116,8 @@ void mach_port_put(struct mach_port *port)
 		WARN_ON_ONCE(!list_empty(&port->messages));
 	if (port->kind == MACH_PORT_THREAD)
 		put_pid(port->thread);
+	if (port->kind == MACH_PORT_QUEUE)
+		kfree(port->timer);
 	kfree(port);
 }
 
@@ -147,6 +149,8 @@ static void port_kill(struct mach_port *port)
 	if (port->kind == MACH_PORT_QUEUE) {
 		port->transit = NULL;
 		leave_sets(port);
+		if (port->timer)
+			mach_timer_stop(port->timer);
 		port->nr_messages = 0;
 		list_splice_tail_init(&port->messages, &dropped);
 		wake_up_all(&port->receivers);

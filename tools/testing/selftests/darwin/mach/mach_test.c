@@ -236,6 +236,7 @@ static u32 send_simple(u32 port, u32 disposition, u32 id, u32 option, u32 timeou
 }
 
 static struct msg in;
+static u32 task_clock;
 
 static u32 receive(u32 port, u32 option, u32 size, u32 timeout)
 {
@@ -828,6 +829,107 @@ static void test_port_sets(void)
 	RPC(task, 3205, b);
 }
 
+/* What mach_absolute_time() gives */
+static unsigned long long now(void)
+{
+	RPC(task_clock, 1000);
+	return RESULT(0) * 1000000000ULL + RESULT(1);
+}
+
+#ifdef __i386__
+#define TIME_ARG(x)	(long)(x), (long)((x) >> 32)
+#else
+#define TIME_ARG(x)	(long)(x)
+#endif
+
+static void test_timers(void)
+{
+	u32 timer, set, port, clock_right, i;
+	unsigned long long start, when, armed;
+
+	check("clock", RPC(MACH(29), 206, 0), 0);
+	clock_right = RESULT_PORT;
+	task_clock = clock_right;
+
+	timer = MACH(91);
+	check("timer type", port_type(timer), TYPE(RECEIVE));
+	RPC(task, 3204, PORT_SET);
+	set = RESULT(0);
+	insert_member(timer, set);
+	for (i = 0; i < 2; i++) {
+		start = now();
+		when = start + 30000000;
+		check("arm", MACH(93, (long)timer, TIME_ARG(when)), 0);
+		check("timer message", receive(i ? timer : set, RCV_TIMEOUT, sizeof(in), 5000), 0);
+		check("not too early", now() >= when, 1);
+		check("timer message name", in.local, timer);
+		check("timer message bits", in.bits, MOVE_SEND << 8);
+		check("timer message size", in.size, 48);
+		check("timer message id", in.id, 0);
+		check("timer message data", in.body[0] | in.body[5], 0);
+	}
+	check("no other message", receive(set, RCV_TIMEOUT, sizeof(in), 50), 0x10004003);
+
+	/* In the past, and twice without receiving */
+	MACH(93, (long)timer, TIME_ARG(start));
+	msleep(20);
+	MACH(93, (long)timer, TIME_ARG(start));
+	msleep(20);
+	check("late timer", receive(set, RCV_TIMEOUT, sizeof(in), 0), 0);
+	check("only one message", receive(set, RCV_TIMEOUT, sizeof(in), 0), 0x10004003);
+
+	/* Later replaces sooner */
+	MACH(93, (long)timer, TIME_ARG(now() + 20000000));
+	when = now() + 3600000000000ULL;
+	MACH(93, (long)timer, TIME_ARG(when));
+	check("put off", receive(set, RCV_TIMEOUT, sizeof(in), 60), 0x10004003);
+	armed = 1;
+	check("cancel", MACH(94, (long)timer, P(&armed)), 0);
+	check("cancelled time", armed == when, 1);
+	check("cancel again", MACH(94, (long)timer, P(&armed)), 0);
+	check("nothing to cancel", armed == 0, 1);
+	check("cancel, no result", MACH(94, (long)timer, 0L), 0);
+	check("cancel, bad address", MACH(94, (long)timer, 1L), 5);
+	when = ~0ULL;
+	check("arm for ever", MACH(93, (long)timer, TIME_ARG(when)), 0);
+	check("not yet", receive(set, RCV_TIMEOUT, sizeof(in), 10), 0x10004003);
+
+	port = new_port();
+	check("arm a port", MACH(93, (long)port, TIME_ARG(when)), 4);
+	check("cancel a port", MACH(94, (long)port, 0L), 4);
+	check("destroy a port", MACH(92, (long)port), 4);
+	check("destroy nothing", MACH(92, 0x7777L), 15);
+	check("arm a set", MACH(93, (long)set, TIME_ARG(when)), 17);
+	check("destroy timer", MACH(92, (long)timer), 0);
+	check("no more timer", RPC(task, 3201, timer), 15);
+	/* Races between the end of timers and their expiry; the last one stays */
+	for (i = 0; i < 300; i++) {
+		timer = MACH(91);
+		MACH(93, (long)timer, TIME_ARG(now() + 50000 + i * 300));
+		if (i % 2)
+			receive(timer, RCV_TIMEOUT, sizeof(in), 0);
+		if (i < 299)
+			check("destroy armed timer", MACH(92, (long)timer), 0);
+	}
+	when = now() + 3600000000000ULL;
+	MACH(93, (long)timer, TIME_ARG(when));
+
+	when = now() + 20000000;
+	check("wait_until", MACH(90, TIME_ARG(when)), 0);
+	check("waited", now() >= when, 1);
+	check("wait_until, past", MACH(90, TIME_ARG(start)), 0);
+	when = now() + 10000000;
+	check("thread_switch, wait", MACH(61, 0L, 2L, 20L), 0);
+	check("thread_switch waited", now() >= when, 1);
+	check("thread_switch", MACH(61, 0L, 0L, 0L), 0);
+	check("thread_switch, depress", MACH(61, 0L, 1L, 1L), 0);
+	check("thread_switch, bad option", MACH(61, 0L, 3L, 0L), 4);
+	check("swtch_pri", MACH(59, 0L), 0);
+	check("swtch", MACH(60), 0);
+	RPC(task, 3205, port);
+	RPC(task, 3205, set);
+}
+
 static void test_semaphores(void)
 {
 	u32 sem = new_semaphore(1), other = new_semaphore(0);
@@ -1213,6 +1315,7 @@ static void test_random(void)
 			for (j = 0; j < 10; j++)
 				words[j] = j < 6 ? new_port() : j;
 			words[4] = RPC(task, 3204, PORT_SET) ? 0 : RESULT(0);
+			words[5] = MACH(91);
 			words[10] = 0xffffffff;
 			words[11] = task;
 			words[12] = MACH(29);
@@ -1242,6 +1345,7 @@ static void test_random(void)
 			 rand(4) ? sizeof(msg) : 4 * rand(30), words[rand(6)], 0);
 		MACH(33 + rand(2), (long)words[rand(16)]);
 		MACH(38, (long)words[rand(16)], 0L, 0L);
+		MACH(92 + rand(3), (long)words[rand(16)], 0L, 0L);
 	}
 	do_exit(0);
 }
@@ -1263,6 +1367,7 @@ static void run(const char *name, long (*how)(long nr, ...))
 	test_overwrite();
 	test_host();
 	test_port_sets();
+	test_timers();
 	test_semaphores();
 	test_semwait();
 	test_thread();

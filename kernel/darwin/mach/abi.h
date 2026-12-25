@@ -187,6 +187,10 @@ struct mig_ndr_record {
 #define VM_INHERIT_COPY			1
 #define VM_INHERIT_NONE			2
 
+#define SWITCH_OPTION_NONE		0
+#define SWITCH_OPTION_DEPRESS		1
+#define SWITCH_OPTION_WAIT		2
+
 #define SYNC_POLICY_MAX			7
 
 #define HOST_BASIC_INFO			1
