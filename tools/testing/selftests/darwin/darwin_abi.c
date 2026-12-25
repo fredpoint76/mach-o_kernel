@@ -1602,8 +1602,110 @@ static void cond_wake(struct cond *c, int all)
 		cond_done(c, ret);
 }
 
+/*
+ * Read-write locks: S (granted) counts one more once a thread has had to wait.
+ * L has the flags 1 (ask the kernel), 2 (a writer has it), 4 (writers wait), 0x40
+ * (free) and 0x80 (has been free, and nobody has had to wait since).
+ */
+struct rwlock {
+	union {
+		struct { u32 asked, granted; };
+		u64 both;
+	} __attribute__((aligned(8)));
+	u32 used;
+};
+
+#define RWLOCK_FREE	((struct rwlock) { .asked = 0xc0, .granted = 1 })
+
+/* The first thread that returns updates the lock for all */
+static void rw_return(struct rwlock *l, u32 value)
+{
+	struct rwlock old, new;
+	u32 flags, saved;
+
+	do {
+		old.both = l->both;
+		new = old;
+		if (value & 0x40)
+			new.granted = (old.granted + SEQ(value)) & ~0x1cU;
+		else if (old.granted & 2)
+			new.granted = SEQ(old.granted) + SEQ(value);
+		else
+			return;
+		saved = old.granted & 0x1c;
+		flags = ((old.asked | value) & 0xff) & ~0x40;
+		if (!(value & 1) && !(old.asked & 4))
+			flags &= ~1;
+		if ((saved & 4) && !(flags & 6))
+			flags |= 5;
+		new.asked = SEQ(old.asked) | flags;
+	} while (!CAS(&l->both, old.both, new.both));
+}
+
+static void rw_lock(struct rwlock *l, int write)
+{
+	struct rwlock old, new;
+	int wait;
+	long ret;
+
+	do {
+		u32 used = l->used;
+
+		old.both = l->both;
+		new = old;
+		new.used = used;
+		new.asked = (old.asked + 0x100) & ~0x40;
+		wait = write ? !(old.asked & 0x40) : old.asked & 5;
+		if (!wait) {
+			new.granted += 0x100;
+			if (write)
+				new.asked = SEQ(new.asked) | 0x83;
+		} else {
+			if (write)
+				new.asked |= 5;
+			if (old.granted & 1)
+				new.granted = (old.granted & 0xfe) | SEQ(new.asked);
+		}
+	} while (!CAS(&l->both, old.both, new.both));
+	if (!wait)
+		return;
+	ret = TSYS(write ? 307 : 306, P(l), CARG(new.asked), CARG(new.used),
+		   CARG(new.granted), 0x20L);
+	if (ret < 0)
+		psynch_errors++;
+	else
+		rw_return(l, ret);
+}
+
+static void rw_unlock(struct rwlock *l)
+{
+	u32 used = __atomic_add_fetch(&l->used, 0x100, __ATOMIC_SEQ_CST);
+	struct rwlock old, new;
+	int last;
+
+	do {
+		old.both = l->both;
+		new = old;
+		last = SEQ(old.asked) == used;
+		if (last) {
+			new.asked = used | 0xc0;
+			new.granted = used | 1;
+		} else if (!(old.asked & 0xf) || used + 0x100 != SEQ(old.granted)) {
+			return;
+		} else {
+			new.asked = SEQ(old.asked) | 1;
+			new.granted |= 2 | (old.asked & 4);
+		}
+	} while (!CAS(&l->both, old.both, new.both));
+	if (!last && TSYS(308, P(l), CARG(old.asked), CARG(used), CARG(new.granted),
+			  0x20L) < 0)
+		psynch_errors++;
+}
+
 static struct mutex mutex;
 static struct cond cond, cond2;
+static struct rwlock rwlock;
+static volatile int readers, most_readers;
 static volatile u32 psynch_ready, psynch_done;
 static volatile int guarded, inside, queued, made, taken, turn;
 static long main_port;
@@ -1677,6 +1779,34 @@ static void take_thread(void)
 	mutex_unlock(&mutex);
 }
 
+static void rw_thread(int write)
+{
+	for (int i = 0; i < LOCK_TURNS; i++) {
+		rw_lock(&rwlock, write);
+		if (write) {
+			if (inside++ || readers)
+				psynch_errors++;
+			guarded++;
+		} else {
+			int now = __atomic_add_fetch(&readers, 1, __ATOMIC_SEQ_CST);
+
+			if (inside)
+				psynch_errors++;
+			if (now > most_readers)
+				most_readers = now;
+		}
+		if (i % 4 == 0)
+			YIELD();
+		if (write)
+			inside--;
+		else
+			__atomic_sub_fetch(&readers, 1, __ATOMIC_SEQ_CST);
+		rw_unlock(&rwlock);
+		if (i % 7 == 0)
+			YIELD();
+	}
+}
+
 static void psynch_thread(int role)
 {
 	switch (role) {
@@ -1709,6 +1839,27 @@ static void psynch_thread(int role)
 		tsleep(20);
 		guarded = 1;
 		mutex_unlock(&mutex);
+		break;
+	case 7:
+	case 8:
+		rw_thread(role == 8);
+		break;
+	case 9:
+		rw_lock(&rwlock, 0);
+		__atomic_add_fetch(&psynch_ready, 1, __ATOMIC_SEQ_CST);
+		while (!turn)
+			tsleep(1);
+		rw_unlock(&rwlock);
+		break;
+	case 10:
+		/* The first thread wants to read: send it a signal */
+		rw_lock(&rwlock, 1);
+		psynch_ready = 1;
+		tsleep(20);
+		TSYS(328, main_port, 30L);
+		tsleep(20);
+		guarded = 1;
+		rw_unlock(&rwlock);
 		break;
 	}
 	__atomic_add_fetch(&psynch_done, 1, __ATOMIC_SEQ_CST);
@@ -1856,6 +2007,55 @@ static void test_psynch(int flags)
 	set_handler(30, 0, 0, 0);
 }
 
+static void test_rwlock(void)
+{
+	long before;
+
+	section("read-write locks");
+	rwlock = RWLOCK_FREE;
+	psynch_start(7, 3);
+	psynch_start(8, 2);
+	check("threads", wait_for(&psynch_done, 5), 5);
+	check("exclusion", guarded, 2 * LOCK_TURNS);
+	check("several readers", most_readers > 1, 1);
+	psynch_check("read and write", 5);
+
+	/* Only writers */
+	psynch_start(8, 3);
+	check("writers", wait_for(&psynch_done, 3), 3);
+	check("exclusion of writers", guarded, 3 * LOCK_TURNS);
+	psynch_check("write", 3);
+
+	/* A writer goes, then all the readers together */
+	rw_lock(&rwlock, 1);
+	psynch_start(9, 3);
+	msleep(10);
+	check("readers wait", psynch_ready, 0);
+	rw_unlock(&rwlock);
+	check("readers together", wait_for(&psynch_ready, 3), 3);
+	turn = 1;
+	rw_lock(&rwlock, 1);
+	check("writer after readers", psynch_ready, 3);
+	rw_unlock(&rwlock);
+	psynch_check("readers", 3);
+
+	set_handler(30, handler, 0, 0);
+	before = sig_count;
+	main_port = trap(MACH(27), 0L);
+	psynch_start(10, 1);
+	wait_for(&psynch_ready, 1);
+	rw_lock(&rwlock, 0);
+	check("signal while waiting", sig_count, before + 1);
+	check("lock after a signal", guarded, 1);
+	rw_unlock(&rwlock);
+	psynch_check("signal thread", 1);
+	set_handler(30, 0, 0, 0);
+
+	check("free", rwlock.asked & 0xff, 0xc0);
+	check("counters", SEQ(rwlock.asked), rwlock.used);
+	check("granted", rwlock.granted, rwlock.used | 1);
+}
+
 static void test_psynch_errors(void)
 {
 	static u64 word;
@@ -1864,6 +2064,7 @@ static void test_psynch_errors(void)
 	test_psynch(0);
 	section("first fit locks");
 	test_psynch(FIRST_FIT);
+	test_rwlock();
 	FAIL("cvwait, bad counters", 22, 305, P(&word), QQ(0x100, 0x100), 0L, 0L, Q(0), 0L);
 	FAIL("cvsignal, bad counters", 22, 304, P(&word), QQ(0x100, 0x200), 0L, 0L);
 	FAIL("cvbroad, bad counters", 22, 303, P(&word), QQ(0x100, 0), QQ(0, 0x100), 0L);
