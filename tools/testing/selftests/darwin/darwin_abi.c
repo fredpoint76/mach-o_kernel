@@ -2797,6 +2797,40 @@ static void test_csops(void)
 	FAIL("csops, hash", 22, 169, 0L, 5L, P(&status), 4L);
 }
 
+static void test_gethostuuid(void)
+{
+	long timeout[2] = { 30, 0 };
+	u8 uuid[17] = {}, again[16] = {};
+	int different = 0;
+
+	uuid[16] = 0x55;
+	OK("gethostuuid", 0, 142, P(uuid), P(timeout));
+	check("version", uuid[6] >> 4, 8);
+	check("variant", uuid[8] >> 6, 2);
+	check("nothing after", uuid[16], 0x55);
+	OK("gethostuuid, again", 0, 142, P(again), 0L);
+	for (int i = 0; i < 16; i++)
+		different |= uuid[i] ^ again[i];
+	check("the same", different, 0);
+	FAIL("gethostuuid, bad address", 14, 142, 0L, 0L);
+}
+
+static void test_proc_info(void)
+{
+	static char path[4097];
+	long pid = SYS(20);
+
+	OK("path of the program", 0, 336, 2L, pid, 11L, Q(0), P(path), 1024L);
+	check("absolute", path[0], '/');
+	check("exists", SYS(33, P(path), 1L), 0);
+	FAIL("small buffer", 12, 336, 2L, pid, 11L, Q(0), P(path), 1023L);
+	FAIL("large buffer", 84, 336, 2L, pid, 11L, Q(0), P(path), 4097L);
+	FAIL("bad address", 14, 336, 2L, pid, 11L, Q(0), 0L, 1024L);
+	FAIL("the kernel", 3, 336, 2L, 0L, 11L, Q(0), P(path), 1024L);
+	FAIL("no such process", 3, 336, 2L, 99999L, 11L, Q(0), P(path), 1024L);
+	FAIL("something else", 22, 336, 2L, pid, 99L, Q(0), P(path), 1024L);
+}
+
 static void run(const char *name, long (*fn)(long nr, ...))
 {
 	int before = failures, before_checks = checks;
@@ -2847,6 +2881,8 @@ static void run(const char *name, long (*fn)(long nr, ...))
 	section("timers");
 	test_itimer();
 	test_csops();
+	test_gethostuuid();
+	test_proc_info();
 	if (failures == before) {
 		put("ok ");
 		put(name);

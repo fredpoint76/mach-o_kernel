@@ -35,6 +35,7 @@ done
 
 (cd "$tmp/root" && find . | cpio -o -H newc --quiet | gzip -1) >"$tmp/initrd"
 timeout "${TIMEOUT:-180}" qemu-system-x86_64 -cpu "${CPU:-Haswell}" -m 512 -nographic -no-reboot \
+	-uuid 6d2a7f10-3c55-4e0b-9a41-0f8e5b7c2d19 \
 	-kernel "$build/arch/x86/boot/bzImage" -initrd "$tmp/initrd" \
 	-append "console=ttyS0 rdinit=/init panic=-1" </dev/null 2>/dev/null |
 	tr -d '\r' >"$tmp/out"
