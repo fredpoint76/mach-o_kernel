@@ -734,6 +734,12 @@ static void test_sysctl(void)
 	size = 4;
 	check("hw.cputype", sysctl_name("hw.cputype", &value, &size), 0);
 	check("cputype", value, 7);
+	size = 4;
+	check("kern.wq_max_threads", sysctl_name("kern.wq_max_threads", &value, &size), 0);
+	check("threads", value, 512);
+	check("kern.wq_max_constrained_threads",
+	      sysctl_name("kern.wq_max_constrained_threads", &value, &size), 0);
+	check("constrained threads", value, 64);
 	check("shared region", sysctl_name("vm.shared_region_version", &value, &size), -2);
 	size = 8;
 	check("hw.memsize", sysctl_name("hw.memsize", &mem, &size), 0);
@@ -1875,6 +1881,8 @@ static void psynch_thread(int role)
 }
 
 __attribute__((used))
+static volatile long worker_result;
+
 void thread_c(long self, long port, long func, long arg, long stack, long flags, long sp)
 {
 	long base = self - stack - GUARD;
@@ -1893,6 +1901,8 @@ void thread_c(long self, long port, long func, long arg, long stack, long flags,
 	}
 	if (func == 3)
 		psynch_thread(arg);
+	if (func == 4)
+		worker_result = TSYS(293, 2L, arg);
 	if (flags & 0x01000000)
 		base = 0;
 	__atomic_add_fetch(&thread_count, 1, __ATOMIC_SEQ_CST);
@@ -2824,6 +2834,152 @@ static void test_gethostuuid(void)
 	FAIL("gethostuuid, bad address", 14, 142, 0L, 0L);
 }
 
+static int exit_status(long pid)
+{
+	int status = -1;
+
+	SYS(7, CARG(pid), P(&status), 0L, 0L);
+	return status;
+}
+
+static void test_bsdinfo(long pid)
+{
+	static u32 info[35], brief[17];
+#ifdef __i386__
+	struct { int sec, usec; } now;
+	const u32 wide = 0;
+#else
+	struct { s64 sec; int usec, pad; } now;
+	const u32 wide = 0x10;
+#endif
+	long child, fds[2];
+
+	info[34] = brief[16] = 0x55;
+	OK("process", 136, 336, 2L, pid, 3L, Q(0), P(info), 136L);
+	check("end", info[34], 0x55);
+	check("64 bits, program", info[0] & 0x4013, 0x4000 | wide);
+	check("state", info[1], 2);
+	check("pid", info[3], pid);
+	check("parent", info[4], SYS(39));
+	check("user", info[5] | info[6] | info[7] | info[8] | info[9] | info[10], 0);
+	check("name", same((char *)(info + 12), "renamed"), 1);
+	check("long name", same((char *)(info + 16), "renamed"), 1);
+	check("files", info[24] >= 3, 1);
+	check("group", info[25], SYS(81));
+	SYS(116, P(&now), 0L);
+	check("start", info[30] <= now.sec && info[30] + 600 > now.sec, 1);
+	check("microseconds", info[32] < 1000000 && !info[33], 1);
+	OK("short", 64, 336, 2L, pid, 13L, Q(0), P(brief), 64L);
+	check("end", brief[16], 0x55);
+	check("pid", brief[0], pid);
+	check("group", brief[2], info[25]);
+	check("name", same((char *)(brief + 4), "renamed"), 1);
+	check("64 bits", brief[8] & 0x10, wide);
+	FAIL("too short", 12, 336, 2L, pid, 3L, Q(0), P(info), 135L);
+	FAIL("bad address", 14, 336, 2L, pid, 3L, Q(0), 1L, 136L);
+
+	/* Another user, then a zombie */
+	fds[0] = SYS(42);
+	fds[1] = trap_rval2;
+	child = do_fork();
+	if (!child) {
+		long r;
+
+		SYS(23, 1000L);
+		r = SYS(336, 2L, pid, 3L, Q(0), P(info), 136L);
+		if (!trap_cf || r != 1)
+			do_exit(1);
+		SYS(336, 2L, pid, 13L, Q(0), P(brief), 64L);
+		do_exit(trap_cf ? 2 : 3);
+	}
+	SYS(6, fds[1]);
+	/* The end of the pipe is closed when the child exits, just before it is a zombie */
+	SYS(3, fds[0], P(info), 1L);
+	msleep(50);
+	FAIL("zombie", 3, 336, 2L, child, 3L, Q(0), P(info), 136L);
+	OK("zombie, asked for", 136, 336, 2L, child, 3L, Q(1), P(info), 136L);
+	check("state", info[1], 5);
+	check("status", info[2], 3 << 8);
+	check("exit status", exit_status(child), 3 << 8);
+	SYS(6, fds[0]);
+}
+
+static void test_chmod_extended(void)
+{
+	const u32 none = -101;
+	static u8 st[160] __attribute__((aligned(8)));
+	struct { u32 magic; u8 ids[32]; u32 count, flags; } sec = { 0x012cc16d };
+	long fd = SYS(5, P("/tmp/ce"), 0xa02L, 0600L);
+
+	OK("fchmod_extended", 0, 283, fd, 7L, 8L, 04755L, -1L);
+	OK("stat64", 0, 339, fd, P(st));
+	check("mode", *(u16 *)(st + 4), 0104755);
+	check("owner", *(u32 *)(st + 16), 7);
+	check("group", *(u32 *)(st + 20), 8);
+	OK("chmod_extended", 0, 282, P("/tmp/ce"), CARG(none), 9L, 0640L, 0L);
+	OK("stat64", 0, 339, fd, P(st));
+	check("mode", *(u16 *)(st + 4), 0100640);
+	check("owner", *(u32 *)(st + 16), 7);
+	check("group", *(u32 *)(st + 20), 9);
+	OK("nothing", 0, 283, fd, CARG(none), CARG(none), -1L, 0L);
+	OK("nothing, path", 0, 282, P("/tmp/ce"), CARG(none), CARG(none), -1L, 1L);
+	FAIL("nothing, no file", 2, 282, P("/tmp/none"), CARG(none), CARG(none), -1L, 1L);
+	OK("empty list", 0, 283, fd, CARG(none), CARG(none), 0600L, P(&sec));
+	sec.count = 1;
+	FAIL("list", 45, 283, fd, CARG(none), CARG(none), 0644L, P(&sec));
+	sec.magic = 0;
+	FAIL("bad list", 22, 283, fd, CARG(none), CARG(none), 0644L, P(&sec));
+	OK("stat64", 0, 339, fd, P(st));
+	check("mode, unchanged", *(u16 *)(st + 4), 0100600);
+	SYS(6, fd);
+	FAIL("closed", 9, 283, fd, CARG(none), CARG(none), -1L, 0L);
+	SYS(10, P("/tmp/ce"));
+}
+
+static void test_identity(void)
+{
+	u32 message[2] = { 1, 0 };
+	long pid = SYS(20), child;
+
+	FAIL("not registered", 1, 293, 2L, P(message));
+	child = do_fork();
+	if (!child) {
+		SYS(23, 1000L);
+		do_exit(SYS(293, 0L, 60L) == 1 && trap_cf ? 0 : 1);
+	}
+	check("register, no permission", exit_status(child), 0);
+	OK("register", 0, 293, 0L, 60L);
+	OK("result", 0, 293, 1L, P(message));
+	FAIL("result, bad address", 14, 293, 1L, 1L);
+
+	/* Waits until there is a signal */
+	set_handler(30, handler, 0, 0);
+	child = do_fork();
+	if (!child) {
+		msleep(50);
+		SYS(37, pid, 30L);
+		do_exit(0);
+	}
+	FAIL("wait", 4, 293, 2L, P(message));
+	check("exit status", exit_status(child), 0);
+	SYS(46, 30L, P(&(struct { long fn, tramp; u32 mask; int flags; }){}), 0L);
+
+	/* or until another thread gives up */
+	thread_count = 0;
+	worker_result = 1;
+	SYS(360, 4L, P(message), 0x4000L, 0L, 0L);
+	msleep(50);
+	check("still waiting", worker_result, 1);
+	OK("give up", 0, 293, 4L, 0L);
+	check("thread ends", wait_for(&thread_count, 1), 1);
+	check("worker", worker_result, -5);
+	FAIL("given up", 1, 293, 2L, P(message));
+	SYS(293, 0L, 60L);
+	message[1] = 3;
+	FAIL("fatal", 5, 293, 1L, P(message));
+	FAIL("given up", 1, 293, 1L, P(message));
+}
+
 static void test_proc_info(void)
 {
 	static char path[4097];
@@ -2838,6 +2994,8 @@ static void test_proc_info(void)
 	FAIL("the kernel", 3, 336, 2L, 0L, 11L, Q(0), P(path), 1024L);
 	FAIL("no such process", 3, 336, 2L, 99999L, 11L, Q(0), P(path), 1024L);
 	FAIL("something else", 22, 336, 2L, pid, 99L, Q(0), P(path), 1024L);
+
+	test_bsdinfo(pid);
 }
 
 struct spawnattr {
@@ -2862,14 +3020,6 @@ struct spawn_desc {
 	unsigned long ports_size;
 	void *ports;
 };
-
-static int exit_status(long pid)
-{
-	int status = -1;
-
-	SYS(7, CARG(pid), P(&status), 0L, 0L);
-	return status;
-}
 
 static void test_spawn(void)
 {
@@ -3443,6 +3593,10 @@ static void run(const char *name, long (*fn)(long nr, ...))
 	test_mac();
 	section("open flags");
 	test_open_flags();
+	section("identities");
+	test_identity();
+	section("extended modes");
+	test_chmod_extended();
 	section("login");
 	test_login();
 	if (failures == before) {
