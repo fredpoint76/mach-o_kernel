@@ -4,8 +4,8 @@
  *
  * The layout of requests and replies is the one that the interface generator
  * of Mach gives them, for these definitions: mach_host 200, clock 1000,
- * mach_port 3200, task 3400, thread_act 3600, vm_map 3800 and mach_vm 4800. The reply is on its way before
- * the send returns.
+ * mach_port 3200, task 3400, thread_act 3600, vm_map 3800 and mach_vm 4800. The
+ * reply is on its way before the send returns.
  */
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
 
@@ -22,7 +22,10 @@
 
 #define MAX_RESULTS	16
 
+#define VM_MAP_64	3826	/* The offset has 64 bits */
+
 struct call {
+	u32			id;
 	struct mach_space	*space;
 	struct mach_port	*port;
 	const u32		*args;
@@ -32,7 +35,7 @@ struct call {
 	/* What the reply has, if there is no error */
 	enum {
 		REPLY_RESULTS,
-		REPLY_RIGHT,
+		REPLY_RIGHT,	/* And the results, if there are any */
 		REPLY_PORTS,	/* An array of rights, and its size */
 		REPLY_NAMES,	/* An array of names, and its size */
 		REPLY_HANDLERS,	/* No port, for the exceptions in results[0] */
@@ -410,6 +413,52 @@ static int ports_lookup(struct call *call)
 	return KERN_SUCCESS;
 }
 
+/* The threads that end meanwhile have a port too, which is of no use */
+static int task_threads(struct call *call)
+{
+	unsigned int count = 0, max = READ_ONCE(current->signal->nr_threads) + 8, i;
+	struct task_struct *thread;
+	struct mach_port *port;
+	struct pid **pids;
+	int ret = KERN_SUCCESS;
+
+	pids = kvcalloc(max, sizeof(*pids), GFP_KERNEL_ACCOUNT);
+	call->ports = kvcalloc(max, sizeof(*call->ports), GFP_KERNEL_ACCOUNT);
+	if (!pids || !call->ports) {
+		kvfree(pids);
+		kvfree(call->ports);
+		return KERN_RESOURCE_SHORTAGE;
+	}
+	rcu_read_lock();
+	for_each_thread(current, thread)
+		if (count < max && !(READ_ONCE(thread->flags) & PF_EXITING))
+			pids[count++] = get_pid(task_pid(thread));
+	rcu_read_unlock();
+
+	mach_lock();
+	for (i = 0; i < count; i++) {
+		port = ret ? NULL : mach_thread_port(call->space, pids[i]);
+		if (port)
+			call->ports[i] = mach_make_send(port);
+		else
+			ret = KERN_RESOURCE_SHORTAGE;
+	}
+	if (ret)
+		for (i = 0; i < count; i++)
+			mach_right_drop(&call->ports[i]);
+	mach_unlock();
+	for (i = 0; i < count; i++)
+		put_pid(pids[i]);
+	kvfree(pids);
+	if (ret) {
+		kvfree(call->ports);
+		return ret;
+	}
+	call->reply = REPLY_PORTS;
+	call->count = count;
+	return KERN_SUCCESS;
+}
+
 /* There are none: nothing sends exceptions, and they become signals at once */
 static int task_get_exception_ports(struct call *call)
 {
@@ -623,18 +672,26 @@ static int vm_protect64(struct call *call)
 	return protect(arg64(call, 0), arg64(call, 2), call->args[4], call->args[5]);
 }
 
-/* There are no memory objects yet, only zeroes: the object has to be null */
+/* Arguments of vm_map after the first ones, @i is the index of the offset */
+static int map(struct call *call, u64 *address, u64 size, u64 mask, u32 flags, unsigned int i,
+	       bool offset64)
+{
+	const u32 *args = call->args + i + 1 + offset64;
+	u64 offset = offset64 ? arg64(call, i) : call->args[i];
 
-/* address, size, mask, flags, offset, copy, protection, its maximum, inheritance */
+	return mach_memory_map(call->space, call->port, call->right->port, address, size, mask,
+			       flags, offset, args[0], args[1], args[2], args[3]);
+}
+
 static int vm_map(struct call *call)
 {
 	const u32 *args = call->args;
 	u64 address = args[0];
 	int ret;
 
-	if (call->right->port || mach_is_64bit())
+	if (mach_is_64bit())
 		return KERN_INVALID_ARGUMENT;
-	ret = mach_vm_map(&address, args[1], args[2], args[3], args[6], args[8]);
+	ret = map(call, &address, args[1], args[2], args[3], 4, call->id == VM_MAP_64);
 	set_result(call, address);
 	return ret;
 }
@@ -642,15 +699,56 @@ static int vm_map(struct call *call)
 /* The same. Addresses, size, mask and offset take two words. */
 static int vm_map64(struct call *call)
 {
-	const u32 *args = call->args;
 	u64 address = arg64(call, 0);
 	int ret;
 
-	if (call->right->port)
-		return KERN_INVALID_ARGUMENT;
-	ret = mach_vm_map(&address, arg64(call, 2), arg64(call, 4), args[6], args[10], args[12]);
+	ret = map(call, &address, arg64(call, 2), arg64(call, 4), call->args[6], 7, true);
 	set_result64(call, address);
 	return ret;
+}
+
+/* The object comes before the size in the reply */
+static int make_memory_entry(struct call *call)
+{
+	u64 size = call->args[0];
+	int ret;
+
+	if (mach_is_64bit())
+		return KERN_INVALID_ARGUMENT;
+	ret = mach_memory_create(&size, call->args[1], call->args[2], call->right, &call->result);
+	call->reply = REPLY_RIGHT;
+	set_result(call, size);
+	return ret;
+}
+
+static int make_memory_entry64(struct call *call)
+{
+	u64 size = arg64(call, 0);
+	int ret;
+
+	ret = mach_memory_create(&size, arg64(call, 2), call->args[4], call->right, &call->result);
+	call->reply = REPLY_RIGHT;
+	set_result64(call, size);
+	return ret;
+}
+
+static int purgable(struct call *call, u64 address, const u32 *args)
+{
+	u32 state = args[1];
+	int ret = mach_vm_purgable(address, args[0], &state);
+
+	set_result(call, state);
+	return ret;
+}
+
+static int vm_purgable(struct call *call)
+{
+	return purgable(call, call->args[0], call->args + 1);
+}
+
+static int vm_purgable64(struct call *call)
+{
+	return purgable(call, arg64(call, 0), call->args + 2);
 }
 
 struct service {
@@ -666,6 +764,8 @@ struct service {
 	u8			array;
 	u8			array_max;
 	int			(*handler)(struct call *call);
+	/* Whether it checks by itself that it can act on another process */
+	bool			remote;
 };
 
 static const struct service services[] = {
@@ -689,6 +789,7 @@ static const struct service services[] = {
 	{ 3227,	MACH_PORT_TASK,		NO_RIGHT,	2, .handler = set_extract_member },
 	{ 3228,	MACH_PORT_TASK,		NO_RIGHT,	1, .handler = port_get_context },
 	{ 3229,	MACH_PORT_TASK,		NO_RIGHT,	3, .handler = port_set_context },
+	{ 3402,	MACH_PORT_TASK,		NO_RIGHT,	0, .handler = task_threads },
 	{ 3403,	MACH_PORT_TASK,		RIGHTS,		1, .handler = ports_register },
 	{ 3404,	MACH_PORT_TASK,		NO_RIGHT,	0, .handler = ports_lookup },
 	{ 3409,	MACH_PORT_TASK,		NO_RIGHT,	1, .handler = task_get_special_port },
@@ -704,14 +805,20 @@ static const struct service services[] = {
 	{ 3804,	MACH_PORT_TASK,		NO_RIGHT,	3, .handler = vm_inherit },
 	{ 3808,	MACH_PORT_TASK,		NO_RIGHT,	3, .handler = vm_copy },
 	{ 3809,	MACH_PORT_TASK,		NO_RIGHT,	3, .handler = vm_read_overwrite },
-	{ 3812,	MACH_PORT_TASK,		ONE_RIGHT,	9, .handler = vm_map },
+	{ 3812,	MACH_PORT_TASK,		ONE_RIGHT,	9, .handler = vm_map, .remote = true },
+	{ 3816,	MACH_PORT_TASK,		ONE_RIGHT,	3, .handler = make_memory_entry },
+	{ 3825,	MACH_PORT_TASK,		ONE_RIGHT,	5, .handler = make_memory_entry64 },
+	{ VM_MAP_64, MACH_PORT_TASK,	ONE_RIGHT,	10, .handler = vm_map, .remote = true },
+	{ 3830,	MACH_PORT_TASK,		NO_RIGHT,	3, .handler = vm_purgable },
 	{ 4800,	MACH_PORT_TASK,		NO_RIGHT,	5, .handler = vm_allocate64 },
 	{ 4801,	MACH_PORT_TASK,		NO_RIGHT,	4, .handler = vm_deallocate64 },
 	{ 4802,	MACH_PORT_TASK,		NO_RIGHT,	6, .handler = vm_protect64 },
 	{ 4803,	MACH_PORT_TASK,		NO_RIGHT,	5, .handler = vm_inherit64 },
 	{ 4807,	MACH_PORT_TASK,		NO_RIGHT,	6, .handler = vm_copy64 },
 	{ 4808,	MACH_PORT_TASK,		NO_RIGHT,	6, .handler = vm_read_overwrite64 },
-	{ 4811,	MACH_PORT_TASK,		ONE_RIGHT,	13, .handler = vm_map64 },
+	{ 4811,	MACH_PORT_TASK,		ONE_RIGHT,	13, .handler = vm_map64, .remote = true },
+	{ 4817,	MACH_PORT_TASK,		ONE_RIGHT,	5, .handler = make_memory_entry64 },
+	{ 4818,	MACH_PORT_TASK,		NO_RIGHT,	4, .handler = vm_purgable64 },
 };
 
 #define NDR_WORDS	(sizeof(struct mig_ndr_record) / sizeof(u32))
@@ -754,8 +861,9 @@ static int do_call(struct call *call, struct mach_message *request)
 
 	if (call->port->kind != service->kind)
 		return KERN_INVALID_ARGUMENT;
-	/* No process can act on another one */
-	if ((service->kind == MACH_PORT_TASK || service->kind == MACH_PORT_THREAD) &&
+	/* Other than for a few requests, no process can act on another one */
+	if (!service->remote &&
+	    (service->kind == MACH_PORT_TASK || service->kind == MACH_PORT_THREAD) &&
 	    READ_ONCE(call->port->space) != call->space)
 		return KERN_FAILURE;
 	return service->handler(call);
@@ -774,7 +882,7 @@ static struct mach_message *make_reply(struct call *call, u32 id, int ret)
 		call->reply = REPLY_RESULTS;
 	}
 	if (call->reply == REPLY_RIGHT)
-		words = 0;
+		words = call->nr_results ? NDR_WORDS + call->nr_results : 0;
 	else if (call->reply == REPLY_RESULTS)
 		words = NDR_WORDS + 1 + call->nr_results;
 	else if (call->reply == REPLY_HANDLERS)
@@ -796,6 +904,10 @@ static struct mach_message *make_reply(struct call *call, u32 id, int ret)
 	if (call->reply == REPLY_RIGHT) {
 		desc->right = call->result;
 		desc->type = MACH_MSG_PORT_DESCRIPTOR;
+		if (call->nr_results) {
+			memcpy(data, &ndr, sizeof(ndr));
+			memcpy(data + NDR_WORDS, call->results, call->nr_results * sizeof(u32));
+		}
 		return reply;
 	}
 
@@ -839,7 +951,9 @@ static struct mach_message *make_reply(struct call *call, u32 id, int ret)
 
 void mach_service(struct mach_space *space, struct mach_message *request)
 {
-	struct call call = { .space = space, .port = request->dest.port };
+	struct call call = {
+		.id = request->header.id, .space = space, .port = request->dest.port,
+	};
 	struct mach_message *reply;
 	int ret;
 

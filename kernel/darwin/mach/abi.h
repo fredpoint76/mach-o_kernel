@@ -28,6 +28,7 @@
 #define KERN_INVALID_CAPABILITY		20
 #define KERN_RIGHT_EXISTS		21
 #define KERN_INVALID_POLICY		28
+#define KERN_INVALID_OBJECT		29
 #define KERN_TERMINATED			37
 #define KERN_NOT_SUPPORTED		46
 #define KERN_OPERATION_TIMED_OUT	49
@@ -200,6 +201,16 @@ struct mig_ndr_record {
 #define VM_FLAGS_OVERWRITE		0x4000
 #define VM_PROT_ALL			7	/* Same bits as PROT_* */
 #define VM_PROT_COPY			0x10
+/* Only take what is allowed of the other bits */
+#define VM_PROT_IS_MASK			0x40
+#define MAP_MEM_FLAGS			0x00ff0000
+#define MAP_MEM_ONLY			0x00010000	/* Change how it is cached */
+#define MAP_MEM_NAMED_CREATE		0x00020000	/* New memory */
+#define MAP_MEM_PURGABLE		0x00040000
+#define MAP_MEM_NAMED_REUSE		0x00080000	/* Give the parent, if it is the same */
+#define VM_PURGABLE_GET_STATE		1
+#define VM_PURGABLE_PURGE_ALL		2
+#define VM_PURGABLE_NONVOLATILE		0
 #define VM_INHERIT_SHARE		0
 #define VM_INHERIT_COPY			1
 #define VM_INHERIT_NONE			2

@@ -86,7 +86,7 @@ static u32 self_trap(struct mach_space *space, unsigned int nr)
 
 	switch (nr) {
 	case TRAP_THREAD_SELF:
-		port = mach_thread_port(space);
+		port = mach_thread_port(space, task_pid(current));
 		break;
 	case TRAP_TASK_SELF:
 		port = space->task;
@@ -109,11 +109,32 @@ static struct mach_space *task_space(struct mach_space *space, u32 name)
 }
 
 /*
- * The port of another process only tells which one it is, as no request can act
- * on another process. Still, it is only given to those who could trace that
- * process, because in Darwin it gives full control. A request that does act on
- * another process will have to check again: the port outlives the check, and
- * exec of a set-user-ID program keeps it.
+ * Exec can change the credentials, or end the life of the space. The check of the
+ * access needs the memory of the task.
+ */
+bool mach_control_begin(struct task_struct *task)
+{
+	struct signal_struct *signal = task->signal;
+
+	if (down_read_killable(&signal->exec_update_lock))
+		return false;
+	if (same_thread_group(task, current) ||
+	    (!(READ_ONCE(task->flags) & PF_EXITING) && darwin_may_control(task)))
+		return true;
+	up_read(&signal->exec_update_lock);
+	return false;
+}
+
+void mach_control_end(struct task_struct *task)
+{
+	up_read(&task->signal->exec_update_lock);
+}
+
+/*
+ * The port of another process only tells which one it is. Still, it is only given
+ * to those who could trace that process, because in Darwin it gives full control.
+ * The few requests that act on another process check again: the port outlives this
+ * check, and exec of a set-user-ID program keeps it.
  */
 static u32 task_port_of(struct mach_space *space, struct task_struct *task)
 {
@@ -121,13 +142,8 @@ static u32 task_port_of(struct mach_space *space, struct task_struct *task)
 	struct mach_space *target;
 	u32 name = MACH_PORT_NULL;
 
-	/* Exec can change the credentials, or end the life of the space */
-	if (down_read_killable(&signal->exec_update_lock))
+	if (!mach_control_begin(task))
 		return MACH_PORT_NULL;
-	/* The check of the access needs the memory of the task */
-	if (!same_thread_group(task, current) &&
-	    (READ_ONCE(task->flags) & PF_EXITING || !darwin_may_control(task)))
-		goto out;
 
 	mach_lock();
 	/* A process with a live thread has yet to call mach_release() */
@@ -137,8 +153,7 @@ static u32 task_port_of(struct mach_space *space, struct task_struct *task)
 			name = give_send(space, target->task);
 	}
 	mach_unlock();
-out:
-	up_read(&signal->exec_update_lock);
+	mach_control_end(task);
 	return name;
 }
 

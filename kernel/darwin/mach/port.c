@@ -2,6 +2,7 @@
 /*
  * Ports, rights on them, and the names that processes give to these rights.
  */
+#include <linux/file.h>
 #include <linux/hashtable.h>
 #include <linux/mutex.h>
 #include <linux/pid.h>
@@ -130,6 +131,8 @@ void mach_port_put(struct mach_port *port)
 		put_pid(port->thread);
 	if (port->kind == MACH_PORT_QUEUE)
 		kfree(port->timer);
+	if (port->kind == MACH_PORT_MEMORY)
+		fput(port->memory.file);
 	kfree(port);
 }
 
@@ -1124,9 +1127,8 @@ void mach_object_destroy(struct mach_port *port)
 }
 
 /* The port of the current thread. Those of threads that have exited go away. */
-struct mach_port *mach_thread_port(struct mach_space *space)
+struct mach_port *mach_thread_port(struct mach_space *space, struct pid *pid)
 {
-	struct pid *pid = task_pid(current);
 	struct mach_port *port, *next;
 
 	list_for_each_entry(port, &space->objects, object)
