@@ -755,6 +755,7 @@ static inline void free_signal_struct(struct signal_struct *sig)
 	 */
 	if (sig->oom_mm)
 		mmdrop_async(sig->oom_mm);
+	darwin_free_signal(sig);
 	kmem_cache_free(signal_cachep, sig);
 }
 

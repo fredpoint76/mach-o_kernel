@@ -165,6 +165,20 @@ s64 darwin_posix_spawn(struct darwin_call *call);
 s64 darwin_shm_open(struct darwin_call *call);
 s64 darwin_shm_unlink(struct darwin_call *call);
 
+/* login.c */
+void darwin_login_fork(struct task_struct *child);
+s64 darwin_getlogin(struct darwin_call *call);
+s64 darwin_setlogin(struct darwin_call *call);
+s64 darwin_getauid(struct darwin_call *call);
+s64 darwin_setauid(struct darwin_call *call);
+s64 darwin_getaudit(struct darwin_call *call);
+s64 darwin_setaudit(struct darwin_call *call);
+s64 darwin_getaudit_addr(struct darwin_call *call);
+s64 darwin_setaudit_addr(struct darwin_call *call);
+s64 darwin_audit_session_self(struct darwin_call *call);
+s64 darwin_audit_session_join(struct darwin_call *call);
+s64 darwin_audit_session_port(struct darwin_call *call);
+
 /* kqueue.c */
 void darwin_kqueue_note(u32 note);
 s64 darwin_kqueue(struct darwin_call *call);

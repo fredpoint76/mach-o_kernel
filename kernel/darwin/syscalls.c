@@ -1090,6 +1090,8 @@ static const struct darwin_sysent darwin_sysent[] = {
 	[46]	= HANDLER("ipp", darwin_sigaction),
 	[47]	= LINUX2("", getgid32, getgid),
 	[48]	= HANDLER("ipp", darwin_sigprocmask),
+	[49]	= HANDLER("pi", darwin_getlogin),
+	[50]	= HANDLER("p", darwin_setlogin),
 	[52]	= HANDLER("p", darwin_sigpending),
 	[53]	= HANDLER("pp", darwin_sigaltstack),
 	[54]	= HANDLER("iip", darwin_ioctl),
@@ -1187,6 +1189,12 @@ static const struct darwin_sysent darwin_sysent[] = {
 	[345]	= HANDLER("pp", darwin_statfs64),
 	[346]	= HANDLER("ip", darwin_fstatfs64),
 	[347]	= HANDLER("pii", darwin_getfsstat64),
+	[353]	= HANDLER("p", darwin_getauid),
+	[354]	= HANDLER("p", darwin_setauid),
+	[355]	= HANDLER("p", darwin_getaudit),
+	[356]	= HANDLER("p", darwin_setaudit),
+	[357]	= HANDLER("pi", darwin_getaudit_addr),
+	[358]	= HANDLER("pi", darwin_setaudit_addr),
 	[360]	= HANDLER("ppppi", darwin_bsdthread_create),
 	[361]	= HANDLER("ppii", darwin_bsdthread_terminate),
 	[362]	= HANDLER("", darwin_kqueue),
@@ -1214,6 +1222,9 @@ static const struct darwin_sysent darwin_sysent[] = {
 	[415]	= HANDLER("ippq", darwin_pwrite),
 	[417]	= LINUX("pii", poll),
 	[423]	= HANDLER("iiiiqi", darwin_semwait_signal),
+	[428]	= HANDLER("", darwin_audit_session_self),
+	[429]	= HANDLER("i", darwin_audit_session_join),
+	[432]	= HANDLER("ip", darwin_audit_session_port),
 };
 
 const struct darwin_sysent *darwin_sysent_lookup(unsigned int nr)
@@ -1308,6 +1319,7 @@ void __darwin_fork(struct task_struct *child)
 {
 	const struct darwin_mach_ops *ops = darwin_mach_ops_get();
 
+	darwin_login_fork(child);
 	darwin_kqueue_note(DARWIN_NOTE_FORK);
 	if (!ops)
 		return;
