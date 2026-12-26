@@ -30,6 +30,7 @@ struct shared_range {
 	unsigned long	start;
 	unsigned long	len;
 	vm_flags_t	access;
+	vm_flags_t	max_access;
 	/* If it is shared already */
 	struct file	*file;
 	loff_t		offset;
@@ -50,7 +51,8 @@ static int find_range(unsigned long start, unsigned long len, unsigned long prot
 		return -EFAULT;
 	if (vma->vm_flags & SPECIAL_FLAGS || vma_is_hugetlb(vma))
 		return -EINVAL;
-	*range = (struct shared_range){ .start = start, .access = vma->vm_flags & ACCESS_FLAGS };
+	*range = (struct shared_range){ .start = start, .access = vma->vm_flags & ACCESS_FLAGS,
+				       .max_access = ACCESS_FLAGS };
 	if ((range->access & prot) != prot)
 		return -EACCES;
 
@@ -59,6 +61,8 @@ static int find_range(unsigned long start, unsigned long len, unsigned long prot
 		if (!vma->vm_file || !S_ISREG(file_inode(vma->vm_file)->i_mode))
 			return -EINVAL;
 		range->file = vma->vm_file;
+		/* VM_MAYREAD and so on */
+		range->max_access = vma->vm_flags >> 4 & ACCESS_FLAGS;
 		range->offset = ((loff_t)vma->vm_pgoff << PAGE_SHIFT) + start - vma->vm_start;
 	} else {
 		if (!(range->access & VM_READ))
@@ -193,39 +197,150 @@ fail:
 	return ERR_PTR(ret);
 }
 
-struct file *darwin_share_memory(unsigned long start, unsigned long *len, unsigned long prot,
-				 loff_t *offset)
+/* The memory is that of the current process here, and in what this calls */
+static int share_memory(unsigned long start, unsigned long len, unsigned long prot,
+			struct darwin_memory *memory)
 {
 	struct mm_struct *mm = current->mm;
-	struct file *file = NULL;
 	struct shared_range range;
+	struct file *file = NULL;
 	int ret;
 
-	if (!*len || !PAGE_ALIGNED(start | *len) || start + *len < start)
-		return ERR_PTR(-EINVAL);
 	while (!file) {
 		if (fatal_signal_pending(current) || mmap_read_lock_killable(mm))
-			return ERR_PTR(-EINTR);
-		ret = find_range(start, *len, prot, &range);
+			return -EINTR;
+		ret = find_range(start, len, prot, &range);
 		if (!ret && range.file)
 			file = get_file(range.file);
 		mmap_read_unlock(mm);
 		if (ret)
-			return ERR_PTR(ret);
+			return ret;
 		if (!file)
 			file = make_shared(&range, prot);
 	}
-	if (!IS_ERR(file)) {
-		*len = range.len;
-		*offset = range.offset;
+	if (IS_ERR(file))
+		return PTR_ERR(file);
+	*memory = (struct darwin_memory){
+		.file		= file,
+		.offset		= range.offset,
+		.len		= range.len,
+		.prot		= range.access,
+		.max_prot	= range.max_access,
+	};
+	return 0;
+}
+
+static int copy_memory(unsigned long start, unsigned long len, unsigned long prot,
+		       struct darwin_memory *memory)
+{
+	unsigned long address = start, end = start + len, stop;
+	struct mm_struct *mm = current->mm;
+	struct vm_area_struct *vma;
+	struct file *file;
+	int ret = 0;
+
+	file = shmem_file_setup("darwin memory", len, mk_vma_flags(VMA_NORESERVE_BIT));
+	if (IS_ERR(file))
+		return PTR_ERR(file);
+	*memory = (struct darwin_memory){
+		.file		= file,
+		.len		= len,
+		.prot		= ACCESS_FLAGS,
+		.max_prot	= ACCESS_FLAGS,
+	};
+	if (mmap_read_lock_killable(mm)) {
+		fput(file);
+		return -EINTR;
 	}
-	return file;
+	while (!ret && address < end) {
+		vma = vma_lookup(mm, address);
+		if (!vma) {
+			ret = -EFAULT;
+			break;
+		}
+		memory->prot &= vma->vm_flags;
+		if (!(vma->vm_flags & VM_READ) || (memory->prot & prot) != prot) {
+			ret = -EACCES;
+			break;
+		}
+		stop = min(end, vma->vm_end);
+		ret = copy_pages(vma, address, stop, file, (address - start) >> PAGE_SHIFT);
+		address = stop;
+	}
+	mmap_read_unlock(mm);
+	if (ret)
+		fput(file);
+	return ret;
+}
+
+/*
+ * Making and replacing mappings only works in the current memory map, so for that
+ * of another process a kernel thread borrows it.
+ */
+struct remote_work {
+	struct work_struct	work;
+	struct mm_struct	*mm;
+	void			(*func)(void *data);
+	void			*data;
+};
+
+static void remote_work(struct work_struct *work)
+{
+	struct remote_work *remote = container_of(work, struct remote_work, work);
+
+	kthread_use_mm(remote->mm);
+	remote->func(remote->data);
+	kthread_unuse_mm(remote->mm);
+}
+
+static void call_in_mm(struct mm_struct *mm, void (*func)(void *data), void *data)
+{
+	struct remote_work remote = { .mm = mm, .func = func, .data = data };
+
+	if (mm == current->mm) {
+		func(data);
+		return;
+	}
+	INIT_WORK_ONSTACK(&remote.work, remote_work);
+	schedule_work(&remote.work);
+	flush_work(&remote.work);
+	destroy_work_on_stack(&remote.work);
+}
+
+struct share {
+	unsigned long		start;
+	unsigned long		len;
+	unsigned long		prot;
+	bool			copy;
+	struct darwin_memory	*memory;
+	int			ret;
+};
+
+static void do_share(void *data)
+{
+	struct share *share = data;
+
+	if (share->copy)
+		share->ret = copy_memory(share->start, share->len, share->prot, share->memory);
+	else
+		share->ret = share_memory(share->start, share->len, share->prot, share->memory);
+}
+
+int darwin_share_memory(struct mm_struct *mm, unsigned long start, unsigned long len,
+			unsigned long prot, bool copy, struct darwin_memory *memory)
+{
+	struct share share = {
+		.start = start, .len = len, .prot = prot, .copy = copy, .memory = memory,
+	};
+
+	if (!len || !PAGE_ALIGNED(start | len) || start + len < start)
+		return -EINVAL;
+	call_in_mm(mm, do_share, &share);
+	return share.ret;
 }
 EXPORT_SYMBOL_GPL(darwin_share_memory);
 
 struct remote_map {
-	struct work_struct	work;
-	struct mm_struct	*mm;
 	struct file		*file;
 	unsigned long		len;
 	unsigned long		mask;
@@ -235,7 +350,7 @@ struct remote_map {
 	unsigned long		address;
 };
 
-/* Not for the current process: what the architecture does depends on that */
+/* What the architecture does depends on the current process, which this is not */
 static unsigned long find_free(struct mm_struct *mm, unsigned long len, unsigned long mask)
 {
 	struct vm_unmapped_area_info info = {
@@ -260,47 +375,57 @@ static unsigned long find_free(struct mm_struct *mm, unsigned long len, unsigned
 	return address;
 }
 
-static void remote_map_work(struct work_struct *work)
+/* The limits are checked here, as they are not the same for a kernel thread */
+static unsigned long check_fixed(struct mm_struct *mm, unsigned long address, unsigned long len)
 {
-	struct remote_map *map = container_of(work, struct remote_map, work);
-	struct mm_struct *mm = map->mm;
+	if (address < mmap_min_addr)
+		return -EPERM;
+	if (len > mm->task_size || address > mm->task_size - len)
+		return -ENOMEM;
+	return address;
+}
+
+static void do_remote_map(void *data)
+{
+	struct mm_struct *mm = current->mm;
+	struct remote_map *map = data;
 	unsigned long populate;
 	LIST_HEAD(uf);
 
-	kthread_use_mm(mm);
 	mmap_write_lock(mm);
-	map->address = find_free(mm, map->len, map->mask);
+	if (map->flags & MAP_FIXED_NOREPLACE)
+		map->address = check_fixed(mm, map->address, map->len);
+	else
+		map->address = find_free(mm, map->len, map->mask);
 	if (!IS_ERR_VALUE(map->address))
-		map->address = do_mmap(map->file, map->address, map->len, map->prot, map->flags,
-				       EMPTY_VMA_FLAGS, map->index, &populate, &uf);
+		map->address = do_mmap(map->file, map->address, map->len, map->prot,
+				       map->flags | MAP_FIXED_NOREPLACE, EMPTY_VMA_FLAGS,
+				       map->index, &populate, &uf);
 	mmap_write_unlock(mm);
 	userfaultfd_unmap_complete(mm, &uf);
-	kthread_unuse_mm(mm);
 }
 
-/* Mapping only works on the current memory map, so a kernel thread borrows it */
-unsigned long darwin_mmap_remote(struct mm_struct *mm, struct file *file, unsigned long len,
-				 unsigned long mask, unsigned long prot, bool shared,
-				 loff_t offset)
+unsigned long darwin_mmap_remote(struct mm_struct *mm, struct file *file, unsigned long address,
+				 unsigned long len, unsigned long mask, unsigned long prot,
+				 unsigned long flags, loff_t offset)
 {
 	struct remote_map map = {
-		.mm	= mm,
-		.file	= file,
-		.len	= len,
-		.mask	= mask,
-		.prot	= prot,
-		.flags	= (shared ? MAP_SHARED : MAP_PRIVATE) | MAP_FIXED_NOREPLACE | MAP_NORESERVE,
-		.index	= offset >> PAGE_SHIFT,
+		.file		= file,
+		.address	= address,
+		.len		= len,
+		.mask		= mask,
+		.prot		= prot,
+		.flags		= flags,
+		.index		= offset >> PAGE_SHIFT,
 	};
 	int ret;
 
-	ret = security_mmap_file(file, prot, map.flags);
+	if (WARN_ON_ONCE(flags & MAP_FIXED))
+		return -EINVAL;
+	ret = security_mmap_file(file, prot, flags);
 	if (ret)
 		return ret;
-	INIT_WORK_ONSTACK(&map.work, remote_map_work);
-	schedule_work(&map.work);
-	flush_work(&map.work);
-	destroy_work_on_stack(&map.work);
+	call_in_mm(mm, do_remote_map, &map);
 	return map.address;
 }
 EXPORT_SYMBOL_GPL(darwin_mmap_remote);

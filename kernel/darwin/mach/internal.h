@@ -315,10 +315,14 @@ void mach_control_end(struct task_struct *task);
 /* memory.c */
 int mach_memory_create(u64 *size, u64 offset, u32 permission, struct mach_right *parent,
 		       struct mach_right *result);
-/* @task can be another process. Without @memory, this gives zeroes. */
+/* The tasks can be other processes. Without @memory, this gives zeroes. */
 int mach_memory_map(struct mach_space *space, struct mach_port *task, struct mach_port *memory,
 		    u64 *address, u64 size, u64 mask, u32 flags, u64 offset, bool copy,
 		    u32 prot, u32 max_prot, u32 inherit);
+/* What is at @from in the task @source, or a copy, also goes in the task @target */
+int mach_memory_remap(struct mach_space *space, struct mach_port *target, u64 *address, u64 size,
+		      u64 mask, u32 flags, struct mach_port *source, u64 from, bool copy,
+		      u32 *prot, u32 *max_prot, u32 inherit);
 
 /* vm.c: on the current process */
 int mach_vm_error(long err);

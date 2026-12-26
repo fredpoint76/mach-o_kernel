@@ -143,23 +143,38 @@ int darwin_thread_state(struct pid *thread, u32 flavor, u32 *state, u32 *count);
  */
 bool darwin_may_control(struct task_struct *task);
 
-/*
- * Get the file behind memory of the current process, given in whole pages, and
- * make it shared if it was not. Others who map that file, from *@offset on, see
- * the same memory. *@len is lowered if not all of it can be shared as one, and
- * @prot is what the process has to be allowed to do with it.
- */
-struct file *darwin_share_memory(unsigned long start, unsigned long *len, unsigned long prot,
-				 loff_t *offset);
+/* Memory that can be mapped in any process. The last two have PROT_* flags. */
+struct darwin_memory {
+	struct file	*file;
+	loff_t		offset;
+	unsigned long	len;
+	unsigned long	prot;		/* What the process it is from can do */
+	unsigned long	max_prot;	/* And what it could give itself */
+};
 
 /*
- * Map a file at a free address in the memory of another process. The caller has
- * checked that this is allowed, and has a reference on @mm. @mask has the bits
- * that have to be 0 in the address. Returns the address or -errno.
+ * Get the file behind memory of a process, given in whole pages, and make it
+ * shared if it was not. Others who map that file see the same memory. The length
+ * is lowered if not all of @len can be shared as one. @prot is what the process
+ * has to be allowed to do with it.
+ *
+ * With @copy the file is a new one with the same data, and has all of @len.
+ *
+ * For this and the next one, the caller has a reference on @mm and has checked
+ * that this is allowed, if it is not the memory of the current process.
  */
-unsigned long darwin_mmap_remote(struct mm_struct *mm, struct file *file, unsigned long len,
-				 unsigned long mask, unsigned long prot, bool shared,
-				 loff_t offset);
+int darwin_share_memory(struct mm_struct *mm, unsigned long start, unsigned long len,
+			unsigned long prot, bool copy, struct darwin_memory *memory);
+
+/*
+ * Map a file, or zeroes if it is NULL, in the memory of another process. This
+ * never replaces something: @flags has MAP_FIXED_NOREPLACE for @address, or else
+ * it is ignored and @mask has the bits that have to be 0 in the address. Returns
+ * the address or -errno.
+ */
+unsigned long darwin_mmap_remote(struct mm_struct *mm, struct file *file, unsigned long address,
+				 unsigned long len, unsigned long mask, unsigned long prot,
+				 unsigned long flags, loff_t offset);
 
 void darwin_syscall_enter(struct pt_regs *regs);
 void __darwin_fork(struct task_struct *child);

@@ -36,7 +36,9 @@ long trap_sysenter(long nr, ...);
 #define ADDR(x)		(u32)(x)
 #define GET_ADDR(p)	((p)[0])
 enum { VM_ALLOCATE = 3801, VM_DEALLOCATE, VM_PROTECT, VM_INHERIT, VM_COPY = 3808, VM_OVERWRITE,
-       VM_MAP = 3812, ENTRY = 3825, PURGABLE = 3830 };
+       VM_MAP = 3812, ENTRY = 3825, PURGABLE = 3830, VM_REMAP = 3814 };
+#define ADDR_WORDS	1
+#define FREE		0x50000000UL
 /* The other ways into the kernel have global variables */
 #define THREAD_TRAP	trap_int81
 #else
@@ -52,7 +54,9 @@ long trap_syscall(long nr, ...);
 #define ADDR(x)		L64((unsigned long)(x))
 #define GET_ADDR(p)	GET64(p)
 enum { VM_ALLOCATE = 4800, VM_DEALLOCATE, VM_PROTECT, VM_INHERIT, VM_COPY = 4807, VM_OVERWRITE,
-       VM_MAP = 4811, ENTRY = 4817, PURGABLE };
+       VM_MAP = 4811, ENTRY = 4817, PURGABLE, VM_REMAP = 4813 };
+#define ADDR_WORDS	2
+#define FREE		0x500000000UL
 #define THREAD_TRAP	trap_simple
 #endif
 #define MACH(nr, ...)	trap(MACH_NR(nr), ##__VA_ARGS__, 0L, 0L, 0L, 0L)
@@ -2009,6 +2013,74 @@ static void test_suspend(void)
 	RPC(task, 3205, sem);
 }
 
+static u32 remap(u32 to, unsigned long address, u32 size, u32 flags, u32 from, const void *source,
+		 u32 copy)
+{
+	return RPC_RIGHT(to, VM_REMAP, COPY_SEND, from, ADDR(address), ADDR(size), ADDR(0), flags,
+			 ADDR(source), copy, 1);
+}
+
+/* The two protections, after the address */
+#define REMAP_PROT	(reply.body[3 + ADDR_WORDS] | reply.body[4 + ADDR_WORDS] << 4)
+
+/* In a process, then with a child that has its part in test_shared_memory() */
+static void test_remap(u32 child, int down, int up)
+{
+	u32 *p, *q, *r, *theirs = 0, byte = 0;
+
+	RPC(task, VM_ALLOCATE, ADDR(0), ADDR(0x4000), 1);
+	p = (u32 *)RESULT_ADDR;
+	p[1] = 1;
+	check("remap", remap(task, 0, 4096, 1, task, p, 0), 0);
+	q = (u32 *)RESULT_ADDR;
+	check("remap, protections", REMAP_PROT, 0x73);
+	q[2] = 2;
+	p[3] = 3;
+	check("remap, shared", q[1] == 1 && p[2] == 2 && q[3] == 3, 1);
+	check("remap, copy", remap(task, 0, 0x4000, 1, task, p, 1), 0);
+	r = (u32 *)RESULT_ADDR;
+	check("remap, copy is another", r != p && r != q, 1);
+	p[1] = 9;
+	r[2] = 9;
+	check("remap, copied", r[1] == 1 && p[2] == 2 && r[0xfff] == 0, 1);
+	RPC(task, VM_DEALLOCATE, ADDR(r), ADDR(0x4000));
+	check("remap, fixed", remap(task, P(r), 4096, 0, task, p, 0), 0);
+	check("remap, in use", remap(task, P(r), 4096, 0, task, p, 0), 3);
+	check("remap, overwrite", remap(task, P(r), 4096, 0x4000, task, q, 0), 0);
+	check("remap, overwritten", r[1], 9);
+	check("remap, nothing there", remap(task, 0, 4096, 1, task, (void *)4096, 0), 1);
+	check("remap, not a task", remap(task, 0, 4096, 1, MACH(27), p, 0), 4);
+	check("remap, no size", remap(task, 0, 0, 1, task, p, 0), 4);
+	/* Code, as Objective-C does for the functions of blocks */
+	check("remap, code", remap(task, 0, 4096, 1, task, (void *)(P(on_thread_stack) & -4096L),
+				   0), 0);
+	check("remap, code protection", REMAP_PROT & 7, 5);
+	check("remap, same code", *(u32 *)(RESULT_ADDR + (P(on_thread_stack) & 4095)),
+	      *(u32 *)P(on_thread_stack));
+	RPC(task, VM_PROTECT, ADDR(p), ADDR(4096), 0, 1);
+	check("remap, read only", remap(task, 0, 4096, 1, task, p, 0), 0);
+	check("remap, read only, protections", REMAP_PROT, 0x71);
+
+	/* From the child, whose memory was not shared, and to it */
+	UNIX(3, (long)up, P(&theirs), (long)sizeof(theirs));
+	check("remap from a child", remap(task, 0, 8192, 1, child, theirs, 0), 0);
+	p = (u32 *)RESULT_ADDR;
+	check("data of the child", p[1], 11);
+	p[2] = 22;
+	check("remap a copy from a child", remap(task, 0, 8192, 1, child, theirs, 1), 0);
+	r = (u32 *)RESULT_ADDR;
+	q[1] = 33;
+	check("remap to a child", remap(child, 0, 4096, 1, task, q, 0), 0);
+	theirs = (u32 *)RESULT_ADDR;
+	check("remap over a child", remap(child, P(theirs), 4096, 0, task, q, 0), 3);
+	check("remap over a child, forced", remap(child, P(theirs), 4096, 0x4000, task, q, 0), 5);
+	UNIX(4, (long)down, P(&theirs), (long)sizeof(theirs));
+	UNIX(3, (long)up, P(&byte), 1L);
+	check("write of the child", q[2], 44);
+	check("write of the child to its own", p[1], 55);
+	check("copy from before", r[1], 11);
+}
+
 static void test_shared_memory(void)
 {
 	u32 entry, part, port, name = 0, reader, *p, *q, *r, i, bad = 0;
@@ -2087,11 +2159,23 @@ static void test_shared_memory(void)
 	up[1] = trap_rval2;
 	child = do_fork();
 	if (!child) {
+		start_task();
 		UNIX(3, (long)down[0], P(&r), (long)sizeof(r));
 		if (r[5] != 1234)
 			do_exit(1);
 		r[7] = 4321;
 		UNIX(4, (long)up[1], P(&r), 1L);
+		/* For test_remap(), with memory that is only here */
+		RPC(task, VM_ALLOCATE, ADDR(0), ADDR(8192), 1);
+		p = (u32 *)RESULT_ADDR;
+		p[1] = 11;
+		UNIX(4, (long)up[1], P(&p), (long)sizeof(p));
+		UNIX(3, (long)down[0], P(&q), (long)sizeof(q));
+		if (p[2] != 22 || q[1] != 33)
+			do_exit(4);
+		q[2] = 44;
+		p[1] = 55;
+		UNIX(4, (long)up[1], P(&p), 1L);
 		UNIX(3, (long)down[0], P(&r), (long)sizeof(r));
 		if (r[7] != 4321)
 			do_exit(2);
@@ -2103,7 +2187,19 @@ static void test_shared_memory(void)
 	UNIX(4, (long)down[1], P(&r), (long)sizeof(r));
 	UNIX(3, (long)up[0], P(&name), 1L);
 	check("write of the child", q[7], 4321);
-	map_entry(port, 0, 4096, 0, 0, 3, 3, 5);
+	test_remap(port, down[1], up[0]);
+	check("new memory in the child", RPC_RIGHT(port, VM_MAP, COPY_SEND, 0, ADDR(0), ADDR(8192),
+						   ADDR(0), 1, ADDR(0), 0, 3, 7, 1), 0);
+	check("not over it", RPC_RIGHT(port, VM_MAP, COPY_SEND, 0, ADDR(RESULT_ADDR), ADDR(4096),
+				       ADDR(0), 0, ADDR(0), 0, 3, 7, 1), 3);
+	check("object at a chosen address",
+	      RPC_RIGHT(port, VM_MAP, COPY_SEND, entry, ADDR(FREE), ADDR(4096), ADDR(0), 0,
+			ADDR(0), 0, 3, 3, 1), 0);
+	check("chosen address", RESULT_ADDR, FREE);
+	check("too high", RPC_RIGHT(port, VM_MAP, COPY_SEND, entry, ADDR(-8192UL), ADDR(4096),
+				    ADDR(0), 0, ADDR(0), 0, 3, 3, 1), 3);
+	check("too low", RPC_RIGHT(port, VM_MAP, COPY_SEND, entry, ADDR(0), ADDR(4096),
+				   ADDR(0), 0, ADDR(0), 0, 3, 3, 1), 1);
 	check("not at an address in use",
 	      RPC_RIGHT(port, VM_MAP, COPY_SEND, entry, ADDR(r), ADDR(4096), ADDR(0), 0x4000,
 			ADDR(0), 0, 3, 3, 1), 5);
