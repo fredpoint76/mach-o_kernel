@@ -11,8 +11,10 @@
 #include <linux/compat.h>
 #include <linux/darwin.h>
 #include <linux/module.h>
+#include <linux/pid.h>
 #include <linux/ptrace.h>
 #include <linux/sched/signal.h>
+#include <linux/sched/task.h>
 #include <linux/uaccess.h>
 
 #include "internal.h"
@@ -30,6 +32,8 @@ enum {
 	TRAP_SEMAPHORE_WAIT_SIGNAL	= 37,
 	TRAP_SEMAPHORE_TIMEDWAIT	= 38,
 	TRAP_SEMAPHORE_TIMEDWAIT_SIGNAL	= 39,
+	TRAP_TASK_FOR_PID		= 45,
+	TRAP_PID_FOR_TASK		= 46,
 	TRAP_SWTCH_PRI			= 59,
 	TRAP_SWTCH			= 60,
 	TRAP_THREAD_SWITCH		= 61,
@@ -52,6 +56,8 @@ static const u8 trap_nr_args[] = {
 	[TRAP_SEMAPHORE_WAIT_SIGNAL]		= 2,
 	[TRAP_SEMAPHORE_TIMEDWAIT]		= 3,
 	[TRAP_SEMAPHORE_TIMEDWAIT_SIGNAL]	= 4,
+	[TRAP_TASK_FOR_PID]			= 3,
+	[TRAP_PID_FOR_TASK]			= 2,
 	[TRAP_THREAD_SWITCH]			= 3,
 	[TRAP_MACH_TIMEBASE_INFO]		= 1,
 	/* A time takes two arguments in 32-bit programs */
@@ -62,11 +68,21 @@ static const u8 trap_nr_args[] = {
 };
 
 /* A name for one more right on a port that the kernel hands out */
+static u32 give_send(struct mach_space *space, struct mach_port *port)
+{
+	struct mach_right right = mach_make_send(port);
+	u32 name;
+
+	if (mach_right_insert(space, &right, &name)) {
+		mach_right_drop(&right);
+		return MACH_PORT_NULL;
+	}
+	return name;
+}
+
 static u32 self_trap(struct mach_space *space, unsigned int nr)
 {
-	struct mach_right right;
 	struct mach_port *port;
-	u32 name;
 
 	switch (nr) {
 	case TRAP_THREAD_SELF:
@@ -79,14 +95,91 @@ static u32 self_trap(struct mach_space *space, unsigned int nr)
 		port = mach_host_port;
 		break;
 	}
-	if (!port)
+	return port ? give_send(space, port) : MACH_PORT_NULL;
+}
+
+/* The space of the task that @name is for, or NULL */
+static struct mach_space *task_space(struct mach_space *space, u32 name)
+{
+	struct mach_entry *entry = mach_entry_find(space, name);
+
+	if (!entry || !entry->port || entry->port->kind != MACH_PORT_TASK)
+		return NULL;
+	return entry->port->space;
+}
+
+/*
+ * The port of another process only tells which one it is, as no request can act
+ * on another process. Still, it is only given to those who could trace that
+ * process, because in Darwin it gives full control. A request that does act on
+ * another process will have to check again: the port outlives the check, and
+ * exec of a set-user-ID program keeps it.
+ */
+static u32 task_port_of(struct mach_space *space, struct task_struct *task)
+{
+	struct signal_struct *signal = task->signal;
+	struct mach_space *target;
+	u32 name = MACH_PORT_NULL;
+
+	/* Exec can change the credentials, or end the life of the space */
+	if (down_read_killable(&signal->exec_update_lock))
 		return MACH_PORT_NULL;
-	right = mach_make_send(port);
-	if (mach_right_insert(space, &right, &name)) {
-		mach_right_drop(&right);
-		return MACH_PORT_NULL;
+	/* The check of the access needs the memory of the task */
+	if (!same_thread_group(task, current) &&
+	    (READ_ONCE(task->flags) & PF_EXITING || !darwin_may_control(task)))
+		goto out;
+
+	mach_lock();
+	/* A process with a live thread has yet to call mach_release() */
+	if (test_task_syscall_work(task, DARWIN_ABI) && atomic_read(&signal->live)) {
+		target = mach_space_find(signal) ?: mach_space_create(signal);
+		if (target)
+			name = give_send(space, target->task);
 	}
+	mach_unlock();
+out:
+	up_read(&signal->exec_update_lock);
 	return name;
+}
+
+static int task_for_pid(struct mach_space *space, u32 self, pid_t nr, u32 __user *to)
+{
+	struct task_struct *task = NULL;
+	u32 name = MACH_PORT_NULL;
+	struct pid *pid;
+	bool valid;
+
+	mach_lock();
+	valid = task_space(space, self);
+	mach_unlock();
+	if (valid && nr > 0) {
+		pid = find_get_pid(nr);
+		task = get_pid_task(pid, PIDTYPE_TGID);
+		put_pid(pid);
+	}
+	if (task) {
+		name = task_port_of(space, task);
+		put_task_struct(task);
+	}
+	if (put_user(name, to))
+		return KERN_FAILURE;
+	return name ? KERN_SUCCESS : KERN_FAILURE;
+}
+
+static int pid_for_task(struct mach_space *space, u32 name, s32 __user *to)
+{
+	struct mach_space *target;
+	s32 pid = 0;
+
+	mach_lock();
+	target = task_space(space, name);
+	/* The process has not been reaped, as it still has its space */
+	if (target)
+		pid = pid_vnr(target->key->pids[PIDTYPE_TGID]);
+	mach_unlock();
+	if (put_user(pid ?: -1, to))
+		return KERN_FAILURE;
+	return pid ? KERN_SUCCESS : KERN_FAILURE;
 }
 
 static int timedwait(struct mach_space *space, u32 name, const u32 *signal,
@@ -203,6 +296,10 @@ static long mach_trap(unsigned int nr, struct pt_regs *regs)
 		return timedwait(space, args[0], &signal, args[2], args[3]);
 	case TRAP_MACH_TIMEBASE_INFO:
 		return timebase_info((void __user *)args[0]);
+	case TRAP_TASK_FOR_PID:
+		return task_for_pid(space, args[0], args[1], (void __user *)args[2]);
+	case TRAP_PID_FOR_TASK:
+		return pid_for_task(space, args[0], (void __user *)args[1]);
 	case TRAP_SWTCH_PRI:
 	case TRAP_SWTCH:
 		yield();
@@ -239,7 +336,8 @@ static void mach_fork(struct task_struct *child)
 	for (i = 0; parent && i < TASK_PORT_REGISTER_MAX; i++)
 		inherits |= mach_right_valid(&parent->registered[i]);
 	if (inherits)
-		space = mach_space_create(child->signal);
+		/* Another thread may have asked for the port of the child already */
+		space = mach_space_find(child->signal) ?: mach_space_create(child->signal);
 	if (space) {
 		if (mach_right_valid(&parent->bootstrap))
 			space->bootstrap = mach_make_send(parent->bootstrap.port);

@@ -1787,6 +1787,61 @@ static void test_sessions(void)
 	RPC(task, 3205, port);
 }
 
+static u32 task_for_pid(int pid, int want)
+{
+	u32 name = 0x7777;
+
+	check("task_for_pid", MACH(45, (long)task, (long)pid, P(&name)), want);
+	return name;
+}
+
+/* The ports of other processes */
+static void test_task_for_pid(void)
+{
+	int self = UNIX(20), child, pid = 0;
+	u32 port, name = 0x7777, end[2];
+
+	check("own task", task_for_pid(self, 0), task);
+	check("pid_for_task", MACH(46, (long)task, P(&pid)), 0);
+	check("own pid", pid, self);
+	check("pid 0", task_for_pid(0, 5), 0);
+	check("no process", task_for_pid(99999, 5), 0);
+	check("Linux process", task_for_pid(1, 5), 0);
+	check("not from a task", MACH(45, (long)reply_port, (long)self, P(&name)), 5);
+	check("not a task", MACH(46, (long)reply_port, P(&pid)), 5);
+	check("no pid", pid, -1);
+	check("bad address", MACH(46, (long)task, 1L), 5);
+
+	end[0] = UNIX(42);
+	end[1] = trap_rval2;
+	child = do_fork();
+	if (!child) {
+		/* It has made no trap yet, and ends when told to */
+		UNIX(3, (long)end[0], P(&name), 1L);
+		start_task();
+		UNIX(23, 1000L);
+		name = 0x7777;
+		if (MACH(45, (long)task, (long)self, P(&name)) != 5 || name)
+			do_exit(1);
+		do_exit(0);
+	}
+	port = task_for_pid(child, 0);
+	check("task of a child", port_type(port), TYPE(SEND));
+	check("same name again", task_for_pid(child, 0), port);
+	check("two rights", port_refs(port, SEND), 2);
+	check("pid of the child", MACH(46, (long)port, P(&pid)), 0);
+	check("child", pid, child);
+	check("no request on the child", RPC(port, 3204, 1), 5);
+	UNIX(4, (long)end[1], P(&name), 1L);
+	check("no right on a process of root", wait_for(child), 0);
+	check("child is gone", MACH(46, (long)port, P(&pid)), 5);
+	check("dead task", port_type(port), TYPE(DEAD_NAME));
+	check("no child", task_for_pid(child, 5), 0);
+	RPC(task, 3205, port);
+	UNIX(6, (long)end[0]);
+	UNIX(6, (long)end[1]);
+}
+
 static u32 rand_state = 1;
 
 static u32 rand(u32 n)
@@ -1881,6 +1936,7 @@ static void run(const char *name, long (*how)(long nr, ...))
 	test_thread();
 	test_kevent();
 	test_sessions();
+	test_task_for_pid();
 	test_processes();
 	test_load();
 	test_random();

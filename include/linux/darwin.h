@@ -111,6 +111,12 @@ int darwin_mprotect(unsigned long start, size_t len, unsigned long prot);
  */
 int darwin_thread_terminate(struct pid *thread);
 
+/*
+ * Whether the current process may take control of @task, as with ptrace(). To be
+ * called with the exec_update_lock of @task, as exec can change the answer.
+ */
+bool darwin_may_control(struct task_struct *task);
+
 void darwin_syscall_enter(struct pt_regs *regs);
 void __darwin_fork(struct task_struct *child);
 void __darwin_release(void);

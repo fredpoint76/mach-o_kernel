@@ -20,6 +20,7 @@
 #include <linux/pid.h>
 #include <linux/poll.h>
 #include <linux/posix-timers.h>
+#include <linux/ptrace.h>
 #include <linux/resource.h>
 #include <linux/sched/signal.h>
 #include <linux/sched/task.h>
@@ -1356,6 +1357,13 @@ void __darwin_exec(bool darwin)
 	release_program(darwin);
 	darwin_kqueue_note(DARWIN_NOTE_EXEC);
 }
+
+bool darwin_may_control(struct task_struct *task)
+{
+	lockdep_assert_held(&task->signal->exec_update_lock);
+	return ptrace_may_access(task, PTRACE_MODE_ATTACH_REALCREDS);
+}
+EXPORT_SYMBOL_GPL(darwin_may_control);
 
 int darwin_mprotect(unsigned long start, size_t len, unsigned long prot)
 {
