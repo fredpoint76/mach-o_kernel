@@ -158,7 +158,29 @@ static inline s64 darwin_netif_sysctl(struct darwin_call *call)
 }
 #endif
 
+/* spawn.c */
+s64 darwin_posix_spawn(struct darwin_call *call);
+
+/* shm.c */
+s64 darwin_shm_open(struct darwin_call *call);
+s64 darwin_shm_unlink(struct darwin_call *call);
+
+/* login.c */
+void darwin_login_fork(struct task_struct *child);
+s64 darwin_getlogin(struct darwin_call *call);
+s64 darwin_setlogin(struct darwin_call *call);
+s64 darwin_getauid(struct darwin_call *call);
+s64 darwin_setauid(struct darwin_call *call);
+s64 darwin_getaudit(struct darwin_call *call);
+s64 darwin_setaudit(struct darwin_call *call);
+s64 darwin_getaudit_addr(struct darwin_call *call);
+s64 darwin_setaudit_addr(struct darwin_call *call);
+s64 darwin_audit_session_self(struct darwin_call *call);
+s64 darwin_audit_session_join(struct darwin_call *call);
+s64 darwin_audit_session_port(struct darwin_call *call);
+
 /* kqueue.c */
+void darwin_kqueue_note(u32 note);
 s64 darwin_kqueue(struct darwin_call *call);
 s64 darwin_kevent(struct darwin_call *call);
 void darwin_kqueue_fd_closed(int fd);
@@ -199,6 +221,8 @@ s64 darwin_statfs(struct darwin_call *call);
 s64 darwin_fstatfs(struct darwin_call *call);
 s64 darwin_statfs64(struct darwin_call *call);
 s64 darwin_fstatfs64(struct darwin_call *call);
+s64 darwin_getfsstat(struct darwin_call *call);
+s64 darwin_getfsstat64(struct darwin_call *call);
 s64 darwin_mkfifo(struct darwin_call *call);
 s64 darwin_proc_info(struct darwin_call *call);
 s64 darwin_utimes(struct darwin_call *call);
@@ -598,6 +622,7 @@ struct darwin_sigaltstack64 {
 #define DARWIN_EVFILT_READ	(-1)
 #define DARWIN_EVFILT_WRITE	(-2)
 #define DARWIN_EVFILT_PROC	(-5)
+#define DARWIN_EVFILT_SIGNAL	(-6)
 #define DARWIN_EVFILT_TIMER	(-7)
 #define DARWIN_EVFILT_MACHPORT	(-8)
 #define DARWIN_EVFILT_USER	(-10)
@@ -619,6 +644,8 @@ struct darwin_sigaltstack64 {
 #define DARWIN_NOTE_LOWAT	0x00000001
 /* EVFILT_PROC */
 #define DARWIN_NOTE_EXIT	0x80000000
+#define DARWIN_NOTE_FORK	0x40000000
+#define DARWIN_NOTE_EXEC	0x20000000
 #define DARWIN_NOTE_EXITSTATUS	0x04000000
 /* EVFILT_TIMER */
 #define DARWIN_NOTE_SECONDS	0x00000001

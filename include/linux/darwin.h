@@ -8,6 +8,7 @@
 #include <linux/types.h>
 
 struct module;
+struct signal_struct;
 struct pid;
 struct pid;
 struct wait_queue_entry;
@@ -78,6 +79,13 @@ struct darwin_mach_ops {
 	int (*set_ready)(void *set, u32 name, u32 *port);
 	/* This can be done by any process, even after the end of the first */
 	void (*set_unwatch)(void *set, struct wait_queue_entry *wait);
+	/*
+	 * Give the current process a send right to the port of an audit session,
+	 * which is the same one for all those who ask. Returns -errno.
+	 */
+	int (*session_port)(s32 asid, u32 *name);
+	/* The session that a port of the current process is for, or -EINVAL */
+	int (*port_session)(u32 name, s32 *asid);
 };
 
 #ifdef CONFIG_DARWIN_SYSCALLS
@@ -107,7 +115,9 @@ int darwin_thread_terminate(struct pid *thread);
 void darwin_syscall_enter(struct pt_regs *regs);
 void __darwin_fork(struct task_struct *child);
 void __darwin_release(void);
-void __darwin_exec(void);
+void __darwin_exec(bool darwin);
+void __darwin_signal(struct task_struct *task, int sig);
+void darwin_login_free(struct signal_struct *sig);
 
 static inline bool darwin_abi_enabled(void)
 {
@@ -126,13 +136,10 @@ static inline void darwin_exec(bool darwin)
 {
 	if (!darwin_abi_enabled())
 		return;
+	__darwin_exec(darwin);
 	/* If the new one is for Darwin too, exit still has to call us */
-	if (darwin) {
-		__darwin_exec();
-	} else {
-		__darwin_release();
+	if (!darwin)
 		clear_syscall_work(DARWIN_ABI);
-	}
 }
 
 /* The last thread of the current process exits */
@@ -140,6 +147,19 @@ static inline void darwin_exit(void)
 {
 	if (darwin_abi_enabled())
 		__darwin_release();
+}
+
+/* @task is about to get a signal, or to ignore it. Its siglock is held. */
+static inline void darwin_signal(struct task_struct *task, int sig)
+{
+	if (test_task_syscall_work(task, DARWIN_ABI))
+		__darwin_signal(task, sig);
+}
+
+/* From any context but hard interrupts */
+static inline void darwin_free_signal(struct signal_struct *sig)
+{
+	darwin_login_free(sig);
 }
 
 #else /* !CONFIG_DARWIN_SYSCALLS */
@@ -159,6 +179,8 @@ static inline bool darwin_abi_enabled(void)
 static inline void darwin_fork(struct task_struct *child) { }
 static inline void darwin_exec(bool darwin) { }
 static inline void darwin_exit(void) { }
+static inline void darwin_signal(struct task_struct *task, int sig) { }
+static inline void darwin_free_signal(struct signal_struct *sig) { }
 
 #endif /* CONFIG_DARWIN_SYSCALLS */
 #endif /* _LINUX_DARWIN_H */

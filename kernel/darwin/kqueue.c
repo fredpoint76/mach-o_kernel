@@ -13,8 +13,8 @@
  * Differences with BSD:
  *  - A kqueue cannot be watched by another kqueue. It can be by poll().
  *  - A child process inherits the descriptor, but cannot use it.
- *  - Files, signals, file systems, memory pressure and asynchronous I/O are
- *    missing. Of a process, only its exit can be watched.
+ *  - Files, file systems, memory pressure and asynchronous I/O are
+ *    missing. Of a process, only fork, exec and exit can be watched.
  */
 #include <linux/anon_inodes.h>
 #include <linux/darwin.h>
@@ -90,7 +90,16 @@ struct knote {
 			struct wait_queue_entry	wait;
 			int			status;
 			bool			exited;
+			atomic_t		notes;
+			u32			reported;
 		} proc;
+		struct {
+			struct pid		*pid;
+			struct wait_queue_entry	wait;
+			u32			sig;	/* Linux number */
+			atomic_t		count;
+			int			reported;
+		} signal;
 		struct {
 			const struct darwin_mach_ops *ops;
 			void			*set;
@@ -469,8 +478,24 @@ static const struct filter user_filter = {
 };
 
 /*
- * EVFILT_PROC: the exit of a process
+ * EVFILT_PROC: what happens to a process
  */
+
+/*
+ * Fork, exec and signals use the queue of the process that is there for its exit, with
+ * keys that mean nothing to poll().
+ */
+#define KEY_FORK	((__force __poll_t)0x10000)
+#define KEY_EXEC	((__force __poll_t)0x20000)
+#define KEY_SIGNAL	((__force __poll_t)0x40000)
+#define KEY_SIGNAL_SHIFT 20
+
+/* The current process has done something */
+void darwin_kqueue_note(u32 note)
+{
+	__wake_up(&task_tgid(current)->wait_pidfd, TASK_NORMAL, 0,
+		  poll_to_key(note == DARWIN_NOTE_FORK ? KEY_FORK : KEY_EXEC));
+}
 
 /* The caller is in an RCU read-side critical section */
 static bool pid_exited(struct pid *pid, struct task_struct **task)
@@ -483,8 +508,18 @@ static int proc_wake(struct wait_queue_entry *entry, unsigned int mode, int sync
 		     void *key)
 {
 	struct knote *kn = container_of(entry, struct knote, proc.wait);
+	__poll_t events = key_to_poll(key);
 	struct signal_struct *sig;
 	struct task_struct *task;
+
+	if (events & KEY_SIGNAL)
+		return 0;
+	if (events & (KEY_FORK | KEY_EXEC)) {
+		atomic_or(events & KEY_FORK ? DARWIN_NOTE_FORK : DARWIN_NOTE_EXEC,
+			  &kn->proc.notes);
+		knote_activate(kn);
+		return 0;
+	}
 
 	/* The queue is also woken when the parent has got the status */
 	if (READ_ONCE(kn->proc.exited))
@@ -516,8 +551,11 @@ static int proc_attach(struct knote *kn)
 	struct pid *pid;
 	int ret = 0;
 
-	if (kn->want.fflags & ~(DARWIN_NOTE_EXIT | DARWIN_NOTE_EXITSTATUS))
+	if (kn->want.fflags & ~(DARWIN_NOTE_EXIT | DARWIN_NOTE_EXITSTATUS |
+				DARWIN_NOTE_FORK | DARWIN_NOTE_EXEC))
 		return -EOPNOTSUPP;
+	/* As on BSD: what happened is only reported once */
+	kn->want.flags |= DARWIN_EV_CLEAR;
 
 	pid = kn->want.ident <= INT_MAX ? find_get_pid(kn->want.ident) : NULL;
 	if (!pid)
@@ -542,21 +580,97 @@ static int proc_attach(struct knote *kn)
 static int proc_event(struct knote *kn, struct darwin_kevent *ev,
 		      int __user *scratch)
 {
-	if (!(kn->want.fflags & DARWIN_NOTE_EXIT) ||
-	    !smp_load_acquire(&kn->proc.exited))
-		return 0;
+	u32 notes = atomic_read(&kn->proc.notes) & kn->want.fflags;
 
-	ev->flags |= DARWIN_EV_EOF | DARWIN_EV_ONESHOT;
-	ev->fflags = kn->want.fflags;
-	if (kn->want.fflags & DARWIN_NOTE_EXITSTATUS)
-		ev->data = linux_to_darwin_wait_status(kn->proc.status);
-	return 1;
+	kn->proc.reported = notes;
+	if ((kn->want.fflags & DARWIN_NOTE_EXIT) && smp_load_acquire(&kn->proc.exited)) {
+		notes |= kn->want.fflags & (DARWIN_NOTE_EXIT | DARWIN_NOTE_EXITSTATUS);
+		ev->flags |= DARWIN_EV_EOF | DARWIN_EV_ONESHOT;
+		if (kn->want.fflags & DARWIN_NOTE_EXITSTATUS)
+			ev->data = linux_to_darwin_wait_status(kn->proc.status);
+	}
+	ev->fflags = notes;
+	return notes != 0;
+}
+
+static void proc_done(struct knote *kn)
+{
+	atomic_andnot(kn->proc.reported, &kn->proc.notes);
 }
 
 static const struct filter proc_filter = {
 	.attach	= proc_attach,
 	.detach	= proc_detach,
 	.event	= proc_event,
+	.done	= proc_done,
+};
+
+/*
+ * EVFILT_SIGNAL: how many times the process got a signal, even if it is ignored or
+ * blocked
+ */
+
+/* Called with the siglock of @task held */
+void __darwin_signal(struct task_struct *task, int sig)
+{
+	__poll_t key = KEY_SIGNAL | (__force __poll_t)((u32)sig << KEY_SIGNAL_SHIFT);
+
+	BUILD_BUG_ON(_NSIG << KEY_SIGNAL_SHIFT > (__force u32)EPOLLEXCLUSIVE);
+	__wake_up(&task_tgid(task)->wait_pidfd, TASK_NORMAL, 0, poll_to_key(key));
+}
+
+static int signal_wake(struct wait_queue_entry *entry, unsigned int mode, int sync,
+		       void *key)
+{
+	struct knote *kn = container_of(entry, struct knote, signal.wait);
+	__poll_t events = key_to_poll(key);
+
+	if ((events & KEY_SIGNAL) &&
+	    (__force u32)events >> KEY_SIGNAL_SHIFT == kn->signal.sig) {
+		atomic_inc(&kn->signal.count);
+		knote_activate(kn);
+	}
+	return 0;
+}
+
+static int signal_attach(struct knote *kn)
+{
+	int sig = kn->want.ident < DARWIN_NSIG ? darwin_to_linux_signal(kn->want.ident) : 0;
+
+	if (sig <= 0)
+		return -EINVAL;
+	kn->signal.sig = sig;
+	kn->signal.pid = get_pid(task_tgid(current));
+	kn->want.flags |= DARWIN_EV_CLEAR;
+	init_waitqueue_func_entry(&kn->signal.wait, signal_wake);
+	add_wait_queue(&kn->signal.pid->wait_pidfd, &kn->signal.wait);
+	return 0;
+}
+
+static void signal_detach(struct knote *kn)
+{
+	remove_wait_queue(&kn->signal.pid->wait_pidfd, &kn->signal.wait);
+	put_pid(kn->signal.pid);
+}
+
+static int signal_event(struct knote *kn, struct darwin_kevent *ev,
+			int __user *scratch)
+{
+	kn->signal.reported = atomic_read(&kn->signal.count);
+	ev->data = kn->signal.reported;
+	return kn->signal.reported != 0;
+}
+
+static void signal_done(struct knote *kn)
+{
+	atomic_sub(kn->signal.reported, &kn->signal.count);
+}
+
+static const struct filter signal_filter = {
+	.attach	= signal_attach,
+	.detach	= signal_detach,
+	.event	= signal_event,
+	.done	= signal_done,
 };
 
 /*
@@ -626,6 +740,8 @@ static const struct filter *find_filter(s16 filter)
 		return &user_filter;
 	case DARWIN_EVFILT_PROC:
 		return &proc_filter;
+	case DARWIN_EVFILT_SIGNAL:
+		return &signal_filter;
 	case DARWIN_EVFILT_MACHPORT:
 		return &mach_filter;
 	}

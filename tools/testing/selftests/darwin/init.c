@@ -5,6 +5,7 @@
 #include <fcntl.h>
 #include <linux/seccomp.h>
 #include <net/if.h>
+#include <signal.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/ioctl.h>
@@ -67,11 +68,39 @@ static void loopback_up(void)
 	close(fd);
 }
 
-int main(void)
+/* What posix_spawn() has given to this program, as bits of the exit status */
+static int spawned(void)
+{
+	struct sigaction act;
+	int ret = 1;
+	sigset_t set;
+	char c = 0;
+
+	if (getpgrp() == getpid())
+		ret |= 2;
+	sigprocmask(SIG_BLOCK, NULL, &set);
+	if (sigismember(&set, SIGUSR1))
+		ret |= 4;
+	sigaction(SIGINT, NULL, &act);
+	if (act.sa_handler == SIG_IGN)
+		ret |= 8;
+	if (pread(20, &c, 1, 0) == 1 && c == 'S')
+		ret |= 16;
+	if (fcntl(21, F_GETFD) == 0)
+		ret |= 32;
+	if (fcntl(22, F_GETFD) == 0)
+		ret |= 64;
+	return ret;
+}
+
+int main(int argc, char **argv)
 {
 	struct dirent *entry;
 	DIR *dir;
 	int fd;
+
+	if (argc > 1 && !strcmp(argv[1], "spawned"))
+		return spawned();
 
 	mkdir("/proc", 0755);
 	/* For a file system with holes */

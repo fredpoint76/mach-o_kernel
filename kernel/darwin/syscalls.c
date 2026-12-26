@@ -10,6 +10,7 @@
 #include <linux/darwin.h>
 #include <linux/export.h>
 #include <linux/fcntl.h>
+#include <linux/fdtable.h>
 #include <linux/file.h>
 #include <linux/filelock.h>
 #include <linux/fs.h>
@@ -60,13 +61,60 @@ static s64 darwin_execve(struct darwin_call *call)
 	return ret;
 }
 
+/* The lock comes first: another process may still use the contents */
+static int lock_and_truncate(struct darwin_call *call, int fd, int dflags)
+{
+	const u64 args[DARWIN_MAX_ARGS] = {
+		fd,
+		(dflags & DARWIN_O_EXLOCK ? LOCK_EX : LOCK_SH) |
+		(dflags & DARWIN_O_NONBLOCK ? LOCK_NB : 0),
+	};
+	int ret;
+
+	ret = darwin_linux_syscall(call->abi32, call->abi32 ? DARWIN_NR32(flock) :
+							      DARWIN_NR64(flock), args);
+	if (ret || !(dflags & DARWIN_O_TRUNC))
+		return ret;
+
+	CLASS(fd, f)(fd);
+	if (fd_empty(f))
+		return -EBADF;
+	if (!S_ISREG(file_inode(fd_file(f))->i_mode))
+		return 0;
+	return ksys_ftruncate(fd, 0, 0);
+}
+
 static s64 darwin_open(struct darwin_call *call)
 {
-	int flags = darwin_to_linux_open_flags(call->args[1]);
+	const char __user *path = user_ptr(call->args[0]);
+	int dflags = call->args[1], mode = call->args[2];
+	int flags = darwin_to_linux_open_flags(dflags);
+	bool lock = dflags & (DARWIN_O_SHLOCK | DARWIN_O_EXLOCK);
+	s64 fd, ret;
 
 	if (flags < 0)
 		return flags;
-	return do_sys_open(AT_FDCWD, user_ptr(call->args[0]), flags, call->args[2]);
+	/* Only to watch it, or to have its attributes */
+	if (dflags & DARWIN_O_EVTONLY)
+		flags = O_PATH | (flags & (O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+	/* The link itself, if this is one */
+	if (dflags & DARWIN_O_SYMLINK)
+		flags |= O_NOFOLLOW;
+	if (lock)
+		flags &= ~O_TRUNC;
+
+	fd = do_sys_open(AT_FDCWD, path, flags, mode);
+	if (fd == -ELOOP && (dflags & DARWIN_O_SYMLINK))
+		return do_sys_open(AT_FDCWD, path, O_PATH | O_NOFOLLOW | (flags & O_CLOEXEC), 0);
+	if (fd < 0 || !lock || (flags & O_PATH))
+		return fd;
+
+	ret = lock_and_truncate(call, fd, dflags);
+	if (ret) {
+		close_fd(fd);
+		return ret;
+	}
+	return fd;
 }
 
 static s64 darwin_close(struct darwin_call *call)
@@ -1004,6 +1052,7 @@ static const struct darwin_sysent darwin_sysent[] = {
 	[13]	= LINUX("i", fchdir),
 	[15]	= LINUX("pi", chmod),
 	[16]	= LINUX2("pii", chown32, chown),
+	[18]	= HANDLER("pii", darwin_getfsstat),
 	[20]	= LINUX("", getpid),
 	[23]	= LINUX2("i", setuid32, setuid),
 	[24]	= LINUX2("", getuid32, getuid),
@@ -1041,6 +1090,8 @@ static const struct darwin_sysent darwin_sysent[] = {
 	[46]	= HANDLER("ipp", darwin_sigaction),
 	[47]	= LINUX2("", getgid32, getgid),
 	[48]	= HANDLER("ipp", darwin_sigprocmask),
+	[49]	= HANDLER("pi", darwin_getlogin),
+	[50]	= HANDLER("p", darwin_setlogin),
 	[52]	= HANDLER("p", darwin_sigpending),
 	[53]	= HANDLER("pp", darwin_sigaltstack),
 	[54]	= HANDLER("iip", darwin_ioctl),
@@ -1110,6 +1161,9 @@ static const struct darwin_sysent darwin_sysent[] = {
 	[204]	= LINUX("pp", munlock),
 	[220]	= HANDLER("ppppp", darwin_getattrlist),
 	[230]	= LINUX("pii", poll),
+	[244]	= HANDLER("ppppp", darwin_posix_spawn),
+	[266]	= HANDLER("pii", darwin_shm_open),
+	[267]	= HANDLER("p", darwin_shm_unlink),
 	[301]	= HANDLER("piiqi", darwin_psynch_mutexwait),
 	[302]	= HANDLER("piiqi", darwin_psynch_mutexdrop),
 	/* These two have more arguments, about a mutex, which are not used */
@@ -1134,6 +1188,13 @@ static const struct darwin_sysent darwin_sysent[] = {
 	[344]	= HANDLER("ippp", darwin_getdirentries64),
 	[345]	= HANDLER("pp", darwin_statfs64),
 	[346]	= HANDLER("ip", darwin_fstatfs64),
+	[347]	= HANDLER("pii", darwin_getfsstat64),
+	[353]	= HANDLER("p", darwin_getauid),
+	[354]	= HANDLER("p", darwin_setauid),
+	[355]	= HANDLER("p", darwin_getaudit),
+	[356]	= HANDLER("p", darwin_setaudit),
+	[357]	= HANDLER("pi", darwin_getaudit_addr),
+	[358]	= HANDLER("pi", darwin_setaudit_addr),
 	[360]	= HANDLER("ppppi", darwin_bsdthread_create),
 	[361]	= HANDLER("ppii", darwin_bsdthread_terminate),
 	[362]	= HANDLER("", darwin_kqueue),
@@ -1161,6 +1222,9 @@ static const struct darwin_sysent darwin_sysent[] = {
 	[415]	= HANDLER("ippq", darwin_pwrite),
 	[417]	= LINUX("pii", poll),
 	[423]	= HANDLER("iiiiqi", darwin_semwait_signal),
+	[428]	= HANDLER("", darwin_audit_session_self),
+	[429]	= HANDLER("i", darwin_audit_session_join),
+	[432]	= HANDLER("ip", darwin_audit_session_port),
 };
 
 const struct darwin_sysent *darwin_sysent_lookup(unsigned int nr)
@@ -1255,6 +1319,8 @@ void __darwin_fork(struct task_struct *child)
 {
 	const struct darwin_mach_ops *ops = darwin_mach_ops_get();
 
+	darwin_login_fork(child);
+	darwin_kqueue_note(DARWIN_NOTE_FORK);
 	if (!ops)
 		return;
 	if (ops->fork)
@@ -1262,7 +1328,7 @@ void __darwin_fork(struct task_struct *child)
 	module_put(ops->owner);
 }
 
-static void release_program(bool exec)
+static void release_program(bool keep)
 {
 	const struct darwin_mach_ops *ops;
 
@@ -1272,7 +1338,7 @@ static void release_program(bool exec)
 	ops = darwin_mach_ops_get();
 	if (!ops)
 		return;
-	if (exec && ops->exec)
+	if (keep && ops->exec)
 		ops->exec();
 	else if (ops->release)
 		ops->release();
@@ -1284,9 +1350,11 @@ void __darwin_release(void)
 	release_program(false);
 }
 
-void __darwin_exec(void)
+/* @darwin tells whether the new program is a Darwin one */
+void __darwin_exec(bool darwin)
 {
-	release_program(true);
+	release_program(darwin);
+	darwin_kqueue_note(DARWIN_NOTE_EXEC);
 }
 
 int darwin_mprotect(unsigned long start, size_t len, unsigned long prot)

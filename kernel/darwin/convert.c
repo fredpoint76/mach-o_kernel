@@ -152,18 +152,15 @@ static const struct flag_pair open_flags[] = {
 	{ DARWIN_O_CLOEXEC,	O_CLOEXEC },
 };
 
-/* These change what the caller gets, so do not silently ignore them. */
-#define DARWIN_O_UNSUPPORTED \
-	(DARWIN_O_SHLOCK | DARWIN_O_EXLOCK | DARWIN_O_SYMLINK)
-
-/* Returns the Linux flags or a negative error number. */
+/*
+ * Returns the Linux flags or a negative error number. Those without an equivalent
+ * are for darwin_open().
+ */
 int darwin_to_linux_open_flags(int flags)
 {
 	/* The access modes have the same values, but 3 is special on Linux */
 	if ((flags & DARWIN_O_ACCMODE) == DARWIN_O_ACCMODE)
 		return -EINVAL;
-	if (flags & DARWIN_O_UNSUPPORTED)
-		return -EOPNOTSUPP;
 
 	/* off_t is always 64 bits wide on Darwin */
 	return (flags & DARWIN_O_ACCMODE) | O_LARGEFILE |
