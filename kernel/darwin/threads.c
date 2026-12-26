@@ -692,6 +692,9 @@ static void workq_thread_exit(bool abi32)
 		t = workq_current(wq);
 		if (!t)
 			return;
+		/* Ended by another thread before it asked for an item */
+		if (!t->arrived && !t->active)
+			wq->nr_starting--;
 		workq_stop_active(wq, t);
 		hash_del(&t->hash);
 		wq->nr_threads--;

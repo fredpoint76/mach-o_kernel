@@ -10,7 +10,6 @@
 struct module;
 struct signal_struct;
 struct pid;
-struct pid;
 struct wait_queue_entry;
 struct pt_regs;
 
