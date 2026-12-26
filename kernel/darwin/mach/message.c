@@ -5,6 +5,7 @@
  * Everything is copied, out-of-line memory included. The rights in a message
  * leave the sender when the message does.
  */
+#include <linux/darwin.h>
 #include <linux/cred.h>
 #include <linux/mm.h>
 #include <linux/mman.h>
@@ -354,6 +355,7 @@ static u32 copy_in(struct mach_space *space, void __user *user, u32 size, bool n
 	msg->pid = get_pid(task_tgid(current));
 	msg->uid = cred->uid;
 	msg->euid = cred->euid;
+	darwin_audit_ids(&msg->auid, &msg->asid);
 	msg->gid = cred->gid;
 	msg->egid = cred->egid;
 
@@ -546,13 +548,13 @@ static void fill_trailer(struct mach_msg_trailer *trailer, const struct mach_mes
 	}
 	trailer->sender[0] = from_kuid_munged(ns, msg->euid);
 	trailer->sender[1] = from_kgid_munged(ns, msg->egid);
-	/* There is no audit user id nor session: -1 and 0 */
-	trailer->audit[0] = -1;
+	trailer->audit[0] = msg->auid;
 	trailer->audit[1] = trailer->sender[0];
 	trailer->audit[2] = trailer->sender[1];
 	trailer->audit[3] = from_kuid_munged(ns, msg->uid);
 	trailer->audit[4] = from_kgid_munged(ns, msg->gid);
 	trailer->audit[5] = pid_vnr(msg->pid);
+	trailer->audit[6] = msg->asid;
 }
 
 static u32 copy_out(struct mach_message *msg, void __user *user,

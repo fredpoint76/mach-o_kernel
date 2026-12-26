@@ -346,6 +346,8 @@ static void test_messages(void)
 	check("trailer size", in.body[4], 52);
 	check("trailer sequence", in.body[5], 0);
 	check("trailer pid", in.body[13], UNIX(20));
+	check("trailer, no audit user", in.body[8], -1U);
+	check("trailer, no session", in.body[14], 0);
 	check("reply", send_simple(in.remote, MOVE_SEND_ONCE, 9, 0, 0), 0);
 	check("reply uses the right", port_type(in.remote), 0);
 	check("receive reply", receive(other, 0, sizeof(in), 0), 0);
@@ -1792,12 +1794,24 @@ struct auditinfo {
 
 static void test_sessions(void)
 {
-	struct auditinfo info = { .type = 4, .asid = -1 }, other = { .type = 4, .asid = -1 };
+	struct auditinfo info = { .auid = 501, .type = 4, .asid = -1 }, next = info, other = { .type = 4, .asid = -1 };
 	u32 port, name = 0;
 
 	check("setaudit_addr", UNIX(358, P(&info), 48L), 0);
 	port = UNIX(428);
 	check("session port", port_type(port), TYPE(SEND));
+	/* What is received is what was set when it was sent */
+	name = new_port();
+	send_simple(name, MAKE_SEND, 1, 0, 0);
+	check("setaudit_addr again", UNIX(358, P(&next), 48L), 0);
+	check("receive, sessions", receive(name, 3 << 24, sizeof(in), 0), 0);
+	check("audit user of the sender", in.body[1 + 5], 501);
+	check("session of the sender", in.body[1 + 11], info.asid);
+	send_simple(name, MAKE_SEND, 1, 0, 0);
+	receive(name, 3 << 24, sizeof(in), 0);
+	check("next session of the sender", in.body[1 + 11], next.asid);
+	RPC(task, 3205, name);
+	check("setaudit_addr, back", UNIX(358, P(&info), 48L), 0);
 	check("session port again", UNIX(428), port);
 	check("session port refs", port_refs(port, SEND), 2);
 	check("session of a port", UNIX(429, (long)port), info.asid);

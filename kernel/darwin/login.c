@@ -184,6 +184,17 @@ static void get_audit(struct darwin_auditinfo_addr *audit)
 	hide_mask(audit);
 }
 
+void darwin_audit_ids(u32 *auid, s32 *asid)
+{
+	const struct darwin_login *login;
+
+	guard(spinlock_irq)(&login_lock);
+	login = current->signal->darwin_login;
+	*auid = login ? login->audit.auid : -1;
+	*asid = login ? login->audit.asid : DARWIN_AU_DEFAUDITSID;
+}
+EXPORT_SYMBOL_GPL(darwin_audit_ids);
+
 /* A number of -1 or 0 is for a new session, and is replaced */
 static int set_audit(struct darwin_auditinfo_addr *audit)
 {
