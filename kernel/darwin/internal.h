@@ -139,6 +139,7 @@ s64 darwin_sendmsg(struct darwin_call *call);
 s64 darwin_recvmsg(struct darwin_call *call);
 s64 darwin_setsockopt(struct darwin_call *call);
 s64 darwin_getsockopt(struct darwin_call *call);
+s64 darwin_sendfile(struct darwin_call *call);
 
 /* kqueue.c */
 s64 darwin_kqueue(struct darwin_call *call);

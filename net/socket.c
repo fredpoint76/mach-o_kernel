@@ -813,6 +813,8 @@ static int __sock_sendmsg(struct socket *sock, struct msghdr *msg)
 	int err = security_socket_sendmsg(sock, msg,
 					  msg_data_left(msg));
 
+	if (IS_ENABLED(CONFIG_DARWIN_SYSCALLS) && test_bit(SOCK_NOSIGPIPE, &sock->flags))
+		msg->msg_flags |= MSG_NOSIGNAL;
 	return err ?: sock_sendmsg_nosec(sock, msg);
 }
 
@@ -1261,8 +1263,7 @@ static ssize_t sock_write_iter(struct kiocb *iocb, struct iov_iter *from)
 	if (sock->type == SOCK_SEQPACKET)
 		msg.msg_flags |= MSG_EOR;
 
-	if (iocb->ki_flags & IOCB_NOSIGNAL ||
-	    (IS_ENABLED(CONFIG_DARWIN_SYSCALLS) && test_bit(SOCK_NOSIGPIPE, &sock->flags)))
+	if (iocb->ki_flags & IOCB_NOSIGNAL)
 		msg.msg_flags |= MSG_NOSIGNAL;
 
 	res = __sock_sendmsg(sock, &msg);

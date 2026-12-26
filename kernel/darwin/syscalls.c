@@ -1025,6 +1025,7 @@ static const struct darwin_sysent darwin_sysent[] = {
 	[133]	= HANDLER("ippipi", darwin_sendto),
 	[134]	= LINUX("ii", shutdown),
 	[135]	= HANDLER("iiip", darwin_socketpair),
+	[337]	= HANDLER("iiqppi", darwin_sendfile),
 	[401]	= HANDLER("ipi", darwin_recvmsg),
 	[402]	= HANDLER("ipi", darwin_sendmsg),
 	[403]	= HANDLER("ippipp", darwin_recvfrom),

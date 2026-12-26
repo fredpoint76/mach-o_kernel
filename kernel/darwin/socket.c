@@ -20,6 +20,7 @@
 #include <linux/in.h>
 #include <linux/in6.h>
 #include <linux/net.h>
+#include <linux/sizes.h>
 #include <linux/slab.h>
 #include <linux/socket.h>
 #include <linux/sockios.h>
@@ -597,8 +598,6 @@ static s64 do_send(struct file *file, struct socket *sock, struct msghdr *msg,
 
 	if (flags < 0)
 		return flags;
-	if (test_bit(SOCK_NOSIGPIPE, &sock->flags))
-		flags |= MSG_NOSIGNAL;
 	msg->msg_flags = flags;
 	if (name) {
 		int len = get_address(sock, &addr, name, namelen, false);
@@ -809,6 +808,124 @@ s64 darwin_recvmsg(struct darwin_call *call)
 	}
 	err = put_msghdr(&dmsg, call);
 	return err ?: ret;
+}
+
+/*
+ * Files
+ */
+
+/* i386 has the same fields, with smaller pointers */
+struct darwin_sf_hdtr {
+	u64	headers;
+	s32	hdr_cnt;
+	u64	trailers;
+	s32	trl_cnt;
+};
+
+static int get_hdtr(struct darwin_sf_hdtr *hdtr, u64 uaddr, bool abi32)
+{
+	u32 fields[4];
+
+	if (!uaddr)
+		return 0;
+	if (!abi32)
+		return copy_from_user(hdtr, user_ptr(uaddr), sizeof(*hdtr)) ? -EFAULT : 0;
+	if (copy_from_user(fields, user_ptr(uaddr), sizeof(fields)))
+		return -EFAULT;
+	hdtr->headers = fields[0];
+	hdtr->hdr_cnt = fields[1];
+	hdtr->trailers = fields[2];
+	hdtr->trl_cnt = fields[3];
+	return 0;
+}
+
+static s64 send_iovec(struct darwin_call *call, int fd, u64 iov, int count)
+{
+	const u64 args[6] = { fd, iov, count };
+
+	if (!iov)
+		return 0;
+	return darwin_linux_syscall(call->abi32, call->abi32 ? DARWIN_NR32(writev) :
+							       DARWIN_NR64(writev), args);
+}
+
+/* Everything that is asked for, or the rest of the file for 0. Adds to @sent. */
+static s64 send_file(struct darwin_call *call, int out, int in, u64 pos, u64 count, u64 *sent)
+{
+	s64 __user *scratch = user_ptr(call->args[3]);
+	unsigned int nr = call->abi32 ? DARWIN_NR32(sendfile64) : DARWIN_NR64(sendfile);
+
+	/* The headers count too */
+	while (!count || *sent < count) {
+		u64 chunk = count ? min(count - *sent, SZ_1G) : SZ_1G;
+		const u64 args[6] = { out, in, call->args[3], chunk };
+		s64 pos64 = pos, ret;
+
+		/* The caller has a place for the length: Linux can read the offset there */
+		if (copy_to_user(scratch, &pos64, sizeof(pos64)))
+			return -EFAULT;
+		ret = darwin_linux_syscall(call->abi32, nr, args);
+		if (ret <= 0)
+			return ret;
+		pos += ret;
+		*sent += ret;
+	}
+	return 0;
+}
+
+s64 darwin_sendfile(struct darwin_call *call)
+{
+	int in = call->args[0], out = call->args[1];
+	void __user *ulen = user_ptr(call->args[3]);
+	struct darwin_sf_hdtr hdtr = {};
+	u64 len, sent = 0, result;
+	struct socket *sock;
+	s64 ret;
+
+	CLASS(fd, from)(in);
+	if (fd_empty(from) || !(fd_file(from)->f_mode & FMODE_READ))
+		return -EBADF;
+	if (!S_ISREG(file_inode(fd_file(from))->i_mode))
+		return -EOPNOTSUPP;
+	CLASS(fd, to)(out);
+	sock = get_socket(to);
+	if (IS_ERR(sock))
+		return PTR_ERR(sock);
+	if (sock->type != SOCK_STREAM || (s64)call->args[2] < 0 || !ulen || call->args[5])
+		return -EINVAL;
+	/* Local sockets only have the second state */
+	if (sock->state == SS_UNCONNECTED && READ_ONCE(sock->sk->sk_state) != TCP_ESTABLISHED)
+		return -ENOTCONN;
+	if (copy_from_user(&len, ulen, sizeof(len)))
+		return -EFAULT;
+	if ((s64)len < 0)
+		return -EINVAL;
+	ret = get_hdtr(&hdtr, call->args[4], call->abi32);
+	if (ret)
+		return ret;
+
+	ret = send_iovec(call, out, hdtr.headers, hdtr.hdr_cnt);
+	if (ret >= 0) {
+		sent = ret;
+		ret = send_file(call, out, in, call->args[2], len, &sent);
+	}
+	if (!ret) {
+		ret = send_iovec(call, out, hdtr.trailers, hdtr.trl_cnt);
+		if (ret > 0) {
+			sent += ret;
+			ret = 0;
+		}
+	}
+
+	/* The call can only start again if nothing has changed */
+	result = sent;
+	if (ret == -ERESTARTSYS || ret == -ERESTARTNOINTR || ret == -ERESTARTNOHAND) {
+		if (sent)
+			ret = -EINTR;
+		else
+			result = len;
+	}
+	return copy_to_user(ulen, &result, sizeof(result)) ? -EFAULT : ret;
 }
 
 /*
