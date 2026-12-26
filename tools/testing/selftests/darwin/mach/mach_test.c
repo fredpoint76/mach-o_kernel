@@ -2270,6 +2270,130 @@ static void test_threads_list(void)
 	RPC(task, VM_DEALLOCATE, ADDR(names), ADDR(4));
 }
 
+/* A string in a request: an offset, the size, and whole words */
+static u32 *put_string(u32 *p, const char *string)
+{
+	char *to = (char *)(p + 2);
+	u32 n = 0;
+
+	*p++ = 0;
+	do
+		to[n] = string[n];
+	while (string[n++]);
+	*p = n;
+	while (n & 3)
+		to[n++] = 0;
+	return (u32 *)(to + n);
+}
+
+static u32 from_path(u32 master, const char *path)
+{
+	u32 args[64], n = put_string(args, path) - args;
+
+	check("registry entry", rpc_port(master, 2809, 0, 0, n, args), 0);
+	return reply.body[1];
+}
+
+/* What IORegisterForSystemPower() does */
+static void test_iokit(void)
+{
+	const char root[] = "IOPower:/IOPowerConnection/IOPMrootDomain";
+	u32 master, power, connect, notify, port = new_port(), args[64], *p;
+	const u32 wide = sizeof(long) / 4, id = sizeof(long) == 8 ? 2884 : 2860;
+	struct msg msg;
+
+	check("io_master", rpc_port(MACH(29), 205, 0, 0, 0, 0), 0);
+	master = reply.body[1];
+	check("io_master type", port_type(master), TYPE(SEND));
+	check("no such entry", from_path(master, "IOService:/"), 0);
+	power = from_path(master, root);
+	check("entry type", port_type(power), TYPE(SEND));
+	args[0] = 0;
+	args[1] = 100;
+	check("entry, bad size", rpc_port(master, 2809, 0, 0, 4, args), -304);
+	args[1] = 8;
+	args[2] = args[3] = 0x41414141;
+	check("entry, no end", rpc_port(master, 2809, 0, 0, 4, args), -304);
+	check("entry, not the master", RPC(power, 2809, 0, 1, 0), 4);
+
+	msg = (struct msg){ .bits = COPY_SEND | MAKE_SEND_ONCE << 8 | COMPLEX, .remote = power,
+			    .local = reply_port, .id = 2877,
+			    .body = { 2, task, 0, COPY_SEND << 16,
+				      OOL(0, 0, 1 << 24 | 1 << 8), 0, 1, 0, 0, 1, 0 } };
+	check("io_service_open", mach_msg(&msg, SEND_MSG | RCV_MSG, 24 + 4 * (10 + OOL_WORDS),
+					  sizeof(msg), reply_port, 0), 0);
+	check("io_service_open, id", msg.id, 2977);
+	check("io_service_open, size", msg.size, 24 + 4 * 7);
+	check("io_service_open, result", msg.body[6], 0);
+	connect = msg.body[1];
+	check("connection type", port_type(connect), TYPE(SEND));
+	check("old io_service_open", RPC_RIGHT(power, 2815, COPY_SEND, task, 0), 0);
+	RPC(task, 3205, reply.body[1]);
+	check("open, not a task", RPC_RIGHT(power, 2815, COPY_SEND, power, 0),
+	      (s32)0xe00002c2);
+
+	p = put_string(args, "IOAppPowerStateInterest");
+	*p++ = 8;
+	p += 8 * wide;
+	check("interest", rpc_port(power, id, MAKE_SEND, port, p - args, args), 0);
+	notify = reply.body[1];
+	check("notification type", port_type(notify), TYPE(SEND));
+	check("interest, too short", rpc_port(power, id, MAKE_SEND, port, p - args - 1, args), -304);
+	p = put_string(args, "Nothing");
+	*p++ = 0;
+	check("interest, unknown", rpc_port(power, id, MAKE_SEND, port, p - args, args),
+	      (s32)0xe00002c7);
+	check("no notification", receive(port, RCV_TIMEOUT, sizeof(in), 20), 0x10004003);
+	check("release the notification", RPC(task, 3206, notify), 0);
+	check("notification is gone", port_type(notify), 0);
+	check("io_service_close", rpc_port(connect, 2816, 0, 0, 0, 0), 0);
+	RPC(task, 3205, connect);
+	RPC(task, 3205, power);
+	RPC(task, 3205, master);
+	RPC(task, 3205, port);
+}
+
+static void test_task_name(void)
+{
+	u32 name = 0x7777, other = 0, end[2], pid = 0, port;
+	int child;
+
+	check("own task name", MACH(44, (long)task, (long)UNIX(20), P(&name)), 0);
+	check("task name type", port_type(name), TYPE(SEND));
+	check("task name is another port", name != task, 1);
+	check("task name, no control", RPC(name, 3204, 1), 4);
+	check("task name, no pid", MACH(46, (long)name, P(&pid)), 5);
+	check("task name, no process", MACH(44, (long)task, 99999L, P(&other)), 5);
+	check("task name, null", other, 0);
+	end[0] = UNIX(42);
+	end[1] = trap_rval2;
+	child = do_fork();
+	if (!child) {
+		start_task();
+		UNIX(3, (long)end[0], P(&name), 1L);
+		UNIX(23, 1000L);
+		do_exit(MACH(44, (long)task, (long)UNIX(39), P(&name)) == 5 && !name ? 0 : 1);
+	}
+	check("task name of a child", MACH(44, (long)task, (long)child, P(&other)), 0);
+	port = new_port();
+	check("notify its end", RPC_RIGHT(task, 3213, MAKE_SEND_ONCE, port, other, 72, 0), 0);
+	UNIX(4, (long)end[1], P(&name), 1L);
+	check("no name of a process of root", wait_for(child), 0);
+	check("end of the child", receive(port, RCV_TIMEOUT, sizeof(in), 1000), 0);
+	check("end of the child, id", in.id, 72);
+	check("dead task name", port_type(other), TYPE(DEAD_NAME));
+	RPC(task, 3205, other);
+	RPC(task, 3205, name);
+
+	check("set_exception_ports", RPC_RIGHT(task, 3413, MAKE_SEND, port, 0x400, 0x80000001, 7), 0);
+	check("set_exception_ports, bad mask", RPC_RIGHT(task, 3413, MAKE_SEND, port, 1, 1, 7), 4);
+	check("set_exception_ports, bad kind", RPC_RIGHT(task, 3413, MAKE_SEND, port, 2, 4, 7), 4);
+	check("set_exception_ports, none", RPC_RIGHT(task, 3413, COPY_SEND, 0, 2, 0, 0), 0);
+	RPC(task, 3205, port);
+	UNIX(6, (long)end[0]);
+	UNIX(6, (long)end[1]);
+}
+
 static u32 rand_state = 1;
 
 static u32 rand(u32 n)
@@ -2367,6 +2491,8 @@ static void run(const char *name, long (*how)(long nr, ...))
 	test_task_for_pid();
 	test_shared_memory();
 	test_threads_list();
+	test_iokit();
+	test_task_name();
 	test_processes();
 	test_load();
 	test_random();

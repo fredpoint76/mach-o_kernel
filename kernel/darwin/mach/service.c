@@ -3,7 +3,7 @@
  * Requests to the kernel: messages sent to the port of a kernel object.
  *
  * The layout of requests and replies is the one that the interface generator
- * of Mach gives them, for these definitions: mach_host 200, clock 1000,
+ * of Mach gives them, for these definitions: mach_host 200, clock 1000, iokit 2800,
  * mach_port 3200, task 3400, thread_act 3600, vm_map 3800 and mach_vm 4800. The
  * reply is on its way before the send returns.
  */
@@ -15,6 +15,7 @@
 #include <linux/mm.h>
 #include <linux/param.h>
 #include <linux/slab.h>
+#include <linux/string.h>
 #include <linux/timekeeping.h>
 #include <linux/topology.h>
 
@@ -22,6 +23,10 @@
 
 #define MAX_RESULTS	(1 + DARWIN_THREAD_STATE_MAX)
 
+#define IO_ADD_INTEREST_64 2884	/* The reference has 64-bit values */
+#define IO_STRING_MAX	512
+#define IO_NAME_MAX	128
+#define IO_ASYNC_REF_MAX 8
 #define VM_MAP_64	3826	/* The offset has 64 bits */
 
 struct call {
@@ -29,6 +34,7 @@ struct call {
 	struct mach_space	*space;
 	struct mach_port	*port;
 	const u32		*args;
+	unsigned int		nr_args;
 	/* In the request: a right, or an array of them */
 	struct mach_right	*right;
 	unsigned int		nr_rights;
@@ -410,6 +416,22 @@ static int ports_lookup(struct call *call)
 		if (mach_right_valid(&call->space->registered[i]))
 			call->ports[i] = mach_make_send(call->space->registered[i].port);
 	mach_unlock();
+	return KERN_SUCCESS;
+}
+
+/*
+ * As nothing sends exceptions, whom they would go to does not matter. This is not
+ * remembered, so a program that asks finds none.
+ */
+static int task_set_exception_ports(struct call *call)
+{
+	u32 behavior = call->args[1] & ~MACH_EXCEPTION_CODES;
+
+	if (call->args[0] & ~EXC_MASK_VALID)
+		return KERN_INVALID_ARGUMENT;
+	if (mach_right_valid(call->right) &&
+	    (behavior < EXCEPTION_DEFAULT || behavior > EXCEPTION_STATE_IDENTITY))
+		return KERN_INVALID_ARGUMENT;
 	return KERN_SUCCESS;
 }
 
@@ -859,6 +881,105 @@ static int vm_purgable64(struct call *call)
 	return purgable(call, arg64(call, 0), call->args + 2);
 }
 
+/*
+ * IOKit, for programs that want to know when the computer goes to sleep. They
+ * find the root of power management, open it and ask for notifications, but none
+ * is ever sent. There is nothing else: no other service, and no driver.
+ */
+
+static int host_get_io_master(struct call *call)
+{
+	set_right(call, mach_io_master_port);
+	return KERN_SUCCESS;
+}
+
+/*
+ * A string is in the message with an offset, which is not used, and its size. It
+ * takes whole words. Returns how many words there are up to its end, or 0.
+ */
+static unsigned int get_string(const struct call *call, u32 max, const char **string)
+{
+	u32 size = call->args[1];
+
+	if (!size || size > max || call->nr_args - 2 < DIV_ROUND_UP(size, sizeof(u32)))
+		return 0;
+	*string = (const char *)(call->args + 2);
+	if (strnlen(*string, size) == size)
+		return 0;
+	return 2 + DIV_ROUND_UP(size, sizeof(u32));
+}
+
+/* It is not an error if there is no such entry */
+static int io_registry_entry_from_path(struct call *call)
+{
+	const char *path;
+
+	if (get_string(call, IO_STRING_MAX, &path) != call->nr_args)
+		return MIG_BAD_ARGUMENTS;
+	set_right(call, strcmp(path, "IOPower:/IOPowerConnection/IOPMrootDomain") ?
+			NULL : mach_io_power_port);
+	return KERN_SUCCESS;
+}
+
+/* It goes away with the last right */
+static int new_io_object(struct call *call, enum mach_port_kind kind)
+{
+	struct mach_port *port;
+
+	mach_lock();
+	port = mach_port_alloc(kind);
+	if (port) {
+		set_right(call, port);
+		mach_port_put(port);
+	}
+	mach_unlock();
+	return port ? KERN_SUCCESS : KERN_RESOURCE_SHORTAGE;
+}
+
+/* 64-bit programs have their own request, with a larger reference */
+static int io_service_add_interest_notification(struct call *call)
+{
+	static const char * const interests[] = {
+		"IOGeneralInterest", "IOBusyInterest", "IOAppPowerStateInterest",
+		"IOPriorityPowerStateInterest",
+	};
+	const char *interest;
+	unsigned int words;
+
+	words = get_string(call, IO_NAME_MAX, &interest);
+	/* A reference for the program itself comes after its size */
+	if (!words || words == call->nr_args || call->args[words] > IO_ASYNC_REF_MAX ||
+	    call->nr_args - words - 1 !=
+	    call->args[words] * (call->id == IO_ADD_INTEREST_64 ? 2 : 1))
+		return MIG_BAD_ARGUMENTS;
+	if (match_string(interests, ARRAY_SIZE(interests), interest) < 0)
+		return IO_RETURN_UNSUPPORTED;
+	return new_io_object(call, MACH_PORT_IO_NOTIFY);
+}
+
+static int io_service_open(struct call *call)
+{
+	if (!mach_right_valid(call->right) || call->right->port->kind != MACH_PORT_TASK)
+		return IO_RETURN_BAD_ARGUMENT;
+	return new_io_object(call, MACH_PORT_IO_CONNECT);
+}
+
+/* The result is apart from whether the request worked */
+static int io_service_open_extended(struct call *call)
+{
+	int ret = io_service_open(call);
+
+	if (ret)
+		set_right(call, NULL);
+	set_result(call, ret);
+	return KERN_SUCCESS;
+}
+
+static int io_service_close(struct call *call)
+{
+	return KERN_SUCCESS;
+}
+
 struct service {
 	u32			id;
 	enum mach_port_kind	kind;
@@ -866,6 +987,7 @@ struct service {
 		NO_RIGHT,
 		ONE_RIGHT,	/* A port descriptor */
 		RIGHTS,		/* A descriptor of an array */
+		RIGHT_AND_MEMORY, /* A port descriptor, then memory which is not used */
 	}			rights;
 	u8			nr_args;	/* 32-bit words */
 	/* If not 0, this argument is the size of an array that comes after it */
@@ -874,13 +996,25 @@ struct service {
 	int			(*handler)(struct call *call);
 	/* Whether it checks by itself that it can act on another process */
 	bool			remote;
+	/* There can be more words, whose number it checks by itself */
+	bool			variable;
 };
 
 static const struct service services[] = {
 	{ 200,	MACH_PORT_HOST,		NO_RIGHT,	2, .handler = host_info },
 	{ 202,	MACH_PORT_HOST,		NO_RIGHT,	0, .handler = host_page_size },
+	{ 205,	MACH_PORT_HOST,		NO_RIGHT,	0, .handler = host_get_io_master },
 	{ 206,	MACH_PORT_HOST,		NO_RIGHT,	1, .handler = host_get_clock_service },
 	{ 1000,	MACH_PORT_CLOCK,	NO_RIGHT,	0, .handler = clock_get_time },
+	{ 2809,	MACH_PORT_IO_MASTER,	NO_RIGHT,	2, .variable = true,
+	  .handler = io_registry_entry_from_path },
+	{ 2815,	MACH_PORT_IO_POWER,	ONE_RIGHT,	1, .handler = io_service_open },
+	{ 2816,	MACH_PORT_IO_CONNECT,	NO_RIGHT,	0, .handler = io_service_close },
+	{ 2860,	MACH_PORT_IO_POWER,	ONE_RIGHT,	3, .variable = true,
+	  .handler = io_service_add_interest_notification },
+	{ 2877,	MACH_PORT_IO_POWER,	RIGHT_AND_MEMORY, 4, .handler = io_service_open_extended },
+	{ IO_ADD_INTEREST_64, MACH_PORT_IO_POWER, ONE_RIGHT, 3, .variable = true,
+	  .handler = io_service_add_interest_notification },
 	{ 3201,	MACH_PORT_TASK,		NO_RIGHT,	1, .handler = port_type },
 	{ 3204,	MACH_PORT_TASK,		NO_RIGHT,	1, .handler = port_allocate },
 	{ 3205,	MACH_PORT_TASK,		NO_RIGHT,	1, .handler = port_destroy },
@@ -902,6 +1036,7 @@ static const struct service services[] = {
 	{ 3404,	MACH_PORT_TASK,		NO_RIGHT,	0, .handler = ports_lookup },
 	{ 3409,	MACH_PORT_TASK,		NO_RIGHT,	1, .handler = task_get_special_port },
 	{ 3410,	MACH_PORT_TASK,		ONE_RIGHT,	1, .handler = task_set_special_port },
+	{ 3413,	MACH_PORT_TASK,		ONE_RIGHT,	3, .handler = task_set_exception_ports },
 	{ 3414,	MACH_PORT_TASK,		NO_RIGHT,	1, .handler = task_get_exception_ports },
 	{ 3418,	MACH_PORT_TASK,		NO_RIGHT,	2, .handler = semaphore_create },
 	{ 3419,	MACH_PORT_TASK,		ONE_RIGHT,	0, .handler = semaphore_destroy },
@@ -940,7 +1075,7 @@ static int do_call(struct call *call, struct mach_message *request)
 {
 	const struct service *service = NULL;
 	unsigned int i, words = 0, size = request->body_size / sizeof(u32);
-	unsigned int nr_args;
+	unsigned int nr_args, nr_descriptors;
 
 	for (i = 0; i < ARRAY_SIZE(services); i++)
 		if (services[i].id == request->header.id)
@@ -951,6 +1086,7 @@ static int do_call(struct call *call, struct mach_message *request)
 		return MIG_BAD_ID;
 	}
 
+	nr_descriptors = service->rights == RIGHT_AND_MEMORY ? 2 : service->rights != NO_RIGHT;
 	nr_args = service->nr_args;
 	if (nr_args)
 		words += NDR_WORDS;
@@ -960,17 +1096,21 @@ static int do_call(struct call *call, struct mach_message *request)
 			return MIG_BAD_ARGUMENTS;
 		nr_args += call->args[service->array];
 	}
-	if (size != words + nr_args ||
-	    request->nr_descriptors != (service->rights != NO_RIGHT) ||
-	    !!(request->header.bits & MACH_MSGH_BITS_COMPLEX) != request->nr_descriptors)
+	if (size < words + nr_args || (size != words + nr_args && !service->variable) ||
+	    request->nr_descriptors != nr_descriptors ||
+	    !!(request->header.bits & MACH_MSGH_BITS_COMPLEX) != !!nr_descriptors)
 		return MIG_BAD_ARGUMENTS;
 	if (service->rights != NO_RIGHT) {
 		if (request->descriptors[0].type !=
-		    (service->rights == ONE_RIGHT ? MACH_MSG_PORT_DESCRIPTOR :
-						    MACH_MSG_OOL_PORTS_DESCRIPTOR))
+		    (service->rights == RIGHTS ? MACH_MSG_OOL_PORTS_DESCRIPTOR :
+						 MACH_MSG_PORT_DESCRIPTOR))
+			return MIG_BAD_ARGUMENTS;
+		if (nr_descriptors == 2 && request->descriptors[1].type != MACH_MSG_OOL_DESCRIPTOR)
 			return MIG_BAD_ARGUMENTS;
 		call->right = mach_descriptor_rights(&request->descriptors[0], &call->nr_rights);
 	}
+
+	call->nr_args = size - words;
 
 	if (call->port->kind != service->kind)
 		return KERN_INVALID_ARGUMENT;

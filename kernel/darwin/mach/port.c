@@ -35,6 +35,8 @@ static DEFINE_HASHTABLE(spaces, 8);
 
 struct mach_port *mach_host_port;
 struct mach_port *mach_clock_ports[2];
+struct mach_port *mach_io_master_port;
+struct mach_port *mach_io_power_port;
 
 void mach_lock(void)
 {
@@ -1251,7 +1253,7 @@ void mach_space_clean(struct mach_space *space)
 		cond_resched();
 	}
 	list_for_each_entry_safe(port, next, &space->objects, object) {
-		if (port == space->task ||
+		if (port == space->task || port == space->task_name ||
 		    (port->kind == MACH_PORT_THREAD && port->thread == task_pid(current))) {
 			if (port->kind == MACH_PORT_THREAD)
 				mach_thread_release(port);
@@ -1286,8 +1288,12 @@ int __init mach_port_init(void)
 	unsigned int i;
 
 	mach_host_port = mach_port_alloc(MACH_PORT_HOST);
-	if (!mach_host_port)
+	mach_io_master_port = mach_port_alloc(MACH_PORT_IO_MASTER);
+	mach_io_power_port = mach_port_alloc(MACH_PORT_IO_POWER);
+	if (!mach_host_port || !mach_io_master_port || !mach_io_power_port) {
+		mach_port_exit();
 		return -ENOMEM;
+	}
 	for (i = 0; i < ARRAY_SIZE(mach_clock_ports); i++) {
 		mach_clock_ports[i] = mach_port_alloc(MACH_PORT_CLOCK);
 		if (!mach_clock_ports[i]) {
@@ -1319,5 +1325,10 @@ void mach_port_exit(void)
 	for (i = 0; i < ARRAY_SIZE(mach_clock_ports); i++)
 		if (mach_clock_ports[i])
 			mach_port_put(mach_clock_ports[i]);
-	mach_port_put(mach_host_port);
+	if (mach_io_power_port)
+		mach_port_put(mach_io_power_port);
+	if (mach_io_master_port)
+		mach_port_put(mach_io_master_port);
+	if (mach_host_port)
+		mach_port_put(mach_host_port);
 }

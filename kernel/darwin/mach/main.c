@@ -9,6 +9,7 @@
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
 
 #include <linux/compat.h>
+#include <linux/cred.h>
 #include <linux/darwin.h>
 #include <linux/module.h>
 #include <linux/pid.h>
@@ -32,6 +33,7 @@ enum {
 	TRAP_SEMAPHORE_WAIT_SIGNAL	= 37,
 	TRAP_SEMAPHORE_TIMEDWAIT	= 38,
 	TRAP_SEMAPHORE_TIMEDWAIT_SIGNAL	= 39,
+	TRAP_TASK_NAME_FOR_PID		= 44,
 	TRAP_TASK_FOR_PID		= 45,
 	TRAP_PID_FOR_TASK		= 46,
 	TRAP_SWTCH_PRI			= 59,
@@ -56,6 +58,7 @@ static const u8 trap_nr_args[] = {
 	[TRAP_SEMAPHORE_WAIT_SIGNAL]		= 2,
 	[TRAP_SEMAPHORE_TIMEDWAIT]		= 3,
 	[TRAP_SEMAPHORE_TIMEDWAIT_SIGNAL]	= 4,
+	[TRAP_TASK_NAME_FOR_PID]		= 3,
 	[TRAP_TASK_FOR_PID]			= 3,
 	[TRAP_PID_FOR_TASK]			= 2,
 	[TRAP_THREAD_SWITCH]			= 3,
@@ -130,6 +133,31 @@ void mach_control_end(struct task_struct *task)
 	up_read(&task->signal->exec_update_lock);
 }
 
+/* With the exec_update_lock of @task, as exec can end the life of its space */
+static u32 give_task_port(struct mach_space *space, struct task_struct *task, bool name_only)
+{
+	struct signal_struct *signal = task->signal;
+	struct mach_space *target = NULL;
+	struct mach_port *port = NULL;
+	u32 name = MACH_PORT_NULL;
+
+	mach_lock();
+	/* A process with a live thread has yet to call mach_release() */
+	if (test_task_syscall_work(task, DARWIN_ABI) && atomic_read(&signal->live))
+		target = mach_space_find(signal) ?: mach_space_create(signal);
+	if (target && name_only) {
+		if (!target->task_name)
+			target->task_name = mach_object_create(target, MACH_PORT_TASK_NAME);
+		port = target->task_name;
+	} else if (target) {
+		port = target->task;
+	}
+	if (port)
+		name = give_send(space, port);
+	mach_unlock();
+	return name;
+}
+
 /*
  * The port of another process only tells which one it is. Still, it is only given
  * to those who could trace that process, because in Darwin it gives full control.
@@ -138,26 +166,46 @@ void mach_control_end(struct task_struct *task)
  */
 static u32 task_port_of(struct mach_space *space, struct task_struct *task)
 {
-	struct signal_struct *signal = task->signal;
-	struct mach_space *target;
-	u32 name = MACH_PORT_NULL;
+	u32 name;
 
 	if (!mach_control_begin(task))
 		return MACH_PORT_NULL;
-
-	mach_lock();
-	/* A process with a live thread has yet to call mach_release() */
-	if (test_task_syscall_work(task, DARWIN_ABI) && atomic_read(&signal->live)) {
-		target = mach_space_find(signal) ?: mach_space_create(signal);
-		if (target)
-			name = give_send(space, target->task);
-	}
-	mach_unlock();
+	name = give_task_port(space, task, false);
 	mach_control_end(task);
 	return name;
 }
 
-static int task_for_pid(struct mach_space *space, u32 self, pid_t nr, u32 __user *to)
+/*
+ * The other port of a task gives no control. It is mostly for the notification
+ * when the process ends. Root gets it, and others for their own processes.
+ */
+static bool may_get_name(struct task_struct *task)
+{
+	const struct cred *cred = current_cred();
+	bool same;
+
+	rcu_read_lock();
+	same = uid_eq(cred->euid, __task_cred(task)->euid) &&
+	       uid_eq(cred->uid, __task_cred(task)->uid);
+	rcu_read_unlock();
+	return same || capable(CAP_SYS_PTRACE);
+}
+
+static u32 task_name_port_of(struct mach_space *space, struct task_struct *task)
+{
+	struct signal_struct *signal = task->signal;
+	u32 name = MACH_PORT_NULL;
+
+	if (down_read_killable(&signal->exec_update_lock))
+		return MACH_PORT_NULL;
+	if (same_thread_group(task, current) || may_get_name(task))
+		name = give_task_port(space, task, true);
+	up_read(&signal->exec_update_lock);
+	return name;
+}
+
+static int task_for_pid(struct mach_space *space, u32 self, pid_t nr, u32 __user *to,
+			bool name_only)
 {
 	struct task_struct *task = NULL;
 	u32 name = MACH_PORT_NULL;
@@ -173,7 +221,7 @@ static int task_for_pid(struct mach_space *space, u32 self, pid_t nr, u32 __user
 		put_pid(pid);
 	}
 	if (task) {
-		name = task_port_of(space, task);
+		name = name_only ? task_name_port_of(space, task) : task_port_of(space, task);
 		put_task_struct(task);
 	}
 	if (put_user(name, to))
@@ -311,8 +359,10 @@ static long mach_trap(unsigned int nr, struct pt_regs *regs)
 		return timedwait(space, args[0], &signal, args[2], args[3]);
 	case TRAP_MACH_TIMEBASE_INFO:
 		return timebase_info((void __user *)args[0]);
+	case TRAP_TASK_NAME_FOR_PID:
 	case TRAP_TASK_FOR_PID:
-		return task_for_pid(space, args[0], args[1], (void __user *)args[2]);
+		return task_for_pid(space, args[0], args[1], (void __user *)args[2],
+				    nr == TRAP_TASK_NAME_FOR_PID);
 	case TRAP_PID_FOR_TASK:
 		return pid_for_task(space, args[0], (void __user *)args[1]);
 	case TRAP_SWTCH_PRI:

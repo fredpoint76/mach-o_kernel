@@ -35,6 +35,8 @@
 
 #define MIG_BAD_ID			(-303)
 #define MIG_BAD_ARGUMENTS		(-304)
+#define IO_RETURN_BAD_ARGUMENT		((int)0xe00002c2)
+#define IO_RETURN_UNSUPPORTED		((int)0xe00002c7)
 
 /* mach_msg_return_t */
 #define MACH_MSG_SUCCESS		0
@@ -217,6 +219,9 @@ struct mig_ndr_record {
 
 #define EXC_MASK_VALID			0x7fe
 #define EXC_TYPES_MAX			32
+#define EXCEPTION_DEFAULT		1
+#define EXCEPTION_STATE_IDENTITY	3
+#define MACH_EXCEPTION_CODES		0x80000000	/* Added to one of these */
 
 #define SWITCH_OPTION_NONE		0
 #define SWITCH_OPTION_DEPRESS		1

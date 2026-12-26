@@ -51,6 +51,12 @@ enum mach_port_kind {
 	MACH_PORT_SEMAPHORE,
 	MACH_PORT_SESSION,	/* Of audit: only something to show */
 	MACH_PORT_MEMORY,	/* A memory object, which never changes */
+	MACH_PORT_TASK_NAME,	/* Tells which task it is, without control of it */
+	/* What there is of IOKit: the way in, the root of power management */
+	MACH_PORT_IO_MASTER,
+	MACH_PORT_IO_POWER,
+	MACH_PORT_IO_CONNECT,	/* An open service */
+	MACH_PORT_IO_NOTIFY,	/* A notification that never comes */
 };
 
 /* A right outside of any space. It owns a reference on the port. */
@@ -173,6 +179,7 @@ struct mach_space {
 	struct list_head	objects;
 	unsigned int		nr_objects;
 	struct mach_port	*task;
+	struct mach_port	*task_name;	/* NULL until it is asked for */
 	struct mach_right	bootstrap;
 	struct mach_right	registered[TASK_PORT_REGISTER_MAX];
 };
@@ -246,6 +253,8 @@ int __init mach_port_init(void);
 void mach_port_exit(void);
 extern struct mach_port *mach_host_port;
 extern struct mach_port *mach_clock_ports[2];
+extern struct mach_port *mach_io_master_port;
+extern struct mach_port *mach_io_power_port;
 
 struct mach_port *mach_port_alloc(enum mach_port_kind kind);
 struct mach_port *mach_port_get(struct mach_port *port);
