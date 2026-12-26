@@ -241,6 +241,27 @@ static void test_mmap(void)
 	OK("mprotect", 0, 74, r, 4096L, 1L);
 	OK("munmap", 0, 73, r, 8192L);
 
+	/* i386 programs get low addresses, from the bottom */
+	p = (u8 *)SYS(197, 0L, 0x100000L, 3L, 0x1002L, -1L, Q(0));
+	r = SYS(197, 0L, 0x100000L, 3L, 0x1002L, -1L, Q(0));
+#ifdef __i386__
+	check("low address", P(p) >= 0x10000000 && P(p) < 0x40000000, 1);
+	check("above", r > P(p), 1);
+#else
+	check("high address", P(p) >> 32 != 0 && r >> 32 != 0, 1);
+	check("below", r < P(p), 1);
+#endif
+	OK("fixed", P(p) + 0x1000, 197, P(p) + 0x1000, 4096L, 3L, 0x1012L, -1L, Q(0));
+	OK("munmap", 0, 73, P(p), 0x100000L);
+	OK("munmap", 0, 73, r, 0x100000L);
+#ifdef __i386__
+	/* More than there is below 2 GB: above, and then nothing */
+	p = (u8 *)SYS(197, 0L, 0x70000000L, 0L, 0x1042L, -1L, Q(0));
+	check("large", trap_cf, 0);
+	check("crosses 2 GB", (u32)p < 0x80000000 && (u32)p + 0x70000000 > 0x80000000, 1);
+	OK("munmap", 0, 73, P(p), 0x70000000L);
+#endif
+
 	fd = SYS(5, P("/m"), 0x602L, 0600L);
 	for (int i = 0; i < 3; i++) {
 		page[0] = 'a' + i;
@@ -3332,6 +3353,28 @@ static void test_mac(void)
 	FAIL("bad address", 14, 381, 1L, 0L, 0L);
 }
 
+static void test_initgroups(void)
+{
+	static u32 many[17];
+	u32 groups[16] = { 97, 12 }, got_groups[16] = {};
+	int pid = do_fork();
+
+	if (pid) {
+		check("groups of a child", exit_status(pid), 0);
+		return;
+	}
+	pid = failures;
+	OK("initgroups", 0, 243, 2L, P(groups), 0x61L);
+	OK("getgroups", 2, 79, 16L, P(got_groups));
+	check("both", (got_groups[0] == 97 && got_groups[1] == 12) ||
+	      (got_groups[0] == 12 && got_groups[1] == 97), 1);
+	FAIL("initgroups, too many", 22, 243, 17L, P(many), 0x61L);
+	FAIL("initgroups, bad address", 14, 243, 2L, 1L, 0x61L);
+	SYS(23, 1000L);
+	FAIL("initgroups, no permission", 1, 243, 2L, P(groups), 0x61L);
+	do_exit(failures != pid);
+}
+
 static void test_open_flags(void)
 {
 	char buf[4] = {};
@@ -3624,6 +3667,8 @@ static void run(const char *name, long (*fn)(long nr, ...))
 	test_attributes();
 	section("security modules");
 	test_mac();
+	section("groups");
+	test_initgroups();
 	section("open flags");
 	test_open_flags();
 	section("identities");

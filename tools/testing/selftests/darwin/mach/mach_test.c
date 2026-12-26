@@ -639,6 +639,9 @@ static void test_memory(void)
 	check("vm_allocate", RPC(task, VM_ALLOCATE, ADDR(0), ADDR(10000), 1), 0);
 	address = RESULT_ADDR;
 	check("vm_allocate, zero", *(u32 *)(address + 8192), 0);
+#ifdef __i386__
+	check("vm_allocate, from the bottom", address >> 28 && address < 0x40000000, 1);
+#endif
 	*(u32 *)(address + 8192) = 5;
 	check("vm_protect", RPC(task, VM_PROTECT, ADDR(address), ADDR(4096), 0, 1), 0);
 	check("vm_protect, read only", UNIX(116, (long)address, 0L), 14);
@@ -2222,6 +2225,9 @@ static void test_shared_memory(void)
 	check("deallocate nothing in a child", RPC(port, VM_DEALLOCATE, ADDR(FREE), ADDR(0)), 0);
 	check("new memory in the child", RPC_RIGHT(port, VM_MAP, COPY_SEND, 0, ADDR(0), ADDR(8192),
 						   ADDR(0), 1, ADDR(0), 0, 3, 7, 1), 0);
+#ifdef __i386__
+	check("from the bottom", RESULT_ADDR >> 28 && RESULT_ADDR < 0x40000000, 1);
+#endif
 	check("not over it", RPC_RIGHT(port, VM_MAP, COPY_SEND, 0, ADDR(RESULT_ADDR), ADDR(4096),
 				       ADDR(0), 0, ADDR(0), 0, 3, 7, 1), 3);
 	check("object at a chosen address",
