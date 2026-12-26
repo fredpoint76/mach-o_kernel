@@ -10,7 +10,9 @@ config DARWIN_SYSCALLS
 
 	  A program that asks to be confined with sandbox_init() is told that
 	  it is, but nothing confines it: its profile is ignored. The kernel
-	  logs the first request.
+	  logs the first request. Services that ask what the sandbox of a
+	  program allows, with sandbox_check(), are told that it allows
+	  everything.
 
 	  This needs a loader for Mach-O binaries to be of any use. Mach traps
 	  are not implemented here, only routed.

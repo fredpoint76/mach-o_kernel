@@ -890,13 +890,40 @@ static s64 darwin_select(struct darwin_call *call)
 }
 
 #define DARWIN_SANDBOX_SET_PROFILE	0
+#define DARWIN_SANDBOX_CHECK		2
+
+/*
+ * sandbox_check(): may this process do something, as far as its sandbox is
+ * concerned? The answer goes to the address in the first word, 0 to allow it.
+ * As no process is confined, all of them may do everything.
+ *
+ * There is no public source for this. What is known comes from the arguments
+ * that 64-bit programs of Mac OS X 10.7 give: the second word is the process,
+ * and the others, which are ignored, tell what it wants to do.
+ */
+static int sandbox_check(u64 uargs, bool abi32)
+{
+	u64 args[2];
+
+	if (copy_from_user(args, user_ptr(uargs), sizeof(args)))
+		return -EFAULT;
+	/* These would not be 64-bit words */
+	if (upper_32_bits(args[1]) || (abi32 && upper_32_bits(args[0])))
+		return -EINVAL;
+	scoped_guard(rcu) {
+		if (!find_task_by_vpid(args[1]))
+			return -ESRCH;
+	}
+	return put_user(0ULL, (u64 __user *)user_ptr(args[0]));
+}
 
 /*
  * __mac_syscall(char *policy, int call, void *arg): call a security module.
  *
- * Only for sandbox_init(), which confines a process: the daemons of Mac OS X
- * 10.7 stop if it fails. It does nothing. Those who trust the profile of a
- * program have to confine it by other means, so say it in the log.
+ * Only for sandbox_check(), and for sandbox_init(), which confines a process:
+ * the daemons of Mac OS X 10.7 stop if it fails. It does nothing. Those who trust
+ * the profile of a program have to confine it by other means, so say it in the
+ * log.
  */
 static s64 darwin_mac_syscall(struct darwin_call *call)
 {
@@ -908,7 +935,11 @@ static s64 darwin_mac_syscall(struct darwin_call *call)
 		return len;
 	if (len == sizeof(policy))
 		return -ENAMETOOLONG;
-	if (strcmp(policy, "Sandbox") || call->args[1] != DARWIN_SANDBOX_SET_PROFILE)
+	if (strcmp(policy, "Sandbox"))
+		return -ENOSYS;
+	if (call->args[1] == DARWIN_SANDBOX_CHECK)
+		return sandbox_check(call->args[2], call->abi32);
+	if (call->args[1] != DARWIN_SANDBOX_SET_PROFILE)
 		return -ENOSYS;
 	if (!call->args[2])
 		return -EFAULT;
