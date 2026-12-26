@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0
 config DARWIN_SYSCALLS
 	bool "Darwin (Mac OS X) BSD system calls"
-	depends on X86 && MMU && FILE_LOCKING
+	depends on X86 && MMU && FILE_LOCKING && POSIX_TIMERS
 	help
 	  Let processes started from a Darwin binary use the BSD system calls
 	  of XNU: arguments, flags, structures, signal numbers and error

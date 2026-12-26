@@ -234,4 +234,7 @@ static inline void posixtimer_sigqueue_getref(struct sigqueue *q) { }
 static inline void posixtimer_sigqueue_putref(struct sigqueue *q) { }
 #endif /* !CONFIG_POSIX_TIMERS */
 
+/* setitimer() */
+int do_setitimer(int which, struct itimerspec64 *value, struct itimerspec64 *ovalue);
+
 #endif

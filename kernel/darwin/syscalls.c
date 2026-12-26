@@ -18,6 +18,7 @@
 #include <linux/nospec.h>
 #include <linux/pid.h>
 #include <linux/poll.h>
+#include <linux/posix-timers.h>
 #include <linux/resource.h>
 #include <linux/sched/signal.h>
 #include <linux/sched/task.h>
@@ -927,13 +928,67 @@ static s64 darwin_semwait_signal(struct darwin_call *call)
 	}
 }
 
+/* Without a new value, this only reads the timer */
+static s64 darwin_setitimer(struct darwin_call *call)
+{
+	struct darwin_timeval32 tv32[2];
+	struct darwin_timeval64 tv64[2];
+	struct itimerspec64 timer;
+	u64 value = call->args[1];
+
+	if (value && call->abi32) {
+		if (copy_from_user(tv32, user_ptr(value), sizeof(tv32)))
+			return -EFAULT;
+		FILL_TIMEVAL(tv64[0], tv32[0]);
+		FILL_TIMEVAL(tv64[1], tv32[1]);
+	} else if (value && copy_from_user(tv64, user_ptr(value), sizeof(tv64))) {
+		return -EFAULT;
+	}
+	if (call->args[2]) {
+		s64 ret;
+
+		call->args[1] = call->args[2];
+		ret = LINUX_CALL(call, getitimer);
+		if (ret)
+			return ret;
+	}
+	if (!value)
+		return 0;
+
+	for (int i = 0; i < 2; i++)
+		if (tv64[i].tv_sec < 0 || (u32)tv64[i].tv_usec >= USEC_PER_SEC)
+			return -EINVAL;
+	timer.it_interval.tv_sec = tv64[0].tv_sec;
+	timer.it_interval.tv_nsec = tv64[0].tv_usec * NSEC_PER_USEC;
+	timer.it_value.tv_sec = tv64[1].tv_sec;
+	timer.it_value.tv_nsec = tv64[1].tv_usec * NSEC_PER_USEC;
+	return do_setitimer(call->args[0], &timer, NULL);
+}
+
+#define DARWIN_CS_OPS_STATUS	0
+#define DARWIN_CS_OPS_KILL	3
+
+/* No program has a valid signature, and none is checked */
+static s64 darwin_csops(struct darwin_call *call)
+{
+	u32 ops = call->args[1];
+
+	if (ops > DARWIN_CS_OPS_KILL)
+		return -EINVAL;
+	if (call->args[0]) {
+		guard(rcu)();
+		if (!find_task_by_vpid(call->args[0]))
+			return -ESRCH;
+	}
+	if (ops == DARWIN_CS_OPS_STATUS)
+		return put_user(0, (u32 __user *)user_ptr(call->args[2]));
+	return 0;
+}
+
 #define HANDLER(types, handler)	{ .args = types, .fn = handler }
 #define LINUX2(types, name32, name64) \
 	{ .args = types, .linux32 = DARWIN_NR32(name32), .linux64 = DARWIN_NR64(name64) }
 #define LINUX(types, name)	LINUX2(types, name, name)
-/* For structures that only match on i386 so far */
-#define LINUX32(types, name) \
-	{ .args = types, .linux32 = DARWIN_NR32(name), .linux64 = -1 }
 
 static const struct darwin_sysent darwin_sysent[] = {
 	[1]	= LINUX("i", exit_group),
@@ -1001,8 +1056,9 @@ static const struct darwin_sysent darwin_sysent[] = {
 	[80]	= LINUX2("ip", setgroups32, setgroups),
 	[81]	= LINUX("", getpgrp),
 	[82]	= LINUX("ii", setpgid),
-	[83]	= LINUX32("ipp", setitimer),
-	[86]	= LINUX32("ip", getitimer),
+	[83]	= HANDLER("ipp", darwin_setitimer),
+	/* On x86_64, microseconds have 32 bits and are followed by a hole */
+	[86]	= LINUX("ip", getitimer),
 	[89]	= HANDLER("", darwin_getdtablesize),
 	[90]	= HANDLER("ii", darwin_dup2),
 	[92]	= HANDLER("iip", darwin_fcntl),
@@ -1032,6 +1088,7 @@ static const struct darwin_sysent darwin_sysent[] = {
 	[154]	= HANDLER("ippq", darwin_pwrite),
 	[157]	= HANDLER("pp", darwin_statfs),
 	[158]	= HANDLER("ip", darwin_fstatfs),
+	[169]	= HANDLER("iipp", darwin_csops),
 	[181]	= LINUX2("i", setgid32, setgid),
 	[182]	= HANDLER("i", darwin_setegid),
 	[183]	= HANDLER("i", darwin_seteuid),
