@@ -149,7 +149,6 @@ static void test_errors(void)
 	FAIL("write EFAULT", 14, 4, 1L, 16L, 4L);
 	FAIL("rmdir ENOTEMPTY", 66, 137, P("/dir"));
 	FAIL("unknown call", 78, 500);
-	FAIL("open O_EXLOCK", 45, 5, P("/tmp/f"), 0x20L, 0L);
 }
 
 static void test_convention(void)
@@ -1158,7 +1157,7 @@ struct kevent {
 	unsigned long	udata;
 };
 
-enum { READ = -1, WRITE = -2, VNODE = -4, PROC = -5, TIMER = -7, USER = -10, VM = -12 };
+enum { READ = -1, WRITE = -2, VNODE = -4, PROC = -5, SIGNAL = -6, TIMER = -7, USER = -10, VM = -12 };
 enum {
 	ADD = 1, DELETE = 2, ENABLE = 4, DISABLE = 8, ONESHOT = 0x10, CLEAR = 0x20,
 	RECEIPT = 0x40, DISPATCH = 0x80, ERROR = 0x4000, EV_EOF = 0x8000,
@@ -1345,7 +1344,7 @@ static void test_kevent_others(void)
 	check("proc add", change(pid, PROC, ADD, NOTE_EXIT | NOTE_EXITSTATUS, 0), 0);
 	check("proc runs", events(4, 0), 0);
 	check("proc exit", events(4, -1), 1);
-	check("proc flags", got[0].flags, ADD | ONESHOT | EV_EOF);
+	check("proc flags", got[0].flags, ADD | CLEAR | ONESHOT | EV_EOF);
 	check("proc fflags", got[0].fflags, NOTE_EXIT | NOTE_EXITSTATUS);
 	check("proc status", got[0].data, 3 << 8);
 	check("proc once", events(4, 0), 0);
@@ -2831,6 +2830,389 @@ static void test_proc_info(void)
 	FAIL("something else", 22, 336, 2L, pid, 99L, Q(0), P(path), 1024L);
 }
 
+struct spawnattr {
+	short flags;
+	u32 sigdefault, sigmask;
+	int pgroup, binprefs[4];
+	void *ports;
+	int pcontrol;
+};
+
+struct spawn_action {
+	int type, fd, oflag;
+	u16 mode;
+	char path[1024];
+};
+
+struct spawn_desc {
+	unsigned long attr_size;
+	struct spawnattr *attr;
+	unsigned long actions_size;
+	void *actions;
+	unsigned long ports_size;
+	void *ports;
+};
+
+static int exit_status(long pid)
+{
+	int status = -1;
+
+	SYS(7, CARG(pid), P(&status), 0L, 0L);
+	return status;
+}
+
+static void test_spawn(void)
+{
+	char *argv[] = { "/init", "spawned", 0 };
+	static struct { int alloc, count; struct spawn_action action[4]; } actions;
+	struct spawnattr attr = {};
+	struct spawn_desc desc = { sizeof(attr), &attr };
+	long file = SYS(5, P("/tmp/spawn"), 0xa02L, 0600L), pid;
+	u32 child = 0;
+
+	SYS(4, file, P("S"), 1L);
+	/* Without anything, and the errors, after which there is no process */
+	OK("posix_spawn", 0, 244, P(&child), P(argv[0]), 0L, P(argv), P(argv + 2));
+	check("its status", exit_status(child), 1 << 8);
+	FAIL("no such program", 2, 244, P(&child), P("/nope"), 0L, P(argv), P(argv + 2));
+	FAIL("nothing to wait for", 10, 7, -1L, 0L, 0L, 0L);
+	FAIL("bad descriptor", 14, 244, P(&child), P(argv[0]), 1L, P(argv), P(argv + 2));
+	OK("no place for the process", 0, 244, 0L, P(argv[0]), 0L, P(argv), P(argv + 2));
+	check("its status", exit_status(-1), 1 << 8);
+
+	/* SIGINT is ignored, as it would be by a new program */
+	set_handler(2, (void *)1, 0, 0);
+	SYS(90, file, 21L);
+	SYS(90, file, 22L);
+	attr.flags = 2 | 8;
+	attr.sigmask = 1U << 29;
+	actions.count = 1;
+	actions.action[0] = (struct spawn_action) { 0, 20, 0, 0, "/tmp/spawn" };
+	desc.actions = &actions;
+	desc.actions_size = 8 + 1040;
+	OK("attributes", 0, 244, P(&child), P(argv[0]), P(&desc), P(argv), P(argv + 2));
+	check("their status", exit_status(child), 127 << 8);
+	FAIL("not open here", 9, 6, 20L);
+
+	/* Close 21 by default, keep 22, and SIGINT is back */
+	attr.flags = 4 | 0x4000;
+	attr.sigdefault = 1U << 1;
+	actions.count = 3;
+	actions.action[1] = (struct spawn_action) { 3, 22 };
+	actions.action[2] = (struct spawn_action) { 2, 22, 23 };
+	desc.actions_size = 8 + 3 * 1040;
+	OK("close by default", 0, 244, P(&child), P(argv[0]), P(&desc), P(argv), P(argv + 2));
+	check("its status", exit_status(child), (1 | 16 | 64) << 8);
+	check("still open here", SYS(92, 21L, 1L, 0L), 0);
+	attr.flags = 0;
+	actions.action[2] = (struct spawn_action) { 1, 21 };
+	OK("close", 0, 244, P(&child), P(argv[0]), P(&desc), P(argv), P(argv + 2));
+	check("its status", exit_status(child), (1 | 8 | 16 | 64) << 8);
+
+	actions.action[2].fd = 99;
+	FAIL("action that fails", 9, 244, P(&child), P(argv[0]), P(&desc), P(argv), P(argv + 2));
+	actions.action[2].type = 7;
+	FAIL("unknown action", 22, 244, P(&child), P(argv[0]), P(&desc), P(argv), P(argv + 2));
+	actions.count = 4;
+	FAIL("more than the size", 22, 244, P(&child), P(argv[0]), P(&desc), P(argv), P(argv + 2));
+	FAIL("nothing to wait for", 10, 7, -1L, 0L, 0L, 0L);
+
+	/* Instead of the current program */
+	actions.count = 1;
+	attr.flags = 0x40;
+	pid = do_fork();
+	if (!pid) {
+		SYS(244, 0L, P("/nope"), P(&desc), P(argv), P(argv + 2));
+		if (!trap_cf)
+			do_exit(99);
+		SYS(244, 0L, P(argv[0]), P(&desc), P(argv), P(argv + 2));
+		do_exit(98);
+	}
+	check("replaced", exit_status(pid), (1 | 8 | 16 | 32 | 64) << 8);
+
+	attr.flags = 0x80;
+	OK("suspended", 0, 244, P(&child), P(argv[0]), P(&desc), P(argv), P(argv + 2));
+	{
+		int status = 0;
+
+		OK("wait for the stop", child, 7, CARG(child), P(&status), 2L, 0L);
+		check("stopped", status, 17 << 8 | 0x7f);
+		SYS(37, CARG(child), 19L);
+		check("its status", exit_status(child), (1 | 8 | 16 | 32 | 64) << 8);
+	}
+
+	set_handler(2, 0, 0, 0);
+	SYS(10, P("/tmp/spawn"));
+	SYS(6, 21L);
+	SYS(6, 22L);
+	SYS(6, file);
+}
+
+static void test_shm(void)
+{
+	long a, b;
+	char buf[4] = {};
+
+	SYS(267, P("com.apple/shared"));
+	FAIL("shm_open, missing", 2, 266, P("com.apple/shared"), 2L, 0L);
+	a = SYS(266, P("com.apple/shared"), 0xa02L, 0600L);
+	check("shm_open", trap_cf, 0);
+	check("closed by exec", SYS(92, a, 1L, 0L), 1);
+	FAIL("shm_open, exists", 17, 266, P("com.apple/shared"), 0xa02L, 0600L);
+	OK("ftruncate", 0, 201, a, Q(4096));
+	b = SYS(266, P("com.apple/shared"), 2L, 0L);
+	check("shm_open, again", trap_cf, 0);
+	{
+		char *one = (char *)SYS(197, 0L, 4096L, 3L, 1L, a, Q(0));
+		char *two;
+
+		check("mmap", trap_cf, 0);
+		two = (char *)SYS(197, 0L, 4096L, 3L, 1L, b, Q(0));
+		check("mmap, again", trap_cf, 0);
+		one[5] = 'z';
+		check("shared", two[5], 'z');
+		SYS(73, P(one), 4096L);
+		SYS(73, P(two), 4096L);
+	}
+	FAIL("shm_open, another name", 2, 266, P("/com.apple/shared"), 2L, 0L);
+	FAIL("shm_open, long name", 63, 266, P("1234567890123456789012345678901"), 0x202L, 0600L);
+	OK("shm_unlink", 0, 267, P("com.apple/shared"));
+	FAIL("shm_unlink, missing", 22, 267, P("com.apple/shared"));
+	FAIL("shm_open, removed", 2, 266, P("com.apple/shared"), 2L, 0L);
+	OK("still there", 1, 153, b, P(buf), 1L, Q(5));
+	check("contents", buf[0], 'z');
+	SYS(6, a);
+	SYS(6, b);
+}
+
+static void test_mounts(void)
+{
+	static u8 list[8][2168];
+	long count, small = 0;
+
+	count = SYS(347, 0L, 0L, 2L);
+	check("getfsstat64 carry", trap_cf, 0);
+	check("root, proc and tmp", count >= 3, 1);
+	OK("getfsstat64", count, 347, P(list), CARG(sizeof(list)), 2L);
+	check("root", same((char *)list[0] + 88, "/"), 1);
+	for (int i = 0; i < count; i++)
+		small += same((char *)list[i] + 88, "/tmp") && same((char *)list[i] + 72, "tmpfs");
+	check("/tmp", small, 1);
+	OK("getfsstat64, cut", 1, 347, P(list), 2168L + 100, 2L);
+	FAIL("getfsstat64, bad address", 14, 347, 1L, 2168L, 2L);
+	OK("getfsstat", count, 18, P(list), CARG(sizeof(list)), 2L);
+	check("root", same((char *)list + (sizeof(long) == 4 ? 75 : 119), "/"), 1);
+}
+
+static void test_open_flags(void)
+{
+	char buf[4] = {};
+	long fd, other;
+
+	fd = SYS(5, P("/tmp/o"), 0xa02L | 0x20, 0600L);
+	check("open O_EXLOCK", trap_cf, 0);
+	SYS(4, fd, P("abc"), 3L);
+	FAIL("open O_SHLOCK, locked", 35, 5, P("/tmp/o"), 0x10L | 4, 0L);
+	FAIL("open O_EXLOCK, no truncation", 35, 5, P("/tmp/o"), 0x422L | 4, 0L);
+	OK("contents", 3, 153, fd, P(buf), 4L, Q(0));
+	SYS(6, fd);
+	fd = SYS(5, P("/tmp/o"), 0x10L | 4, 0L);
+	check("open O_SHLOCK", trap_cf, 0);
+	other = SYS(5, P("/tmp/o"), 0x10L | 4, 0L);
+	check("open O_SHLOCK, both", trap_cf, 0);
+	SYS(6, fd);
+	SYS(6, other);
+	fd = SYS(5, P("/tmp/o"), 0x422L, 0L);
+	check("open O_EXLOCK, truncate", trap_cf, 0);
+	OK("no contents", 0, 153, fd, P(buf), 4L, Q(0));
+	SYS(6, fd);
+
+	SYS(57, P("/tmp/o"), P("/tmp/l"));
+	fd = SYS(5, P("/tmp/l"), 0x200000L, 0L);
+	check("open O_SYMLINK", trap_cf, 0);
+	{
+		static u8 st[256];
+
+		OK("fstat64", 0, 339, fd, P(st));
+		check("a link", *(u16 *)(st + 4) & 0170000, 0120000);
+	}
+	SYS(6, fd);
+	fd = SYS(5, P("/tmp/o"), 0x200002L, 0L);
+	check("open O_SYMLINK, a file", trap_cf, 0);
+	OK("write", 1, 4, fd, P("a"), 1L);
+	SYS(6, fd);
+	fd = SYS(5, P("/tmp/o"), 0x8000L, 0L);
+	check("open O_EVTONLY", trap_cf, 0);
+	FAIL("read O_EVTONLY", 9, 3, fd, P(buf), 1L);
+	SYS(6, fd);
+	SYS(10, P("/tmp/l"));
+	SYS(10, P("/tmp/o"));
+}
+
+#define NOTE_FORK	0x40000000U
+#define NOTE_EXEC	0x20000000U
+
+static void test_kevent_exec(void)
+{
+	char *argv[] = { "/init", "spawned", 0 };
+	int go[2], pid, child, status;
+
+	kq = SYS(362);
+	make_pipe(go);
+	pid = do_fork();
+	if (!pid) {
+		char c;
+
+		SYS(3, CARG(go[0]), P(&c), 1L);
+		child = do_fork();
+		if (!child)
+			do_exit(0);
+		SYS(7, CARG(child), P(&status), 0L, 0L);
+		SYS(3, CARG(go[0]), P(&c), 1L);
+		SYS(59, P(argv[0]), P(argv), P(argv + 2));
+		do_exit(99);
+	}
+	check("unknown note", change(pid, PROC, ADD, 1, 0), 45);
+	check("add", change(pid, PROC, ADD, NOTE_FORK | NOTE_EXEC | NOTE_EXIT, 0), 0);
+	check("nothing yet", events(4, 20), 0);
+	SYS(4, CARG(go[1]), P("a"), 1L);
+	check("fork", events(4, 5000), 1);
+	check("fork notes", got[0].fflags, NOTE_FORK);
+	check("fork flags", got[0].flags, ADD | CLEAR);
+	check("only once", events(4, 20), 0);
+	SYS(4, CARG(go[1]), P("a"), 1L);
+	check("exec", events(4, 5000), 1);
+	check("exec notes", got[0].fflags & ~NOTE_EXIT, NOTE_EXEC);
+	if (!(got[0].fflags & NOTE_EXIT)) {
+		check("exit", events(4, 5000), 1);
+		check("exit notes", got[0].fflags, NOTE_EXIT);
+	}
+	check("exit flags", got[0].flags, ADD | CLEAR | ONESHOT | EV_EOF);
+	check("status", exit_status(pid), 1 << 8);
+	SYS(6, CARG(go[0]));
+	SYS(6, CARG(go[1]));
+	SYS(6, CARG(kq));
+}
+
+static void test_kevent_signals(void)
+{
+	long self = SYS(20);
+	int pid;
+
+	kq = SYS(362);
+	set_handler(30, (void *)1, 0, 0);
+	check("signal 0", change(0, SIGNAL, ADD, 0, 0), 22);
+	check("signal 32", change(32, SIGNAL, ADD, 0, 0), 22);
+	check("add", change(30, SIGNAL, ADD, 0, 0), 0);
+	check("nothing yet", events(4, 0), 0);
+	SYS(37, self, 30L);
+	SYS(37, self, 30L);
+	check("ignored signal", events(4, 0), 1);
+	check("its number", got[0].ident, 30);
+	check("times", got[0].data, 2);
+	check("flags", got[0].flags, ADD | CLEAR);
+	check("only once", events(4, 0), 0);
+	set_handler(30, 0, 0, 0);
+
+	/* No zombie, but the parent can know */
+	set_handler(20, (void *)1, 0, 0);
+	check("add SIGCHLD", change(20, SIGNAL, ADD, 0, 0), 0);
+	pid = do_fork();
+	if (!pid)
+		do_exit(0);
+	check("SIGCHLD", events(4, 5000), 1);
+	check("its number", got[0].ident, 20);
+	set_handler(20, 0, 0, 0);
+	SYS(6, CARG(kq));
+}
+
+struct auditinfo_addr {
+	u32 auid, mask[2];
+	int port;
+	u32 type, addr[4];
+	int asid;
+	u64 flags;
+};
+
+static void test_login(void)
+{
+	struct auditinfo_addr info = {}, other = {};
+	struct { u32 auid, mask[2]; int port; u32 addr; int asid; } old = {};
+	static char name[400], longest[400];
+	int first, pid;
+	u32 auid = 0;
+
+	/* Each run changes them for good: do this in a child */
+	pid = do_fork();
+	if (pid) {
+		check("login checks of a child", exit_status(pid), 0);
+		return;
+	}
+	pid = failures;
+	name[0] = 'x';
+	OK("getlogin, none", 0, 49, P(name), 255L);
+	check("empty", name[0], 0);
+	OK("setlogin", 0, 50, P("fred"));
+	name[2] = name[3] = 'x';
+	OK("getlogin", 0, 49, P(name), 400L);
+	check("name", same(name, "fred"), 1);
+	for (int i = 0; i < 399; i++)
+		longest[i] = 'a';
+	FAIL("setlogin, too long", 22, 50, P(longest));
+	FAIL("setlogin, bad address", 14, 50, 0L);
+
+	OK("getaudit_addr", 0, 357, P(&info), 48L);
+	check("no user", info.auid, ~0U);
+	check("no session", info.asid, 0);
+	check("IPv4", info.type, 4);
+	FAIL("no port for no session", 22, 428);
+	info.auid = 501;
+	info.asid = -1;
+	info.flags = 0x10;
+	info.type = 5;
+	FAIL("unknown type", 22, 358, P(&info), 48L);
+	info.type = 4;
+	OK("setaudit_addr", 0, 358, P(&info), 48L);
+	first = info.asid;
+	check("new session", first >= 100000, 1);
+	OK("getaudit_addr", 0, 357, P(&other), 48L);
+	check("user", other.auid, 501);
+	check("same session", other.asid, first);
+	check("session flags", other.flags, 0x10);
+	OK("getauid", 0, 353, P(&auid));
+	check("user", auid, 501);
+	auid = 502;
+	OK("setauid", 0, 354, P(&auid));
+	OK("getaudit", 0, 355, P(&old));
+	check("user", old.auid, 502);
+	check("same session", old.asid, first);
+	old.asid = 0;
+	OK("setaudit", 0, 356, P(&old));
+	check("another session", old.asid > first, 1);
+	FAIL("port of an unknown session", 22, 432, 5L, P(&auid));
+
+	/* Inherited, and private to the child afterwards */
+	first = do_fork();
+	if (!first) {
+		SYS(357, P(&other), 48L);
+		SYS(49, P(name), 255L);
+		if (other.asid != old.asid || !same(name, "fred"))
+			do_exit(1);
+		SYS(50, P("other"));
+		do_exit(0);
+	}
+	check("inherited", exit_status(first), 0);
+	SYS(49, P(name), 255L);
+	check("name after the child", same(name, "fred"), 1);
+
+	SYS(23, 1000L);
+	FAIL("setlogin, no permission", 1, 50, P("root"));
+	FAIL("setaudit_addr, no permission", 1, 358, P(&info), 48L);
+	OK("getaudit_addr", 0, 357, P(&other), 48L);
+	check("hidden mask", other.mask[0], ~0U);
+	do_exit(failures != pid);
+}
+
 static void run(const char *name, long (*fn)(long nr, ...))
 {
 	int before = failures, before_checks = checks;
@@ -2883,6 +3265,19 @@ static void run(const char *name, long (*fn)(long nr, ...))
 	test_csops();
 	test_gethostuuid();
 	test_proc_info();
+	section("spawn");
+	test_spawn();
+	section("process events");
+	test_kevent_exec();
+	test_kevent_signals();
+	section("shared memory");
+	test_shm();
+	section("mounts");
+	test_mounts();
+	section("open flags");
+	test_open_flags();
+	section("login");
+	test_login();
 	if (failures == before) {
 		put("ok ");
 		put(name);
