@@ -3504,6 +3504,20 @@ static void test_login(void)
 	check("another session", old.asid > first, 1);
 	FAIL("port of an unknown session", 22, 432, 5L, P(&auid));
 
+	/* A session lasts as long as there is a process in it */
+	other = (struct auditinfo_addr){ .asid = old.asid };
+	OK("auditon", 0, 351, 32L, P(&other), 48L);
+	check("user", other.auid, 502);
+	check("same session", other.asid, old.asid);
+	check("mask", other.mask[0], 0);
+	other.asid = first;
+	FAIL("auditon, no one is there", 22, 351, 32L, P(&other), 48L);
+	other.asid = -1;
+	FAIL("auditon, unknown session", 22, 351, 32L, P(&other), 48L);
+	FAIL("auditon, bad length", 22, 351, 32L, P(&other), 47L);
+	FAIL("auditon, bad address", 14, 351, 32L, 1L, 48L);
+	FAIL("auditon, another command", 78, 351, 33L, P(&other), 48L);
+
 	/* Inherited, and private to the child afterwards */
 	first = do_fork();
 	if (!first) {
@@ -3522,6 +3536,10 @@ static void test_login(void)
 	FAIL("setlogin, no permission", 1, 50, P("root"));
 	FAIL("setaudit_addr, no permission", 1, 358, P(&info), 48L);
 	OK("getaudit_addr", 0, 357, P(&other), 48L);
+	check("hidden mask", other.mask[0], ~0U);
+	other = (struct auditinfo_addr){ .asid = old.asid };
+	OK("auditon, no permission needed", 0, 351, 32L, P(&other), 48L);
+	check("user", other.auid, 502);
 	check("hidden mask", other.mask[0], ~0U);
 	do_exit(failures != pid);
 }
