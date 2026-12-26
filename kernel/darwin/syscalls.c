@@ -50,7 +50,12 @@ static void __user *user_ptr(u64 arg)
 
 static s64 darwin_sys_fork(struct darwin_call *call)
 {
-	return darwin_arch_fork();
+	return darwin_arch_fork(false);
+}
+
+static s64 darwin_sys_vfork(struct darwin_call *call)
+{
+	return darwin_arch_fork(true);
 }
 
 static s64 darwin_execve(struct darwin_call *call)
@@ -1092,6 +1097,7 @@ static const struct darwin_sysent darwin_sysent[] = {
 	[59]	= HANDLER("ppp", darwin_execve),
 	[60]	= LINUX("i", umask),
 	[65]	= HANDLER("ppi", darwin_msync),
+	[66]	= HANDLER("", darwin_sys_vfork),
 	[73]	= LINUX("pp", munmap),
 	[74]	= LINUX("ppi", mprotect),
 	[75]	= HANDLER("ppi", darwin_madvise),

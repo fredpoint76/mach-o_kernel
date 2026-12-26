@@ -72,10 +72,16 @@ s64 darwin_linux_syscall(bool abi32, unsigned int nr, const u64 *args)
 /*
  * The child is told apart by a second return value of 1. It gets 0 as the first
  * one, where XNU gives its own pid, which the libSystem stub overwrites.
+ *
+ * With @vfork, it has the memory of its parent, which waits for it to run another
+ * program or to exit.
  */
-s64 darwin_arch_fork(void)
+s64 darwin_arch_fork(bool vfork)
 {
-	struct kernel_clone_args args = { .exit_signal = SIGCHLD };
+	struct kernel_clone_args args = {
+		.flags		= vfork ? CLONE_VFORK | CLONE_VM : 0,
+		.exit_signal	= SIGCHLD,
+	};
 	struct pt_regs *regs = current_pt_regs();
 	unsigned long dx = regs->dx, flags = regs->flags;
 	pid_t pid;

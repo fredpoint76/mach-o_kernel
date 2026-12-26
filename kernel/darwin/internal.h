@@ -190,7 +190,7 @@ bool is_file_kqueue(struct file *file);
 
 /* Provided by the architecture */
 s64 darwin_linux_syscall(bool abi32, unsigned int nr, const u64 *args);
-s64 darwin_arch_fork(void);
+s64 darwin_arch_fork(bool vfork);
 int darwin_arch_setup_mm(void);
 s64 darwin_sys_sigreturn(struct darwin_call *call);
 
