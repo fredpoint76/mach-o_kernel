@@ -175,6 +175,7 @@ s64 darwin_shm_unlink(struct darwin_call *call);
 void darwin_login_fork(struct task_struct *child);
 s64 darwin_getlogin(struct darwin_call *call);
 s64 darwin_setlogin(struct darwin_call *call);
+s64 darwin_auditon(struct darwin_call *call);
 s64 darwin_identitysvc(struct darwin_call *call);
 s64 darwin_getauid(struct darwin_call *call);
 s64 darwin_setauid(struct darwin_call *call);

@@ -1220,6 +1220,7 @@ static const struct darwin_sysent darwin_sysent[] = {
 	[345]	= HANDLER("pp", darwin_statfs64),
 	[346]	= HANDLER("ip", darwin_fstatfs64),
 	[347]	= HANDLER("pii", darwin_getfsstat64),
+	[351]	= HANDLER("ipi", darwin_auditon),
 	[353]	= HANDLER("p", darwin_getauid),
 	[354]	= HANDLER("p", darwin_setauid),
 	[355]	= HANDLER("p", darwin_getaudit),

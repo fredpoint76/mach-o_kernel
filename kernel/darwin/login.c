@@ -120,10 +120,13 @@ static struct darwin_login *login_alloc(void)
 	return login;
 }
 
-static void login_set_locked(struct darwin_login *login)
+/* The most recent audit information comes first: @renamed if it is not new */
+static void login_set_locked(struct darwin_login *login, bool renamed)
 {
-	list_add(&login->link, &logins);
-	login_put_locked(current->signal->darwin_login);
+	struct darwin_login *old = current->signal->darwin_login;
+
+	list_add(&login->link, renamed && old ? &old->link : &logins);
+	login_put_locked(old);
 	current->signal->darwin_login = login;
 }
 
@@ -160,8 +163,15 @@ s64 darwin_setlogin(struct darwin_call *call)
 	guard(spinlock_irq)(&login_lock);
 	login_copy(login);
 	strscpy_pad(login->name, name);
-	login_set_locked(login);
+	login_set_locked(login, true);
 	return 0;
+}
+
+/* Only for those who can set it */
+static void hide_mask(struct darwin_auditinfo_addr *audit)
+{
+	if (!capable(CAP_AUDIT_CONTROL))
+		audit->mask[0] = audit->mask[1] = ~0;
 }
 
 static void get_audit(struct darwin_auditinfo_addr *audit)
@@ -171,8 +181,7 @@ static void get_audit(struct darwin_auditinfo_addr *audit)
 	scoped_guard(spinlock_irq, &login_lock)
 		login_copy(&login);
 	*audit = login.audit;
-	if (!capable(CAP_AUDIT_CONTROL))
-		audit->mask[0] = audit->mask[1] = ~0;
+	hide_mask(audit);
 }
 
 /* A number of -1 or 0 is for a new session, and is replaced */
@@ -194,7 +203,7 @@ static int set_audit(struct darwin_auditinfo_addr *audit)
 	}
 	login_copy(login);
 	login->audit = *audit;
-	login_set_locked(login);
+	login_set_locked(login, false);
 	return 0;
 }
 
@@ -339,6 +348,37 @@ static struct darwin_login *find_session_locked(s32 asid)
 	return NULL;
 }
 
+#define AUDITON_GETSINFO_ADDR	32
+
+/*
+ * auditon(int cmd, void *data, int length)
+ *
+ * Only to look up a session by its number, which anyone can do. Processes can
+ * say different things of the same session: the last one to have changed it is
+ * right.
+ */
+s64 darwin_auditon(struct darwin_call *call)
+{
+	void __user *data = user_ptr(call->args[1]);
+	struct darwin_auditinfo_addr audit;
+	const struct darwin_login *session;
+
+	if (call->args[0] != AUDITON_GETSINFO_ADDR)
+		return -ENOSYS;
+	if ((int)call->args[2] != sizeof(audit))
+		return -EINVAL;
+	if (copy_from_user(&audit, data, sizeof(audit)))
+		return -EFAULT;
+	scoped_guard(spinlock_irq, &login_lock) {
+		session = find_session_locked(audit.asid);
+		if (!session)
+			return -EINVAL;
+		audit = session->audit;
+	}
+	hide_mask(&audit);
+	return copy_to_user(data, &audit, sizeof(audit)) ? -EFAULT : 0;
+}
+
 /* audit_session_port(int asid, u32 *port), for any session if privileged */
 s64 darwin_audit_session_port(struct darwin_call *call)
 {
@@ -386,7 +426,7 @@ s64 darwin_audit_session_join(struct darwin_call *call)
 	}
 	login_copy(login);
 	login->audit = session->audit;
-	login_set_locked(login);
+	login_set_locked(login, false);
 	return (u32)asid;
 }
 
