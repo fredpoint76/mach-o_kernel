@@ -635,6 +635,12 @@ static void test_memory(void)
 }
 
 /* The requests with 64-bit addresses are for all programs */
+#ifdef __i386__
+#define LARGE	0x60000000UL
+#else
+#define LARGE	0x400000000UL
+#endif
+
 static void test_memory64(void)
 {
 	unsigned long address;
@@ -647,6 +653,13 @@ static void test_memory64(void)
 	check("mach_vm_deallocate", RPC(task, 4801, L64(address), L64(8192)), 0);
 	check("mach_vm_allocate, fixed", RPC(task, 4800, L64(address), L64(4096), 0), 0);
 	check("mach_vm_deallocate", RPC(task, 4801, L64(address), L64(4096)), 0);
+	/* More than there is memory, as the garbage collector of Objective-C does */
+	check("mach_vm_allocate, large", RPC(task, 4800, L64(0), L64(LARGE), 1), 0);
+	address = GET64(&reply.body[3]);
+	*(u32 *)(address + LARGE - 4096) = 7;
+	check("mach_vm_protect, large", RPC(task, 4802, L64(address), L64(LARGE), 0, 1), 0);
+	check("mach_vm_protect, large again", RPC(task, 4802, L64(address), L64(LARGE), 0, 3), 0);
+	check("mach_vm_deallocate, large", RPC(task, 4801, L64(address), L64(LARGE)), 0);
 	check("mach_vm_allocate, too high", RPC(task, 4800, L64(1ULL << 60), L64(4096), 0), 3);
 	check("mach_vm_allocate, overflow", RPC(task, 4800, L64(-1ULL), L64(4096), 0), 3);
 	check("mach_vm_deallocate, too high", RPC(task, 4801, L64(1ULL << 60), L64(4096)), 4);
