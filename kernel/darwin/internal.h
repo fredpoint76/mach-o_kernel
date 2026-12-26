@@ -106,6 +106,9 @@ struct darwin_process {
 	DECLARE_HASHTABLE(psynchs, 6);
 };
 
+#define DARWIN_WORKQ_MAX_THREADS	512
+#define DARWIN_WORKQ_MAX_ACTIVE		64	/* unless they overcommit */
+
 struct darwin_process *darwin_process_get(void);
 void darwin_process_put(struct darwin_process *process);
 void darwin_process_release(void);

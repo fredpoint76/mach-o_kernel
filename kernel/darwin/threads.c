@@ -46,9 +46,6 @@
 #define WORKQ_OVERCOMMIT	0x10000
 
 #define WORKQ_STACK_SIZE	0x80000
-#define WORKQ_MAX_THREADS	512
-/* Without the ones for overcommitted items */
-#define WORKQ_MAX_ACTIVE	64
 #define WORKQ_IDLE_NS		(5LL * NSEC_PER_SEC)
 #define WORKQ_CHECK_MS		5
 
@@ -301,7 +298,7 @@ static void workq_init(struct darwin_workq *wq)
 	hash_init(wq->threads);
 	INIT_DELAYED_WORK(&wq->check, workq_check);
 	for (int i = 0; i < WORKQ_PRIORITIES; i++)
-		wq->concurrency[i] = min(num_online_cpus(), WORKQ_MAX_ACTIVE);
+		wq->concurrency[i] = min(num_online_cpus(), DARWIN_WORKQ_MAX_ACTIVE);
 }
 
 static void workq_release(struct darwin_workq *wq)
@@ -421,7 +418,7 @@ static void workq_check(struct work_struct *work)
 		if (t->active && !t->overcommit && workq_is_running(t))
 			running++;
 	}
-	if (running < workq_limit(wq) && wq->nr_active < WORKQ_MAX_ACTIVE) {
+	if (running < workq_limit(wq) && wq->nr_active < DARWIN_WORKQ_MAX_ACTIVE) {
 		t = workq_pop_idle(wq);
 		if (t) {
 			workq_take(wq, t);
@@ -509,7 +506,7 @@ static int workq_run(struct darwin_process *process, bool abi32)
 			room = workq_room(wq);
 			want = min(wq->nr_items, room + 1);
 			if (wq->nr_idle + wq->nr_starting >= want ||
-			    wq->nr_threads >= WORKQ_MAX_THREADS)
+			    wq->nr_threads >= DARWIN_WORKQ_MAX_THREADS)
 				return 0;
 			wq->nr_threads++;
 			wq->nr_starting++;
@@ -536,7 +533,7 @@ static int workq_add(struct darwin_process *process, bool abi32, u64 item,
 				t->active = true;
 				t->overcommit = true;
 				wake_up_process(t->task);
-			} else if (wq->nr_threads < WORKQ_MAX_THREADS) {
+			} else if (wq->nr_threads < DARWIN_WORKQ_MAX_THREADS) {
 				wq->nr_threads++;
 			} else {
 				overcommit = false;	/* it has to wait */
@@ -769,7 +766,7 @@ s64 darwin_workq_kernreturn(struct darwin_call *call)
 	case WORKQ_SETCONC:
 		if (priority > WORKQ_ALL_PRIORITIES)
 			return -EINVAL;
-		count = clamp(count, 1U, min(num_online_cpus(), WORKQ_MAX_ACTIVE));
+		count = clamp(count, 1U, min(num_online_cpus(), DARWIN_WORKQ_MAX_ACTIVE));
 		scoped_guard(spinlock, &wq->lock) {
 			for (int i = 0; i < WORKQ_PRIORITIES; i++) {
 				if (i == priority || priority == WORKQ_ALL_PRIORITIES)

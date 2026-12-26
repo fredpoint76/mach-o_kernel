@@ -94,6 +94,8 @@ enum {
 	D_KERN_SAFEBOOT		= KERN(66),
 	D_KERN_THREADNAME	= KERN(71),
 	D_KERN_BOOTARGS		= KERN(AUTO(0)),
+	D_KERN_WQ_THREADS	= KERN(AUTO(1)),
+	D_KERN_WQ_ACTIVE	= KERN(AUTO(2)),
 
 	D_VM_LOADAVG		= VM(2),
 
@@ -164,6 +166,8 @@ static const struct darwin_sysctl {
 	{ "kern.safeboot",		D_KERN_SAFEBOOT,	KIND_INT },
 	{ "kern.threadname",		D_KERN_THREADNAME,	KIND_COMM },
 	{ "kern.bootargs",		D_KERN_BOOTARGS,	KIND_STRING },
+	{ "kern.wq_max_threads",	D_KERN_WQ_THREADS,	KIND_INT },
+	{ "kern.wq_max_constrained_threads", D_KERN_WQ_ACTIVE,	KIND_INT },
 	{ "vfs.generic.noremotehang",	D_VFS_NOREMOTEHANG,	KIND_HINT },
 	{ "vm.loadavg",			D_VM_LOADAVG,		KIND_STRUCT },
 	{ "hw.machine",			D_HW_MACHINE,		KIND_STRING },
@@ -253,6 +257,10 @@ static u64 get_number(u32 id)
 		return OS_POSIX;
 	case D_KERN_NGROUPS:
 		return 16;
+	case D_KERN_WQ_THREADS:
+		return DARWIN_WORKQ_MAX_THREADS;
+	case D_KERN_WQ_ACTIVE:
+		return DARWIN_WORKQ_MAX_ACTIVE;
 	case D_KERN_JOB_CONTROL:
 	case D_KERN_SAVED_IDS:
 	case D_HW_FLOATINGPT:
