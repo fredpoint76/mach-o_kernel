@@ -1159,6 +1159,7 @@ static const struct darwin_sysent darwin_sysent[] = {
 	[204]	= LINUX("pp", munlock),
 	[220]	= HANDLER("ppppp", darwin_getattrlist),
 	[230]	= LINUX("pii", poll),
+	[244]	= HANDLER("ppppp", darwin_posix_spawn),
 	[266]	= HANDLER("pii", darwin_shm_open),
 	[267]	= HANDLER("p", darwin_shm_unlink),
 	[301]	= HANDLER("piiqi", darwin_psynch_mutexwait),
