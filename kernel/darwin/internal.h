@@ -125,6 +125,21 @@ s64 darwin_psynch_rw_rdlock(struct darwin_call *call);
 s64 darwin_psynch_rw_wrlock(struct darwin_call *call);
 s64 darwin_psynch_rw_unlock(struct darwin_call *call);
 
+/* socket.c */
+s64 darwin_socket(struct darwin_call *call);
+s64 darwin_socketpair(struct darwin_call *call);
+s64 darwin_bind(struct darwin_call *call);
+s64 darwin_connect(struct darwin_call *call);
+s64 darwin_accept(struct darwin_call *call);
+s64 darwin_getsockname(struct darwin_call *call);
+s64 darwin_getpeername(struct darwin_call *call);
+s64 darwin_sendto(struct darwin_call *call);
+s64 darwin_recvfrom(struct darwin_call *call);
+s64 darwin_sendmsg(struct darwin_call *call);
+s64 darwin_recvmsg(struct darwin_call *call);
+s64 darwin_setsockopt(struct darwin_call *call);
+s64 darwin_getsockopt(struct darwin_call *call);
+
 /* kqueue.c */
 s64 darwin_kqueue(struct darwin_call *call);
 s64 darwin_kevent(struct darwin_call *call);
@@ -327,6 +342,11 @@ struct darwin_timeval64 {
 	s32	tv_usec;
 	u32	pad;
 };
+
+#define FILL_TIMEVAL(dst, src) do {	\
+	(dst).tv_sec = (src).tv_sec;	\
+	(dst).tv_usec = (src).tv_usec;	\
+} while (0)
 
 #define DARWIN_STAT_TAIL			\
 	s64	st_size;			\

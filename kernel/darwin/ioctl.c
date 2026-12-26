@@ -40,6 +40,7 @@ static const struct {
 	{ D_IOW('f', 125, 4),	FIOASYNC },
 	{ D_IOW('f', 124, 4),	FIOSETOWN },
 	{ D_IOR('f', 123, 4),	FIOGETOWN },
+	{ D_IOR('s', 7, 4),	SIOCATMARK },
 	{ D_IO('t', 13),	TIOCEXCL },
 	{ D_IO('t', 14),	TIOCNXCL },
 	{ D_IO('t', 94),	TCSBRK, 1 },	/* TIOCDRAIN */

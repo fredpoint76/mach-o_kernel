@@ -1261,7 +1261,8 @@ static ssize_t sock_write_iter(struct kiocb *iocb, struct iov_iter *from)
 	if (sock->type == SOCK_SEQPACKET)
 		msg.msg_flags |= MSG_EOR;
 
-	if (iocb->ki_flags & IOCB_NOSIGNAL)
+	if (iocb->ki_flags & IOCB_NOSIGNAL ||
+	    (IS_ENABLED(CONFIG_DARWIN_SYSCALLS) && test_bit(SOCK_NOSIGPIPE, &sock->flags)))
 		msg.msg_flags |= MSG_NOSIGNAL;
 
 	res = __sock_sendmsg(sock, &msg);

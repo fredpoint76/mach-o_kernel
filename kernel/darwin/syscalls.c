@@ -133,11 +133,6 @@ static s64 darwin_pthread_kill(struct darwin_call *call)
 	return LINUX_CALL(call, tgkill);
 }
 
-#define FILL_TIMEVAL(dst, src) do {	\
-	(dst).tv_sec = (src).tv_sec;	\
-	(dst).tv_usec = (src).tv_usec;	\
-} while (0)
-
 static int put_rusage(u64 uaddr, const struct rusage *ru, bool abi32)
 {
 	union {
@@ -959,6 +954,29 @@ static const struct darwin_sysent darwin_sysent[] = {
 	[24]	= LINUX2("", getuid32, getuid),
 	[25]	= LINUX2("", geteuid32, geteuid),
 	[33]	= LINUX("pi", access),
+#ifdef CONFIG_NET
+	[27]	= HANDLER("ipi", darwin_recvmsg),
+	[28]	= HANDLER("ipi", darwin_sendmsg),
+	[29]	= HANDLER("ippipp", darwin_recvfrom),
+	[30]	= HANDLER("ipp", darwin_accept),
+	[31]	= HANDLER("ipp", darwin_getpeername),
+	[32]	= HANDLER("ipp", darwin_getsockname),
+	[97]	= HANDLER("iii", darwin_socket),
+	[98]	= HANDLER("ipi", darwin_connect),
+	[104]	= HANDLER("ipi", darwin_bind),
+	[105]	= HANDLER("iiipi", darwin_setsockopt),
+	[106]	= LINUX("ii", listen),
+	[118]	= HANDLER("iiipp", darwin_getsockopt),
+	[133]	= HANDLER("ippipi", darwin_sendto),
+	[134]	= LINUX("ii", shutdown),
+	[135]	= HANDLER("iiip", darwin_socketpair),
+	[401]	= HANDLER("ipi", darwin_recvmsg),
+	[402]	= HANDLER("ipi", darwin_sendmsg),
+	[403]	= HANDLER("ippipp", darwin_recvfrom),
+	[404]	= HANDLER("ipp", darwin_accept),
+	[409]	= HANDLER("ipi", darwin_connect),
+	[413]	= HANDLER("ippipi", darwin_sendto),
+#endif
 	[37]	= HANDLER("ii", darwin_kill),
 	[39]	= LINUX("", getppid),
 	[41]	= LINUX("i", dup),

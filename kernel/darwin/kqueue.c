@@ -247,14 +247,16 @@ static int read_event(struct knote *kn, struct darwin_kevent *ev,
 
 	/*
 	 * The number of bytes. Files without it, such as a socket that listens,
-	 * have at least one thing to give.
+	 * have at least one thing to give. So has a socket that counts 0 bytes
+	 * before an urgent one, or in an empty datagram.
 	 */
 	ev->data = !(ev->flags & DARWIN_EV_EOF);
 	if (file->f_op->unlocked_ioctl &&
 	    !file->f_op->unlocked_ioctl(file, FIONREAD, (unsigned long)scratch)) {
 		if (get_user(count, scratch))
 			return -EFAULT;
-		ev->data = count;
+		if (count)
+			ev->data = count;
 	}
 	if ((kn->want.fflags & DARWIN_NOTE_LOWAT) && ev->data < kn->want.data)
 		return !!(ev->flags & DARWIN_EV_EOF);
