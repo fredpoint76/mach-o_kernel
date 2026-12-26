@@ -42,6 +42,18 @@ static int create(struct file *file, u64 offset, u64 size, u32 prot, struct mach
 	return KERN_RESOURCE_SHORTAGE;
 }
 
+static int share_error(long err)
+{
+	switch (err) {
+	case -EFAULT:
+		return KERN_INVALID_ADDRESS;
+	case -ENOMEM:
+		return KERN_RESOURCE_SHORTAGE;
+	default:
+		return mach_vm_error(err);
+	}
+}
+
 static bool is_same(const struct mach_port *port, struct file *file, u64 offset, u64 size,
 		    u32 prot)
 {
@@ -55,9 +67,11 @@ int mach_memory_create(u64 *size, u64 offset, u32 permission, struct mach_right 
 {
 	struct mach_port *from = NULL;
 	u32 prot = permission & VM_PROT_ALL;
+	struct darwin_memory shared;
 	unsigned long start, len;
 	loff_t position = 0;
 	struct file *file;
+	int ret;
 
 	if (permission & MAP_MEM_FLAGS & ~(MAP_MEM_ONLY | MAP_MEM_NAMED_CREATE |
 					   MAP_MEM_PURGABLE | MAP_MEM_NAMED_REUSE))
@@ -85,20 +99,17 @@ int mach_memory_create(u64 *size, u64 offset, u32 permission, struct mach_right 
 		position = from->memory.offset + start;
 	} else {
 		/* Taking what there is of the access is only done for objects */
-		file = darwin_share_memory(start, &len, prot, &position);
-	}
-	if (IS_ERR(file)) {
-		switch (PTR_ERR(file)) {
-		case -EFAULT:
-			return KERN_INVALID_ADDRESS;
-		case -EACCES:
+		ret = darwin_share_memory(current->mm, start, len, prot, false, &shared);
+		if (ret == -EACCES)
 			return KERN_INVALID_RIGHT;
-		case -ENOMEM:
-			return KERN_RESOURCE_SHORTAGE;
-		default:
-			return mach_vm_error(PTR_ERR(file));
-		}
+		if (ret)
+			return share_error(ret);
+		file = shared.file;
+		len = shared.len;
+		position = shared.offset;
 	}
+	if (IS_ERR(file))
+		return share_error(PTR_ERR(file));
 	*size = len;
 	if (from && permission & MAP_MEM_NAMED_REUSE && is_same(from, file, position, len, prot)) {
 		fput(file);
@@ -110,18 +121,20 @@ int mach_memory_create(u64 *size, u64 offset, u32 permission, struct mach_right 
 	return create(file, position, len, prot, result);
 }
 
-/* Free memory of another process, if the current one can control it */
-static int map_remote(struct mach_port *task_port, u64 *address, unsigned long len, u64 mask,
-		      u32 prot, struct file *file, u64 offset, bool copy)
+/*
+ * The memory of the process that a port is for, if the current one can control
+ * it. Until put_controlled(), that process can't start another program.
+ */
+static int get_controlled(struct mach_port *port, struct task_struct **taskp,
+			  struct mm_struct **mmp)
 {
 	struct mm_struct *mm = NULL;
 	struct task_struct *task;
 	struct pid *pid = NULL;
-	unsigned long ret;
 
 	mach_lock();
-	if (task_port->space)
-		pid = get_pid(task_port->space->key->pids[PIDTYPE_TGID]);
+	if (port->space)
+		pid = get_pid(port->space->key->pids[PIDTYPE_TGID]);
 	mach_unlock();
 	task = get_pid_task(pid, PIDTYPE_TGID);
 	put_pid(pid);
@@ -133,16 +146,60 @@ static int map_remote(struct mach_port *task_port, u64 *address, unsigned long l
 	}
 	/* The process may have started a program for Linux just before */
 	mach_lock();
-	if (task_port->space)
+	if (port->space)
 		mm = get_task_mm(task);
 	mach_unlock();
-	ret = -EINVAL;
-	if (mm) {
-		ret = darwin_mmap_remote(mm, file, len, mask, prot, !copy, offset);
-		mmput(mm);
+	if (!mm) {
+		mach_control_end(task);
+		put_task_struct(task);
+		return KERN_INVALID_ARGUMENT;
 	}
+	*taskp = task;
+	*mmp = mm;
+	return KERN_SUCCESS;
+}
+
+static void put_controlled(struct task_struct *task, struct mm_struct *mm)
+{
+	mmput(mm);
 	mach_control_end(task);
 	put_task_struct(task);
+}
+
+/* Map a part of @file, or zeroes, in the process that @port is for */
+static int map_file(struct mach_space *space, struct mach_port *port, u64 *address, u64 size,
+		    u64 mask, u32 flags, u32 prot, u32 inherit, struct file *file, u64 offset,
+		    bool copy)
+{
+	bool shared = file ? !copy : inherit == VM_INHERIT_SHARE;
+	unsigned long start, len, ret, map = MAP_NORESERVE;
+	struct task_struct *task;
+	struct mm_struct *mm;
+	int err;
+
+	if (READ_ONCE(port->space) == space)
+		return mach_vm_map(address, size, mask, flags, prot, inherit, file, offset, copy);
+
+	/* The same, but memory in use never changes */
+	if (prot & ~VM_PROT_ALL || inherit > VM_INHERIT_NONE || mask & (mask + 1))
+		return KERN_INVALID_ARGUMENT;
+	if (!mach_page_range(flags & VM_FLAGS_ANYWHERE ? 0 : *address, size, &start, &len))
+		return KERN_NO_SPACE;
+	if (!len)
+		return KERN_INVALID_ARGUMENT;
+	map |= (shared ? MAP_SHARED : MAP_PRIVATE) | (file ? 0 : MAP_ANONYMOUS);
+	if (!(flags & VM_FLAGS_ANYWHERE)) {
+		if (flags & VM_FLAGS_OVERWRITE)
+			return KERN_FAILURE;
+		if (start & mask)
+			return KERN_NO_SPACE;
+		map |= MAP_FIXED_NOREPLACE;
+	}
+	err = get_controlled(port, &task, &mm);
+	if (err)
+		return err;
+	ret = darwin_mmap_remote(mm, file, start, len, mask, prot, map, offset);
+	put_controlled(task, mm);
 	if (IS_ERR_VALUE(ret))
 		return mach_vm_error(ret);
 	*address = ret;
@@ -153,16 +210,13 @@ int mach_memory_map(struct mach_space *space, struct mach_port *task, struct mac
 		    u64 *address, u64 size, u64 mask, u32 flags, u64 offset, bool copy,
 		    u32 prot, u32 max_prot, u32 inherit)
 {
-	bool remote = READ_ONCE(task->space) != space;
 	unsigned long start, len;
 	struct file *file;
 	int ret;
 
-	/* Only a free address and an object, so that no memory in use can change */
-	if (remote && (IS_ERR_OR_NULL(memory) || !(flags & VM_FLAGS_ANYWHERE)))
-		return KERN_FAILURE;
 	if (IS_ERR_OR_NULL(memory))
-		return mach_vm_map(address, size, mask, flags, prot, inherit, NULL, 0, false);
+		return map_file(space, task, address, size, mask, flags, prot, inherit, NULL, 0,
+				false);
 	if (memory->kind != MACH_PORT_MEMORY)
 		return KERN_INVALID_OBJECT;
 
@@ -190,10 +244,47 @@ int mach_memory_map(struct mach_space *space, struct mach_port *task, struct mac
 		file = get_file(memory->memory.file);
 	if (IS_ERR(file))
 		return mach_vm_error(PTR_ERR(file));
-	if (remote)
-		ret = map_remote(task, address, len, mask, prot, file, offset, copy);
-	else
-		ret = mach_vm_map(address, size, mask, flags, prot, inherit, file, offset, copy);
+	ret = map_file(space, task, address, size, mask, flags, prot, inherit, file, offset, copy);
 	fput(file);
+	return ret;
+}
+
+int mach_memory_remap(struct mach_space *space, struct mach_port *target, u64 *address, u64 size,
+		      u64 mask, u32 flags, struct mach_port *source, u64 from, bool copy,
+		      u32 *prot, u32 *max_prot, u32 inherit)
+{
+	struct darwin_memory memory;
+	struct task_struct *task;
+	unsigned long start, len;
+	struct mm_struct *mm;
+	int ret;
+
+	if (IS_ERR_OR_NULL(source) || source->kind != MACH_PORT_TASK ||
+	    inherit > VM_INHERIT_NONE || !size)
+		return KERN_INVALID_ARGUMENT;
+	/* As in XNU, the size alone is extended to whole pages */
+	if (!mach_page_range(round_down(from, PAGE_SIZE), size, &start, &len))
+		return KERN_INVALID_ADDRESS;
+
+	if (READ_ONCE(source->space) == space) {
+		ret = darwin_share_memory(current->mm, start, len, 0, copy, &memory);
+	} else {
+		ret = get_controlled(source, &task, &mm);
+		if (ret)
+			return ret;
+		ret = darwin_share_memory(mm, start, len, 0, copy, &memory);
+		put_controlled(task, mm);
+	}
+	if (ret)
+		return share_error(ret);
+	*prot = memory.prot;
+	*max_prot = memory.max_prot;
+	/* Sharing several kinds of memory at once is not done */
+	if (memory.len == len)
+		ret = map_file(space, target, address, len, mask, flags, memory.prot, inherit,
+			       memory.file, memory.offset, copy);
+	else
+		ret = KERN_NOT_SUPPORTED;
+	fput(memory.file);
 	return ret;
 }

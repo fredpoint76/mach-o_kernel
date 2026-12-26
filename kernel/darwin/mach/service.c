@@ -780,6 +780,39 @@ static int vm_map64(struct call *call)
 	return ret;
 }
 
+static int vm_remap(struct call *call)
+{
+	const u32 *args = call->args;
+	u32 prot = 0, max_prot = 0;
+	u64 address = args[0];
+	int ret;
+
+	if (mach_is_64bit())
+		return KERN_INVALID_ARGUMENT;
+	ret = mach_memory_remap(call->space, call->port, &address, args[1], args[2], args[3],
+				call->right->port, args[4], args[5], &prot, &max_prot, args[6]);
+	set_result(call, address);
+	set_result(call, prot);
+	set_result(call, max_prot);
+	return ret;
+}
+
+static int vm_remap64(struct call *call)
+{
+	const u32 *args = call->args;
+	u32 prot = 0, max_prot = 0;
+	u64 address = arg64(call, 0);
+	int ret;
+
+	ret = mach_memory_remap(call->space, call->port, &address, arg64(call, 2),
+				arg64(call, 4), args[6], call->right->port, arg64(call, 7),
+				args[9], &prot, &max_prot, args[10]);
+	set_result64(call, address);
+	set_result(call, prot);
+	set_result(call, max_prot);
+	return ret;
+}
+
 /* The object comes before the size in the reply */
 static int make_memory_entry(struct call *call)
 {
@@ -882,6 +915,7 @@ static const struct service services[] = {
 	{ 3808,	MACH_PORT_TASK,		NO_RIGHT,	3, .handler = vm_copy },
 	{ 3809,	MACH_PORT_TASK,		NO_RIGHT,	3, .handler = vm_read_overwrite },
 	{ 3812,	MACH_PORT_TASK,		ONE_RIGHT,	9, .handler = vm_map, .remote = true },
+	{ 3814,	MACH_PORT_TASK,		ONE_RIGHT,	7, .handler = vm_remap, .remote = true },
 	{ 3816,	MACH_PORT_TASK,		ONE_RIGHT,	3, .handler = make_memory_entry },
 	{ 3825,	MACH_PORT_TASK,		ONE_RIGHT,	5, .handler = make_memory_entry64 },
 	{ VM_MAP_64, MACH_PORT_TASK,	ONE_RIGHT,	10, .handler = vm_map, .remote = true },
@@ -893,6 +927,7 @@ static const struct service services[] = {
 	{ 4807,	MACH_PORT_TASK,		NO_RIGHT,	6, .handler = vm_copy64 },
 	{ 4808,	MACH_PORT_TASK,		NO_RIGHT,	6, .handler = vm_read_overwrite64 },
 	{ 4811,	MACH_PORT_TASK,		ONE_RIGHT,	13, .handler = vm_map64, .remote = true },
+	{ 4813,	MACH_PORT_TASK,		ONE_RIGHT,	11, .handler = vm_remap64, .remote = true },
 	{ 4817,	MACH_PORT_TASK,		ONE_RIGHT,	5, .handler = make_memory_entry64 },
 	{ 4818,	MACH_PORT_TASK,		NO_RIGHT,	4, .handler = vm_purgable64 },
 };
