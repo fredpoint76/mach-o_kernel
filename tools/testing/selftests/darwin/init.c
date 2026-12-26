@@ -4,12 +4,15 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/seccomp.h>
+#include <net/if.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/mount.h>
 #include <sys/personality.h>
 #include <sys/prctl.h>
 #include <sys/reboot.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -54,6 +57,16 @@ static void seccomp_test(void)
 	printf("%s seccomp\n", status ? "not ok" : "ok");
 }
 
+static void loopback_up(void)
+{
+	struct ifreq ifr = { .ifr_name = "lo", .ifr_flags = IFF_UP };
+	int fd = socket(AF_INET, SOCK_DGRAM, 0);
+
+	if (fd < 0 || ioctl(fd, SIOCSIFFLAGS, &ifr))
+		perror("loopback");
+	close(fd);
+}
+
 int main(void)
 {
 	struct dirent *entry;
@@ -71,6 +84,7 @@ int main(void)
 	if (fd >= 0 && syscall(SYS_finit_module, fd, "", 0))
 		perror("darwin_test.ko");
 
+	loopback_up();
 	run("/abi32");
 	run("/abi64");
 	seccomp_test();

@@ -2217,6 +2217,369 @@ static void test_events_and_threads(void)
 	OK("close kqueue", 0, 6, CARG(kq));
 }
 
+/*
+ * Sockets
+ */
+
+struct sockaddr {
+	u8 len, family;
+	union {
+		struct { u16 port; u32 addr, zero[2]; } __attribute__((packed)) in;
+		struct { u16 port; u32 flow, addr[4], scope; } __attribute__((packed)) in6;
+		char path[104];
+	};
+};
+
+struct msghdr {
+	struct sockaddr *name;
+	u32 namelen;
+	struct { void *base; unsigned long len; } *iov;
+	int iovlen;
+	void *control;
+	u32 controllen;
+	int flags;
+};
+
+struct cmsg {
+	u32 len;
+	int level, type;
+	u32 data[8];
+};
+
+#define SOL	0xffffL
+#define LOOPBACK 0x0100007f
+
+static long sock_option(long fd, long level, long name, int value)
+{
+	long ret = SYS(105, fd, level, name, P(&value), 4L);
+
+	return trap_cf ? -ret : ret;
+}
+
+static long read_option(long fd, long level, long name)
+{
+	int value = -1;
+	u32 len = 4;
+	long ret = SYS(118, fd, level, name, P(&value), P(&len));
+
+	return trap_cf ? -ret : len == 4 ? value : -1000;
+}
+
+static void test_options(long fd)
+{
+	long tv[2] = { 0, 30000 }, got[2] = {};
+	int linger[2] = { 1, 250 };
+	u32 len = sizeof(got);
+
+	/* The flags read as their number */
+	check("reuseaddr, unset", read_option(fd, SOL, 4), 0);
+	check("reuseaddr, set", sock_option(fd, SOL, 4, 1), 0);
+	check("reuseaddr", read_option(fd, SOL, 4), 4);
+	check("keepalive, set", sock_option(fd, SOL, 8, 1), 0);
+	check("keepalive", read_option(fd, SOL, 8), 8);
+	check("sndbuf, set", sock_option(fd, SOL, 0x1001, 20000), 0);
+	check("sndbuf", read_option(fd, SOL, 0x1001), 20000);
+	check("type", read_option(fd, SOL, 0x1008), 1);
+	check("no error", read_option(fd, SOL, 0x1007), 0);
+	check("nosigpipe, unset", read_option(fd, SOL, 0x1022), 0);
+	check("nodelay, set", sock_option(fd, 6, 1, 1), 0);
+	check("nodelay", !!read_option(fd, 6, 1), 1);
+	check("keepalive time, set", sock_option(fd, 6, 0x10, 77), 0);
+	check("keepalive time", read_option(fd, 6, 0x10), 77);
+	check("ttl, set", sock_option(fd, 0, 4, 9), 0);
+	check("ttl", read_option(fd, 0, 4), 9);
+	check("hint", sock_option(fd, SOL, 0x1023, 1), 0);
+	check("unknown", sock_option(fd, SOL, 0x7777, 1), -42);
+	check("unknown for TCP", sock_option(fd, 6, 0x77, 1), -42);
+	check("unknown, read", read_option(fd, SOL, 0x7777), -42);
+	FAIL("small option", 22, 105, fd, SOL, 4L, P(linger), 2L);
+
+	OK("timeout, set", 0, 105, fd, SOL, 0x1006L, P(tv), (long)sizeof(tv));
+	OK("timeout", 0, 118, fd, SOL, 0x1006L, P(got), P(&len));
+	check("timeout size", len, sizeof(got));
+	check("timeout seconds", got[0], 0);
+	/* In ticks of the kernel */
+	check("timeout microseconds", (int)got[1] >= 30000 && (int)got[1] <= 40000, 1);
+	tv[1] = 0;
+	OK("no timeout", 0, 105, fd, SOL, 0x1006L, P(tv), (long)sizeof(tv));
+
+	OK("linger, set", 0, 105, fd, SOL, 0x80L, P(linger), 8L);
+	len = 8;
+	OK("linger, seconds", 0, 118, fd, SOL, 0x1080L, P(linger), P(&len));
+	check("linger seconds", linger[1], 3);
+	OK("linger", 0, 118, fd, SOL, 0x80L, P(linger), P(&len));
+	check("linger ticks", linger[1], 300);
+	linger[0] = 0;
+	OK("no linger", 0, 105, fd, SOL, 0x80L, P(linger), 8L);
+}
+
+static void test_tcp(int inet6)
+{
+	struct sockaddr addr = {}, peer = {}, name = {};
+	long size = inet6 ? 28 : 16, family = inet6 ? 30 : 2, server, client, fd;
+	char buf[16] = {};
+	u32 len;
+
+	server = SYS(97, family, 1L, 0L);
+	check("socket", trap_cf, 0);
+	client = SYS(97, family, 1L, 6L);
+	if (!inet6)
+		test_options(client);
+
+	/* The length inside is not used */
+	addr.len = 99;
+	addr.family = family;
+	if (inet6)
+		addr.in6.addr[3] = 0x01000000;
+	else
+		addr.in.addr = LOOPBACK;
+	OK("bind", 0, 104, server, P(&addr), size);
+	OK("listen", 0, 106, server, 5L);
+	len = sizeof(addr);
+	OK("getsockname", 0, 32, server, P(&addr), P(&len));
+	check("its length", len, size);
+	check("length inside", addr.len, size);
+	check("family", addr.family, family);
+	check("has a port", addr.in.port != 0, 1);
+
+	check("not blocking", SYS(92, server, 4L, 4L), 0);
+	FAIL("nothing to accept", 35, 30, server, 0L, 0L);
+	OK("connect", 0, 98, client, P(&addr), size);
+	FAIL("connect again", 56, 98, client, P(&addr), size);
+	len = sizeof(peer);
+	fd = SYS(30, server, P(&peer), P(&len));
+	check("accept", trap_cf, 0);
+	check("peer length", len, size);
+	check("peer family", peer.family, family);
+	/* The new descriptor is like the other one */
+	check("accepted flags", SYS(92, fd, 3L, 0L) & 4, 4);
+	len = 4;
+	OK("getsockname, cut", 0, 32, client, P(&name), P(&len));
+	check("full length", len, size);
+	check("its port", name.in.port, peer.in.port);
+	check("rest untouched", inet6 ? name.in6.addr[3] : name.in.addr, 0);
+	len = sizeof(name);
+	OK("getpeername", 0, 31, client, P(&name), P(&len));
+	check("port of the server", name.in.port, addr.in.port);
+
+	OK("send", 5, 133, client, P("hello"), 5L, 0L, 0L, 0L);
+	OK("peek", 2, 29, fd, P(buf), 2L, 0x42L, 0L, 0L);
+	check("bytes to read", read_option(fd, SOL, 0x1020), 5);
+	len = sizeof(peer);
+	OK("receive", 5, 29, fd, P(buf), 16L, 0L, P(&peer), P(&len));
+	check("received", buf[4], 'o');
+	check("no address for a stream", len, 0);
+	FAIL("nothing more", 35, 29, fd, P(buf), 16L, 0L, 0L, 0L);
+	FAIL("do not wait", 35, 29, client, P(buf), 16L, 0x80L, 0L, 0L);
+	kq = SYS(362);
+	check("watch", change(fd, READ, 1, 0, 0), 0);
+	check("nothing", events(4, 0), 0);
+	SYS(4, client, P("abc"), 3L);
+	check("event", events(4, 1000), 1);
+	check("event data", got[0].data, 3);
+	SYS(3, fd, P(buf), 16L);
+	OK("urgent", 1, 133, client, P("!"), 1L, 1L, 0L, 0L);
+	msleep(5);
+	OK("receive urgent", 1, 29, fd, P(buf), 1L, 1L, 0L, 0L);
+	check("urgent byte", buf[0], '!');
+	check("after an urgent byte", events(4, 0) == 0 || got[0].data > 0, 1);
+	OK("shutdown", 0, 134, client, 1L);
+	check("end", events(4, 1000), 1);
+	check("end flag", got[0].flags & 0x8000, 0x8000);
+	SYS(6, kq);
+	OK("read the end", 0, 3, fd, P(buf), 16L);
+
+	/* Without a reader */
+	set_handler(13, handler, 0, 0);
+	sig_count = 0;
+	SYS(6, fd);
+	fd = SYS(97, family, 1L, 0L);
+	FAIL("not connected", 57, 29, fd, P(buf), 16L, 0L, 0L, 0L);
+	FAIL("send, shut down", 32, 133, client, P("x"), 1L, 0L, 0L, 0L);
+	check("signal", sig_count, 1);
+	check("nosigpipe, set", sock_option(client, SOL, 0x1022, 1), 0);
+	check("nosigpipe", read_option(client, SOL, 0x1022), 1);
+	FAIL("send, no signal", 32, 133, client, P("x"), 1L, 0L, 0L, 0L);
+	FAIL("write, no signal", 32, 4, client, P("x"), 1L);
+	check("no signal", sig_count, 1);
+	set_handler(13, 0, 0, 0);
+
+	SYS(6, server);
+	FAIL("refused", 61, 98, fd, P(&addr), size);
+	SYS(6, fd);
+	SYS(6, client);
+}
+
+static void test_udp(void)
+{
+	struct sockaddr addr = { .family = 2, .in.addr = LOOPBACK }, from = {};
+	struct cmsg control[6] = {};
+	char buf[8] = {}, more[8] = {};
+	struct { void *base; unsigned long len; } iov[2] = { { buf, 3 }, { more, 2 } };
+	struct msghdr msg = { &from, sizeof(from), (void *)iov, 2, control,
+			      sizeof(control), 0x7777 };
+	long a = SYS(97, 2L, 2L, 0L), b = SYS(97, 2L, 2L, 17L);
+	int size = sizeof(long) == 4 ? 20 : 28, seen = 0;
+	struct cmsg *cmsg;
+	u32 len = 16;
+
+	/* Old programs forget the family */
+	addr.family = 0;
+	OK("bind", 0, 104, a, P(&addr), 16L);
+	OK("getsockname", 0, 32, a, P(&addr), P(&len));
+	check("family", addr.family, 2);
+	check("timestamp, set", sock_option(a, SOL, 0x400, 1), 0);
+	check("timestamp", read_option(a, SOL, 0x400), 0x400);
+	check("recvdstaddr, set", sock_option(a, 0, 7, 1), 0);
+	check("recvttl, set", sock_option(a, 0, 24, 1), 0);
+
+	OK("sendto", 7, 133, b, P("message"), 7L, 0L, P(&addr), 16L);
+	OK("recvmsg", 5, 27, a, P(&msg), 0L);
+	check("first part", buf[2], 's');
+	check("second part", more[1], 'a');
+	check("truncated", msg.flags, 0x10);
+	check("address length", msg.namelen, 16);
+	check("address", from.in.addr, LOOPBACK);
+	check("control length", msg.controllen, size + 16 + 16);
+	for (u32 pos = 0; pos < msg.controllen; pos += (cmsg->len + 3) & ~3) {
+		cmsg = (void *)control + pos;
+		if (cmsg->len < 12)
+			break;
+		if (cmsg->level == 0xffff && cmsg->type == 2 && cmsg->len == size &&
+		    cmsg->data[0] > 1000000)
+			seen |= 1;
+		if (!cmsg->level && cmsg->type == 7 && cmsg->len == 16 &&
+		    cmsg->data[0] == LOOPBACK)
+			seen |= 2;
+		if (!cmsg->level && cmsg->type == 24 && cmsg->len == 13 &&
+		    *(u8 *)cmsg->data == 64)
+			seen |= 4;
+	}
+	check("control messages", seen, 7);
+
+	/* Not enough room */
+	SYS(133, b, P("again"), 5L, 0L, P(&addr), 16L);
+	msg.controllen = 14;
+	OK("recvmsg, small control", 5, 27, a, P(&msg), 0L);
+	check("control truncated", msg.flags, 0x20);
+	check("control used", msg.controllen, 14);
+
+	/* Which address to send from */
+	check("pktinfo, set", sock_option(a, 0, 26, 1), 0);
+	*control = (struct cmsg) { 24, 0, 26, { 0, LOOPBACK, 0 } };
+	from = addr;
+	msg = (struct msghdr) { &from, 16, (void *)iov, 1, control, 24, 0 };
+	OK("sendmsg", 3, 28, b, P(&msg), 0L);
+	control->type = 99;
+	FAIL("sendmsg, unknown control", 22, 28, b, P(&msg), 0L);
+	control->type = 26;
+	control->len = 25;
+	FAIL("sendmsg, bad control", 22, 28, b, P(&msg), 0L);
+	msg.iovlen = 5000;
+	FAIL("sendmsg, long list", 40, 28, b, P(&msg), 0L);
+
+	OK("connect", 0, 98, b, P(&addr), 16L);
+	OK("send", 1, 133, b, P("x"), 1L, 0L, 0L, 0L);
+	from = (struct sockaddr) { .len = 16 };
+	OK("disconnect", 0, 98, b, P(&from), 16L);
+	FAIL("getpeername", 57, 31, b, P(&from), P(&len));
+	OK("receive all", 3, 29, a, P(buf), 8L, 0L, 0L, 0L);
+	OK("receive the last", 1, 29, a, P(buf), 8L, 0L, 0L, 0L);
+	SYS(6, a);
+	SYS(6, b);
+}
+
+static void test_unix(void)
+{
+	struct sockaddr addr = { 0, 1, .path = "/tmp/socket" }, name;
+	struct { u32 version, uid; short ngroups; u32 groups[16]; } cred = { .version = 9 };
+	struct cmsg control = { 20, 0xffff, 1 };
+	char buf[4] = {};
+	struct { void *base; unsigned long len; } iov = { buf, 1 };
+	struct msghdr msg = { 0, 0, (void *)&iov, 1, &control, 20, 0 };
+	long server = SYS(97, 1L, 1L, 0L), client = SYS(97, 1L, 1L, 0L), fd;
+	int fds[2] = { -1, -1 }, pipe[2];
+	u32 len = sizeof(name);
+
+	len = sizeof(cred);
+	FAIL("credentials, not connected", 57, 118, client, 0L, 1L, P(&cred), P(&len));
+	len = sizeof(name);
+	FAIL("bind, no path", 22, 104, server, P(&addr), 2L);
+	name = (struct sockaddr) { 0, 1 };
+	FAIL("connect, empty path", 2, 98, client, P(&name), 106L);
+	OK("bind", 0, 104, server, P(&addr), 13L);
+	FAIL("connect, nobody listens", 61, 98, client, P(&addr), 106L);
+	SYS(106, server, 1L);
+	OK("connect", 0, 98, client, P(&addr), 106L);
+	fd = SYS(30, server, P(&name), P(&len));
+	check("accept", trap_cf, 0);
+	check("length without a name", len, 16);
+	check("length inside", name.len, 16);
+	check("family", name.family, 1);
+	len = sizeof(name);
+	OK("getpeername", 0, 31, client, P(&name), P(&len));
+	check("length", len, 106);
+	check("path", name.path[10], 't');
+	check("end of the path", name.path[11], 0);
+	len = sizeof(cred);
+	OK("peer credentials", 0, 118, client, 0L, 1L, P(&cred), P(&len));
+	check("credentials length", len, 76);
+	check("credentials version", cred.version, 0);
+	check("credentials user", cred.uid, SYS(24));
+	check("credentials group", cred.groups[0], SYS(47));
+	SYS(10, P(addr.path));
+	SYS(6, fd);
+	SYS(6, client);
+	SYS(6, server);
+
+	/* Send the two ends of a pipe */
+	OK("socketpair", 0, 135, 1L, 1L, 0L, P(fds));
+	pipe[0] = SYS(42);
+	pipe[1] = trap_rval2;
+	control.data[0] = pipe[0];
+	control.data[1] = pipe[1];
+	OK("send descriptors", 1, 28, (long)fds[0], P(&msg), 0L);
+	SYS(6, (long)pipe[0]);
+	SYS(6, (long)pipe[1]);
+	control = (struct cmsg) {};
+	msg.controllen = sizeof(control);
+	OK("receive descriptors", 1, 27, (long)fds[1], P(&msg), 0L);
+	check("control length", msg.controllen, 20);
+	check("control size", control.len, 20);
+	check("control level", control.level, 0xffff);
+	check("control type", control.type, 1);
+	check("message flags", msg.flags, 0);
+	OK("write to a descriptor", 1, 4, CARG(control.data[1]), P("z"), 1L);
+	OK("read from the other", 1, 3, CARG(control.data[0]), P(buf), 1L);
+	check("byte", buf[0], 'z');
+	SYS(6, CARG(control.data[0]));
+	SYS(6, CARG(control.data[1]));
+
+	check("timestamp, set", sock_option(fds[1], SOL, 0x400, 1), 0);
+	SYS(4, (long)fds[0], P("ab"), 2L);
+	msg.controllen = sizeof(control);
+	OK("receive, stream", 1, 27, (long)fds[1], P(&msg), 0L);
+	SYS(6, (long)fds[0]);
+	SYS(6, (long)fds[1]);
+}
+
+static void test_sockets(void)
+{
+	section("sockets");
+	FAIL("unknown family", 47, 97, 17L, 3L, 0L);
+	FAIL("Linux flags", 41, 97, 2L, 0x801L, 0L);
+	FAIL("not a socket", 38, 106, 1L, 1L);
+	FAIL("bad descriptor", 9, 98, 99L, 0L, 0L);
+	section("TCP");
+	test_tcp(0);
+	section("TCP on IPv6");
+	test_tcp(1);
+	section("UDP");
+	test_udp();
+	section("local sockets");
+	test_unix();
+}
+
 static void run(const char *name, long (*fn)(long nr, ...))
 {
 	int before = failures, before_checks = checks;
@@ -2259,6 +2622,7 @@ static void run(const char *name, long (*fn)(long nr, ...))
 	test_commpage();
 	test_commpage_time();
 	test_events_and_threads();
+	test_sockets();
 	if (failures == before) {
 		put("ok ");
 		put(name);
