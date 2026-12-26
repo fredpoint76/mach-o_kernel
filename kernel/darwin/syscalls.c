@@ -10,6 +10,7 @@
 #include <linux/darwin.h>
 #include <linux/export.h>
 #include <linux/fcntl.h>
+#include <linux/fdtable.h>
 #include <linux/file.h>
 #include <linux/filelock.h>
 #include <linux/fs.h>
@@ -60,13 +61,60 @@ static s64 darwin_execve(struct darwin_call *call)
 	return ret;
 }
 
+/* The lock comes first: another process may still use the contents */
+static int lock_and_truncate(struct darwin_call *call, int fd, int dflags)
+{
+	const u64 args[DARWIN_MAX_ARGS] = {
+		fd,
+		(dflags & DARWIN_O_EXLOCK ? LOCK_EX : LOCK_SH) |
+		(dflags & DARWIN_O_NONBLOCK ? LOCK_NB : 0),
+	};
+	int ret;
+
+	ret = darwin_linux_syscall(call->abi32, call->abi32 ? DARWIN_NR32(flock) :
+							      DARWIN_NR64(flock), args);
+	if (ret || !(dflags & DARWIN_O_TRUNC))
+		return ret;
+
+	CLASS(fd, f)(fd);
+	if (fd_empty(f))
+		return -EBADF;
+	if (!S_ISREG(file_inode(fd_file(f))->i_mode))
+		return 0;
+	return ksys_ftruncate(fd, 0, 0);
+}
+
 static s64 darwin_open(struct darwin_call *call)
 {
-	int flags = darwin_to_linux_open_flags(call->args[1]);
+	const char __user *path = user_ptr(call->args[0]);
+	int dflags = call->args[1], mode = call->args[2];
+	int flags = darwin_to_linux_open_flags(dflags);
+	bool lock = dflags & (DARWIN_O_SHLOCK | DARWIN_O_EXLOCK);
+	s64 fd, ret;
 
 	if (flags < 0)
 		return flags;
-	return do_sys_open(AT_FDCWD, user_ptr(call->args[0]), flags, call->args[2]);
+	/* Only to watch it, or to have its attributes */
+	if (dflags & DARWIN_O_EVTONLY)
+		flags = O_PATH | (flags & (O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+	/* The link itself, if this is one */
+	if (dflags & DARWIN_O_SYMLINK)
+		flags |= O_NOFOLLOW;
+	if (lock)
+		flags &= ~O_TRUNC;
+
+	fd = do_sys_open(AT_FDCWD, path, flags, mode);
+	if (fd == -ELOOP && (dflags & DARWIN_O_SYMLINK))
+		return do_sys_open(AT_FDCWD, path, O_PATH | O_NOFOLLOW | (flags & O_CLOEXEC), 0);
+	if (fd < 0 || !lock || (flags & O_PATH))
+		return fd;
+
+	ret = lock_and_truncate(call, fd, dflags);
+	if (ret) {
+		close_fd(fd);
+		return ret;
+	}
+	return fd;
 }
 
 static s64 darwin_close(struct darwin_call *call)
@@ -1004,6 +1052,7 @@ static const struct darwin_sysent darwin_sysent[] = {
 	[13]	= LINUX("i", fchdir),
 	[15]	= LINUX("pi", chmod),
 	[16]	= LINUX2("pii", chown32, chown),
+	[18]	= HANDLER("pii", darwin_getfsstat),
 	[20]	= LINUX("", getpid),
 	[23]	= LINUX2("i", setuid32, setuid),
 	[24]	= LINUX2("", getuid32, getuid),
@@ -1134,6 +1183,7 @@ static const struct darwin_sysent darwin_sysent[] = {
 	[344]	= HANDLER("ippp", darwin_getdirentries64),
 	[345]	= HANDLER("pp", darwin_statfs64),
 	[346]	= HANDLER("ip", darwin_fstatfs64),
+	[347]	= HANDLER("pii", darwin_getfsstat64),
 	[360]	= HANDLER("ppppi", darwin_bsdthread_create),
 	[361]	= HANDLER("ppii", darwin_bsdthread_terminate),
 	[362]	= HANDLER("", darwin_kqueue),

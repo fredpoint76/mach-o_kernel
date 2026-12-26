@@ -41,8 +41,6 @@ static void open_flags_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, darwin_to_linux_open_flags(flags),
 			O_WRONLY | O_CREAT | O_TRUNC | O_EXCL | O_LARGEFILE);
 	KUNIT_EXPECT_EQ(test, darwin_to_linux_open_flags(3), -EINVAL);
-	KUNIT_EXPECT_EQ(test, darwin_to_linux_open_flags(DARWIN_O_EXLOCK),
-			-EOPNOTSUPP);
 	/* Darwin's O_NONBLOCK, O_APPEND and O_SYNC, as F_GETFL returns them */
 	KUNIT_EXPECT_EQ(test, linux_to_darwin_open_flags(O_RDWR | O_NONBLOCK | O_APPEND),
 			0x0e);

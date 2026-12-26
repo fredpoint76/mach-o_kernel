@@ -25,6 +25,7 @@
 #include <linux/uaccess.h>
 #include <linux/utsname.h>
 
+#include <asm/darwin.h>
 #include <crypto/sha2.h>
 
 #include <generated/utsrelease.h>
@@ -48,6 +49,7 @@
 #define D_CTL_SYSCTL	0
 #define D_CTL_KERN	1
 #define D_CTL_VM		2
+#define D_CTL_VFS	3
 #define D_CTL_NET	4
 #define D_CTL_HW		6
 
@@ -56,6 +58,7 @@
 #define ID(top, nr)	((top) << 16 | (nr))
 #define KERN(nr)	ID(D_CTL_KERN, nr)
 #define VM(nr)		ID(D_CTL_VM, nr)
+#define VFS(nr)		ID(D_CTL_VFS, nr)
 #define HW(nr)		ID(D_CTL_HW, nr)
 /*
  * For names whose number is not part of the ABI: user space has to get it from
@@ -83,14 +86,18 @@ enum {
 	D_KERN_MAXFILESPERPROC	= KERN(29),
 	D_KERN_MAXPROCPERUID	= KERN(30),
 	D_KERN_USRSTACK32	= KERN(35),
+	D_KERN_NETBOOT		= KERN(40),
 	D_KERN_CLASSIC		= KERN(44),
 	D_KERN_USRSTACK64	= KERN(59),
 	D_KERN_PROCNAME		= KERN(62),
 	D_KERN_OSVERSION	= KERN(65),
 	D_KERN_SAFEBOOT		= KERN(66),
 	D_KERN_THREADNAME	= KERN(71),
+	D_KERN_BOOTARGS		= KERN(AUTO(0)),
 
 	D_VM_LOADAVG		= VM(2),
+
+	D_VFS_NOREMOTEHANG	= VFS(AUTO(0)),
 
 	D_HW_MACHINE		= HW(1),
 	D_HW_MODEL		= HW(2),
@@ -120,6 +127,7 @@ enum kind {
 	KIND_QUAD,
 	KIND_STRING,
 	KIND_STRUCT,
+	KIND_HINT,	/* always 0, and setting it does nothing */
 	KIND_COMM,	/* name of the thread, which can be changed */
 };
 
@@ -148,12 +156,15 @@ static const struct darwin_sysctl {
 	{ "kern.maxfilesperproc",	D_KERN_MAXFILESPERPROC,	KIND_INT },
 	{ "kern.maxprocperuid",		D_KERN_MAXPROCPERUID,	KIND_INT },
 	{ "kern.usrstack",		D_KERN_USRSTACK32,	KIND_INT },
+	{ "kern.netboot",		D_KERN_NETBOOT,		KIND_INT },
 	{ NULL,				D_KERN_CLASSIC,		KIND_INT },
 	{ "kern.usrstack64",		D_KERN_USRSTACK64,	KIND_QUAD },
 	{ "kern.procname",		D_KERN_PROCNAME,	KIND_COMM },
 	{ "kern.osversion",		D_KERN_OSVERSION,	KIND_STRING },
 	{ "kern.safeboot",		D_KERN_SAFEBOOT,	KIND_INT },
 	{ "kern.threadname",		D_KERN_THREADNAME,	KIND_COMM },
+	{ "kern.bootargs",		D_KERN_BOOTARGS,	KIND_STRING },
+	{ "vfs.generic.noremotehang",	D_VFS_NOREMOTEHANG,	KIND_HINT },
 	{ "vm.loadavg",			D_VM_LOADAVG,		KIND_STRUCT },
 	{ "hw.machine",			D_HW_MACHINE,		KIND_STRING },
 	{ "hw.model",			D_HW_MODEL,		KIND_STRING },
@@ -474,6 +485,14 @@ static int set_comm(struct darwin_call *call)
 	return 0;
 }
 
+static int set_hostname(struct darwin_call *call)
+{
+	const u64 args[DARWIN_MAX_ARGS] = { call->args[4], call->args[5] };
+
+	return darwin_linux_syscall(call->abi32, call->abi32 ? DARWIN_NR32(sethostname) :
+							       DARWIN_NR64(sethostname), args);
+}
+
 /* sysctl(int *name, int namelen, void *old, size_t *oldlen, void *new, size_t newlen) */
 s64 darwin_sysctl(struct darwin_call *call)
 {
@@ -507,10 +526,12 @@ s64 darwin_sysctl(struct darwin_call *call)
 		return -ENOENT;
 	}
 
-	if (call->args[4] && ctl->kind != KIND_COMM)
+	if (call->args[4] && ctl->kind != KIND_COMM && ctl->kind != KIND_HINT &&
+	    ctl->id != D_KERN_HOSTNAME)
 		return -EPERM;
 
 	switch (ctl->kind) {
+	case KIND_HINT:
 	case KIND_INT:
 		buf.i = get_number(ctl->id);
 		size = sizeof(buf.i);
@@ -540,5 +561,7 @@ s64 darwin_sysctl(struct darwin_call *call)
 		if (ret)
 			return ret;
 	}
-	return call->args[4] ? set_comm(call) : 0;
+	if (!call->args[4] || ctl->kind == KIND_HINT)
+		return 0;
+	return ctl->kind == KIND_COMM ? set_comm(call) : set_hostname(call);
 }

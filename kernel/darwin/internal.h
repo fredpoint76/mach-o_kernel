@@ -199,6 +199,8 @@ s64 darwin_statfs(struct darwin_call *call);
 s64 darwin_fstatfs(struct darwin_call *call);
 s64 darwin_statfs64(struct darwin_call *call);
 s64 darwin_fstatfs64(struct darwin_call *call);
+s64 darwin_getfsstat(struct darwin_call *call);
+s64 darwin_getfsstat64(struct darwin_call *call);
 s64 darwin_mkfifo(struct darwin_call *call);
 s64 darwin_proc_info(struct darwin_call *call);
 s64 darwin_utimes(struct darwin_call *call);

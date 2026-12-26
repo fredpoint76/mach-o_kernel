@@ -5,6 +5,7 @@
 #include <linux/fcntl.h>
 #include <linux/file.h>
 #include <linux/fs.h>
+#include <linux/fs_struct.h>
 #include <linux/kernel.h>
 #include <linux/limits.h>
 #include <linux/mount.h>
@@ -234,7 +235,7 @@ static int put_statfs(const struct darwin_statfs64 *st, u64 uaddr, bool abi32)
 	return copy_to_user(user_ptr(uaddr), &out.st32, sizeof(out.st32)) ? -EFAULT : 0;
 }
 
-static s64 do_statfs(struct darwin_call *call, const struct path *path, bool wide)
+static s64 do_statfs(struct darwin_call *call, const struct path *path, u64 uaddr, bool wide)
 {
 	/* More than 2 KB, because of the names */
 	struct darwin_statfs64 *st = kzalloc(sizeof(*st), GFP_KERNEL);
@@ -244,9 +245,9 @@ static s64 do_statfs(struct darwin_call *call, const struct path *path, bool wid
 		return -ENOMEM;
 	ret = fill_statfs64(st, path);
 	if (!ret && wide)
-		ret = copy_to_user(user_ptr(call->args[1]), st, sizeof(*st)) ? -EFAULT : 0;
+		ret = copy_to_user(user_ptr(uaddr), st, sizeof(*st)) ? -EFAULT : 0;
 	else if (!ret)
-		ret = put_statfs(st, call->args[1], call->abi32);
+		ret = put_statfs(st, uaddr, call->abi32);
 	kfree(st);
 	return ret;
 }
@@ -259,7 +260,7 @@ static s64 statfs_path(struct darwin_call *call, bool wide)
 	ret = user_path_at(AT_FDCWD, user_ptr(call->args[0]), LOOKUP_FOLLOW, &path);
 	if (ret)
 		return ret;
-	ret = do_statfs(call, &path, wide);
+	ret = do_statfs(call, &path, call->args[1], wide);
 	path_put(&path);
 	return ret;
 }
@@ -270,7 +271,7 @@ static s64 statfs_fd(struct darwin_call *call, bool wide)
 
 	if (fd_empty(f))
 		return -EBADF;
-	return do_statfs(call, &fd_file(f)->f_path, wide);
+	return do_statfs(call, &fd_file(f)->f_path, call->args[1], wide);
 }
 
 s64 darwin_statfs(struct darwin_call *call)
@@ -291,6 +292,58 @@ s64 darwin_statfs64(struct darwin_call *call)
 s64 darwin_fstatfs64(struct darwin_call *call)
 {
 	return statfs_fd(call, true);
+}
+
+/*
+ * getfsstat(struct statfs *buf, int size, int flags)
+ *
+ * What is mounted, starting with the root of the process. Without a buffer, only
+ * their number.
+ */
+static s64 getfsstat(struct darwin_call *call, bool wide)
+{
+	size_t size = wide ? sizeof(struct darwin_statfs64) :
+		      call->abi32 ? sizeof(struct darwin_statfs_i386) :
+				    sizeof(struct darwin_statfs_x86_64);
+	int max = max_t(int, call->args[1], 0) / size;
+	const struct path *paths;
+	struct path root;
+	s64 count = 0;
+
+	get_fs_root(current->fs, &root);
+	paths = collect_paths(&root, NULL, 0);
+	path_put(&root);
+	if (IS_ERR(paths))
+		return PTR_ERR(paths);
+
+	for (const struct path *path = paths; path->mnt; path++) {
+		s64 ret = 0;
+
+		if (call->args[0]) {
+			if (count == max)
+				break;
+			ret = do_statfs(call, path, call->args[0] + count * size, wide);
+		}
+		if (ret == -EFAULT || ret == -ENOMEM) {
+			count = ret;
+			break;
+		}
+		/* Leave out one that does not answer */
+		if (!ret)
+			count++;
+	}
+	drop_collected_paths(paths, NULL);
+	return count;
+}
+
+s64 darwin_getfsstat(struct darwin_call *call)
+{
+	return getfsstat(call, false);
+}
+
+s64 darwin_getfsstat64(struct darwin_call *call)
+{
+	return getfsstat(call, true);
 }
 
 static int put_path(const struct path *path, u64 uaddr)
