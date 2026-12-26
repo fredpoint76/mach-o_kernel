@@ -234,6 +234,7 @@ void mach_descriptor_drop(struct mach_descriptor *desc);
 struct mach_space *mach_space_current(void);
 struct mach_space *mach_space_find(struct signal_struct *key);
 struct mach_space *mach_space_create(struct signal_struct *key);
+void mach_space_clean(struct mach_space *space);
 void mach_space_free(struct mach_space *space);
 struct mach_port *mach_object_create(struct mach_space *space, enum mach_port_kind kind);
 void mach_object_destroy(struct mach_port *port);

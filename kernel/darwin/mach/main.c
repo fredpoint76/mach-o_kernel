@@ -250,6 +250,18 @@ static void mach_fork(struct task_struct *child)
 	mach_unlock();
 }
 
+/* The new program only gets the ports that a child would inherit */
+static void mach_exec(void)
+{
+	struct mach_space *space;
+
+	mach_lock();
+	space = mach_space_find(current->signal);
+	if (space)
+		mach_space_clean(space);
+	mach_unlock();
+}
+
 static void mach_release(void)
 {
 	struct mach_space *space;
@@ -366,6 +378,7 @@ static const struct darwin_mach_ops mach_ops = {
 	.trap		= mach_trap,
 	.fork		= mach_fork,
 	.release	= mach_release,
+	.exec		= mach_exec,
 	.semwait	= mach_semwait,
 	.thread_exit	= mach_thread_exit,
 	.thread_pid	= mach_thread_pid,

@@ -1134,23 +1134,40 @@ struct mach_space *mach_space_current(void)
 	return mach_space_find(current->signal) ?: mach_space_create(current->signal);
 }
 
-void mach_space_free(struct mach_space *space)
+/*
+ * For a new program in the same process: names go away. The process and its
+ * only thread are still there, so the rights others have on them still work.
+ */
+void mach_space_clean(struct mach_space *space)
 {
 	struct mach_port *port, *next;
 	struct mach_entry *entry;
 	unsigned long name;
-	unsigned int i;
 
 	mach_assert_locked();
-	hash_del(&space->hash);
 	xa_for_each(&space->names, name, entry) {
 		entry_destroy(space, entry);
 		cond_resched();
 	}
 	list_for_each_entry_safe(port, next, &space->objects, object) {
+		if (port == space->task ||
+		    (port->kind == MACH_PORT_THREAD && port->thread == task_pid(current)))
+			continue;
 		mach_object_destroy(port);
 		cond_resched();
 	}
+}
+
+void mach_space_free(struct mach_space *space)
+{
+	struct mach_port *port, *next;
+	unsigned int i;
+
+	mach_assert_locked();
+	hash_del(&space->hash);
+	mach_space_clean(space);
+	list_for_each_entry_safe(port, next, &space->objects, object)
+		mach_object_destroy(port);
 	mach_right_drop(&space->bootstrap);
 	for (i = 0; i < TASK_PORT_REGISTER_MAX; i++)
 		mach_right_drop(&space->registered[i]);

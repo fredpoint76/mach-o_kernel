@@ -759,6 +759,7 @@ static int load_macho_binary(struct linux_binprm *bprm)
 		}
 	}
 
+	bprm->darwin = 1;
 	/* From here, an error kills the process */
 	err = begin_new_exec(bprm);
 	if (err)

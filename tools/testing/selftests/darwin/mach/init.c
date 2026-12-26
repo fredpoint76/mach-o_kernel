@@ -67,9 +67,14 @@ int main(void)
 	mount("debugfs", "/sys/kernel/debug", "debugfs", 0, NULL);
 
 	load("/darwin_enable.ko");
+	/* It can be part of the kernel */
+	if (!access("/binfmt_mach-o.ko", F_OK))
+		load("/binfmt_mach-o.ko");
 	load("/mach.ko");
 	run("/int81");
 	run("/syscall");
+	run("/exec32");
+	run("/exec64");
 	leaks();
 	if (syscall(SYS_delete_module, "mach", O_NONBLOCK))
 		printf("not ok unloading\n");

@@ -32,10 +32,16 @@ struct darwin_mach_ops {
 	void (*fork)(struct task_struct *child);
 	/*
 	 * The program of the current process is gone: the last thread exits, or
-	 * exec has replaced it. The new program may not be a Darwin one, in
-	 * which case there is no further call for this process.
+	 * exec replaces it with one that is not for Darwin. There is no further
+	 * call for this process.
 	 */
 	void (*release)(void);
+	/*
+	 * Exec replaces the program of the current process with another one for
+	 * Darwin, which has not started yet. Without this callback, release()
+	 * is called instead.
+	 */
+	void (*exec)(void);
 	/*
 	 * Wait on a semaphore of the current process, given by its port name,
 	 * for the BSD calls that do it. Unless @signal is 0, that semaphore is
@@ -94,6 +100,7 @@ int darwin_mprotect(unsigned long start, size_t len, unsigned long prot);
 void darwin_syscall_enter(struct pt_regs *regs);
 void __darwin_fork(struct task_struct *child);
 void __darwin_release(void);
+void __darwin_exec(void);
 
 static inline bool darwin_abi_enabled(void)
 {
@@ -108,9 +115,14 @@ static inline void darwin_fork(struct task_struct *child)
 }
 
 /* The current process, now single-threaded, gets a new program */
-static inline void darwin_exec(void)
+static inline void darwin_exec(bool darwin)
 {
-	if (darwin_abi_enabled()) {
+	if (!darwin_abi_enabled())
+		return;
+	/* If the new one is for Darwin too, exit still has to call us */
+	if (darwin) {
+		__darwin_exec();
+	} else {
 		__darwin_release();
 		clear_syscall_work(DARWIN_ABI);
 	}
@@ -138,7 +150,7 @@ static inline bool darwin_abi_enabled(void)
 }
 
 static inline void darwin_fork(struct task_struct *child) { }
-static inline void darwin_exec(void) { }
+static inline void darwin_exec(bool darwin) { }
 static inline void darwin_exit(void) { }
 
 #endif /* CONFIG_DARWIN_SYSCALLS */

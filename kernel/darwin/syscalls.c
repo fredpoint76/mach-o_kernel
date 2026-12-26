@@ -1262,7 +1262,7 @@ void __darwin_fork(struct task_struct *child)
 	module_put(ops->owner);
 }
 
-void __darwin_release(void)
+static void release_program(bool exec)
 {
 	const struct darwin_mach_ops *ops;
 
@@ -1272,9 +1272,21 @@ void __darwin_release(void)
 	ops = darwin_mach_ops_get();
 	if (!ops)
 		return;
-	if (ops->release)
+	if (exec && ops->exec)
+		ops->exec();
+	else if (ops->release)
 		ops->release();
 	module_put(ops->owner);
+}
+
+void __darwin_release(void)
+{
+	release_program(false);
+}
+
+void __darwin_exec(void)
+{
+	release_program(true);
 }
 
 int darwin_mprotect(unsigned long start, size_t len, unsigned long prot)
