@@ -62,65 +62,6 @@ static bool is_same(const struct mach_port *port, struct file *file, u64 offset,
 	       port->memory.prot == prot;
 }
 
-int mach_memory_create(u64 *size, u64 offset, u32 permission, struct mach_right *parent,
-		       struct mach_right *result)
-{
-	struct mach_port *from = NULL;
-	u32 prot = permission & VM_PROT_ALL;
-	struct darwin_memory shared;
-	unsigned long start, len;
-	loff_t position = 0;
-	struct file *file;
-	int ret;
-
-	if (permission & MAP_MEM_FLAGS & ~(MAP_MEM_ONLY | MAP_MEM_NAMED_CREATE |
-					   MAP_MEM_PURGABLE | MAP_MEM_NAMED_REUSE))
-		return KERN_INVALID_VALUE;
-	result->type = MACH_MSG_TYPE_MOVE_SEND;
-	if (mach_right_valid(parent) && parent->port->kind == MACH_PORT_MEMORY)
-		from = parent->port;
-	/* This only changes how the parent is cached, which is always the best way */
-	if (permission & MAP_MEM_ONLY)
-		return from ? KERN_SUCCESS : KERN_INVALID_ARGUMENT;
-	if (!mach_page_range(permission & MAP_MEM_NAMED_CREATE ? 0 : offset, *size, &start, &len) ||
-	    !len)
-		return KERN_INVALID_ARGUMENT;
-
-	if (permission & MAP_MEM_NAMED_CREATE) {
-		file = shmem_file_setup("darwin memory", len, mk_vma_flags(VMA_NORESERVE_BIT));
-	} else if (from && !(permission & MAP_MEM_NAMED_REUSE)) {
-		if (start > from->memory.size || len > from->memory.size - start)
-			return KERN_INVALID_ARGUMENT;
-		if (permission & VM_PROT_IS_MASK)
-			prot &= from->memory.prot;
-		if (prot & ~from->memory.prot)
-			return KERN_PROTECTION_FAILURE;
-		file = get_file(from->memory.file);
-		position = from->memory.offset + start;
-	} else {
-		/* Taking what there is of the access is only done for objects */
-		ret = darwin_share_memory(current->mm, start, len, prot, false, &shared);
-		if (ret == -EACCES)
-			return KERN_INVALID_RIGHT;
-		if (ret)
-			return share_error(ret);
-		file = shared.file;
-		len = shared.len;
-		position = shared.offset;
-	}
-	if (IS_ERR(file))
-		return share_error(PTR_ERR(file));
-	*size = len;
-	if (from && permission & MAP_MEM_NAMED_REUSE && is_same(from, file, position, len, prot)) {
-		fput(file);
-		mach_lock();
-		*result = mach_make_send(from);
-		mach_unlock();
-		return KERN_SUCCESS;
-	}
-	return create(file, position, len, prot, result);
-}
-
 /*
  * The memory of the process that a port is for, if the current one can control
  * it. Until put_controlled(), that process can't start another program.
@@ -164,6 +105,103 @@ static void put_controlled(struct task_struct *task, struct mm_struct *mm)
 	mmput(mm);
 	mach_control_end(task);
 	put_task_struct(task);
+}
+
+/* A kern_return_t. The caller has to give back the file. */
+static int share_memory(struct mach_space *space, struct mach_port *port, unsigned long start,
+			unsigned long len, u32 prot, bool copy, struct darwin_memory *memory)
+{
+	struct task_struct *task;
+	struct mm_struct *mm;
+	int ret;
+
+	if (READ_ONCE(port->space) == space) {
+		ret = darwin_share_memory(current->mm, start, len, prot, copy, memory);
+	} else {
+		ret = get_controlled(port, &task, &mm);
+		if (ret)
+			return ret;
+		ret = darwin_share_memory(mm, start, len, prot, copy, memory);
+		put_controlled(task, mm);
+	}
+	return ret ? share_error(ret) : KERN_SUCCESS;
+}
+
+int mach_memory_deallocate(struct mach_space *space, struct mach_port *port, u64 address, u64 size)
+{
+	struct task_struct *task;
+	unsigned long start, len;
+	struct mm_struct *mm;
+	int ret;
+
+	if (READ_ONCE(port->space) == space)
+		return mach_vm_deallocate(address, size);
+	if (!mach_page_range(address, size, &start, &len))
+		return KERN_INVALID_ARGUMENT;
+	ret = get_controlled(port, &task, &mm);
+	if (ret)
+		return ret;
+	/* As in the current process, no size is not an error */
+	ret = size ? mach_vm_error(darwin_munmap_remote(mm, start, len)) : KERN_SUCCESS;
+	put_controlled(task, mm);
+	return ret;
+}
+
+int mach_memory_create(struct mach_space *space, struct mach_port *port, u64 *size, u64 offset,
+		       u32 permission, struct mach_right *parent, struct mach_right *result)
+{
+	struct mach_port *from = NULL;
+	u32 prot = permission & VM_PROT_ALL;
+	struct darwin_memory shared;
+	unsigned long start, len;
+	loff_t position = 0;
+	struct file *file;
+	int ret;
+
+	if (permission & MAP_MEM_FLAGS & ~(MAP_MEM_ONLY | MAP_MEM_NAMED_CREATE |
+					   MAP_MEM_PURGABLE | MAP_MEM_NAMED_REUSE))
+		return KERN_INVALID_VALUE;
+	result->type = MACH_MSG_TYPE_MOVE_SEND;
+	if (mach_right_valid(parent) && parent->port->kind == MACH_PORT_MEMORY)
+		from = parent->port;
+	/* This only changes how the parent is cached, which is always the best way */
+	if (permission & MAP_MEM_ONLY)
+		return from ? KERN_SUCCESS : KERN_INVALID_ARGUMENT;
+	if (!mach_page_range(permission & MAP_MEM_NAMED_CREATE ? 0 : offset, *size, &start, &len) ||
+	    !len)
+		return KERN_INVALID_ARGUMENT;
+
+	if (permission & MAP_MEM_NAMED_CREATE) {
+		file = shmem_file_setup("darwin memory", len, mk_vma_flags(VMA_NORESERVE_BIT));
+	} else if (from && !(permission & MAP_MEM_NAMED_REUSE)) {
+		if (start > from->memory.size || len > from->memory.size - start)
+			return KERN_INVALID_ARGUMENT;
+		if (permission & VM_PROT_IS_MASK)
+			prot &= from->memory.prot;
+		if (prot & ~from->memory.prot)
+			return KERN_PROTECTION_FAILURE;
+		file = get_file(from->memory.file);
+		position = from->memory.offset + start;
+	} else {
+		/* Taking what there is of the access is only done for objects */
+		ret = share_memory(space, port, start, len, prot, false, &shared);
+		if (ret)
+			return ret == KERN_PROTECTION_FAILURE ? KERN_INVALID_RIGHT : ret;
+		file = shared.file;
+		len = shared.len;
+		position = shared.offset;
+	}
+	if (IS_ERR(file))
+		return share_error(PTR_ERR(file));
+	*size = len;
+	if (from && permission & MAP_MEM_NAMED_REUSE && is_same(from, file, position, len, prot)) {
+		fput(file);
+		mach_lock();
+		*result = mach_make_send(from);
+		mach_unlock();
+		return KERN_SUCCESS;
+	}
+	return create(file, position, len, prot, result);
 }
 
 /* Map a part of @file, or zeroes, in the process that @port is for */
@@ -254,9 +292,7 @@ int mach_memory_remap(struct mach_space *space, struct mach_port *target, u64 *a
 		      u32 *prot, u32 *max_prot, u32 inherit)
 {
 	struct darwin_memory memory;
-	struct task_struct *task;
 	unsigned long start, len;
-	struct mm_struct *mm;
 	int ret;
 
 	if (IS_ERR_OR_NULL(source) || source->kind != MACH_PORT_TASK ||
@@ -266,17 +302,9 @@ int mach_memory_remap(struct mach_space *space, struct mach_port *target, u64 *a
 	if (!mach_page_range(round_down(from, PAGE_SIZE), size, &start, &len))
 		return KERN_INVALID_ADDRESS;
 
-	if (READ_ONCE(source->space) == space) {
-		ret = darwin_share_memory(current->mm, start, len, 0, copy, &memory);
-	} else {
-		ret = get_controlled(source, &task, &mm);
-		if (ret)
-			return ret;
-		ret = darwin_share_memory(mm, start, len, 0, copy, &memory);
-		put_controlled(task, mm);
-	}
+	ret = share_memory(space, source, start, len, 0, copy, &memory);
 	if (ret)
-		return share_error(ret);
+		return ret;
 	*prot = memory.prot;
 	*max_prot = memory.max_prot;
 	/* Sharing several kinds of memory at once is not done */

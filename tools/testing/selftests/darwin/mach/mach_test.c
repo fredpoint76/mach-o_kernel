@@ -2202,6 +2202,24 @@ static void test_shared_memory(void)
 	UNIX(3, (long)up[0], P(&name), 1L);
 	check("write of the child", q[7], 4321);
 	test_remap(port, down[1], up[0]);
+	/* An object of what the child has, and then it is taken away */
+	check("entry from a child", RPC_RIGHT(port, ENTRY, COPY_SEND, 0, L64(4096),
+					      L64(FREE + 0x100000), 3), 1);
+	check("remap to a chosen address", remap(port, FREE + 0x100000, 4096, 0, task, q, 0), 0);
+	check("entry from a child", RPC_RIGHT(port, ENTRY, COPY_SEND, 0, L64(4096),
+					      L64(FREE + 0x100000), 3), 0);
+	part = reply.body[1];
+	r = map_entry(task, part, 4096, 0, 0, 3, 3, 0);
+	r[9] = 99;
+	check("entry from a child, shared", q[9], 99);
+	RPC(task, VM_DEALLOCATE, ADDR(r), ADDR(4096));
+	RPC(task, 3205, part);
+	check("deallocate in a child",
+	      RPC(port, VM_DEALLOCATE, ADDR(FREE + 0x100000), ADDR(4096)), 0);
+	check("deallocated in a child", RPC_RIGHT(port, ENTRY, COPY_SEND, 0, L64(4096),
+						  L64(FREE + 0x100000), 3), 1);
+	check("not in this process", q[9], 99);
+	check("deallocate nothing in a child", RPC(port, VM_DEALLOCATE, ADDR(FREE), ADDR(0)), 0);
 	check("new memory in the child", RPC_RIGHT(port, VM_MAP, COPY_SEND, 0, ADDR(0), ADDR(8192),
 						   ADDR(0), 1, ADDR(0), 0, 3, 7, 1), 0);
 	check("not over it", RPC_RIGHT(port, VM_MAP, COPY_SEND, 0, ADDR(RESULT_ADDR), ADDR(4096),

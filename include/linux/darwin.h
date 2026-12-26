@@ -178,6 +178,8 @@ int darwin_share_memory(struct mm_struct *mm, unsigned long start, unsigned long
 unsigned long darwin_mmap_remote(struct mm_struct *mm, struct file *file, unsigned long address,
 				 unsigned long len, unsigned long mask, unsigned long prot,
 				 unsigned long flags, loff_t offset);
+/* Unmap whole pages of a process. Returns -errno. */
+int darwin_munmap_remote(struct mm_struct *mm, unsigned long start, unsigned long len);
 
 void darwin_syscall_enter(struct pt_regs *regs);
 void __darwin_fork(struct task_struct *child);

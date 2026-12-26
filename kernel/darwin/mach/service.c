@@ -683,7 +683,7 @@ static int vm_allocate64(struct call *call)
 
 static int vm_deallocate(struct call *call)
 {
-	return mach_vm_deallocate(call->args[0], call->args[1]);
+	return mach_memory_deallocate(call->space, call->port, call->args[0], call->args[1]);
 }
 
 static int vm_inherit(struct call *call)
@@ -722,7 +722,7 @@ static int vm_read_overwrite64(struct call *call)
 
 static int vm_deallocate64(struct call *call)
 {
-	return mach_vm_deallocate(arg64(call, 0), arg64(call, 2));
+	return mach_memory_deallocate(call->space, call->port, arg64(call, 0), arg64(call, 2));
 }
 
 static int protect(u64 address, u64 size, bool set_maximum, u32 prot)
@@ -821,7 +821,8 @@ static int make_memory_entry(struct call *call)
 
 	if (mach_is_64bit())
 		return KERN_INVALID_ARGUMENT;
-	ret = mach_memory_create(&size, call->args[1], call->args[2], call->right, &call->result);
+	ret = mach_memory_create(call->space, call->port, &size, call->args[1], call->args[2],
+				 call->right, &call->result);
 	call->reply = REPLY_RIGHT;
 	set_result(call, size);
 	return ret;
@@ -832,7 +833,8 @@ static int make_memory_entry64(struct call *call)
 	u64 size = arg64(call, 0);
 	int ret;
 
-	ret = mach_memory_create(&size, arg64(call, 2), call->args[4], call->right, &call->result);
+	ret = mach_memory_create(call->space, call->port, &size, arg64(call, 2), call->args[4],
+				 call->right, &call->result);
 	call->reply = REPLY_RIGHT;
 	set_result64(call, size);
 	return ret;
@@ -909,26 +911,26 @@ static const struct service services[] = {
 	{ 3606,	MACH_PORT_THREAD,	NO_RIGHT,	0, .handler = thread_resume },
 	{ 3616,	MACH_PORT_THREAD,	NO_RIGHT,	3, 1, 5, thread_policy },
 	{ 3801,	MACH_PORT_TASK,		NO_RIGHT,	3, .handler = vm_allocate },
-	{ 3802,	MACH_PORT_TASK,		NO_RIGHT,	2, .handler = vm_deallocate },
+	{ 3802,	MACH_PORT_TASK,		NO_RIGHT,	2, .handler = vm_deallocate, .remote = true },
 	{ 3803,	MACH_PORT_TASK,		NO_RIGHT,	4, .handler = vm_protect },
 	{ 3804,	MACH_PORT_TASK,		NO_RIGHT,	3, .handler = vm_inherit },
 	{ 3808,	MACH_PORT_TASK,		NO_RIGHT,	3, .handler = vm_copy },
 	{ 3809,	MACH_PORT_TASK,		NO_RIGHT,	3, .handler = vm_read_overwrite },
 	{ 3812,	MACH_PORT_TASK,		ONE_RIGHT,	9, .handler = vm_map, .remote = true },
 	{ 3814,	MACH_PORT_TASK,		ONE_RIGHT,	7, .handler = vm_remap, .remote = true },
-	{ 3816,	MACH_PORT_TASK,		ONE_RIGHT,	3, .handler = make_memory_entry },
-	{ 3825,	MACH_PORT_TASK,		ONE_RIGHT,	5, .handler = make_memory_entry64 },
+	{ 3816,	MACH_PORT_TASK,		ONE_RIGHT,	3, .handler = make_memory_entry, .remote = true },
+	{ 3825,	MACH_PORT_TASK,		ONE_RIGHT,	5, .handler = make_memory_entry64, .remote = true },
 	{ VM_MAP_64, MACH_PORT_TASK,	ONE_RIGHT,	10, .handler = vm_map, .remote = true },
 	{ 3830,	MACH_PORT_TASK,		NO_RIGHT,	3, .handler = vm_purgable },
 	{ 4800,	MACH_PORT_TASK,		NO_RIGHT,	5, .handler = vm_allocate64 },
-	{ 4801,	MACH_PORT_TASK,		NO_RIGHT,	4, .handler = vm_deallocate64 },
+	{ 4801,	MACH_PORT_TASK,		NO_RIGHT,	4, .handler = vm_deallocate64, .remote = true },
 	{ 4802,	MACH_PORT_TASK,		NO_RIGHT,	6, .handler = vm_protect64 },
 	{ 4803,	MACH_PORT_TASK,		NO_RIGHT,	5, .handler = vm_inherit64 },
 	{ 4807,	MACH_PORT_TASK,		NO_RIGHT,	6, .handler = vm_copy64 },
 	{ 4808,	MACH_PORT_TASK,		NO_RIGHT,	6, .handler = vm_read_overwrite64 },
 	{ 4811,	MACH_PORT_TASK,		ONE_RIGHT,	13, .handler = vm_map64, .remote = true },
 	{ 4813,	MACH_PORT_TASK,		ONE_RIGHT,	11, .handler = vm_remap64, .remote = true },
-	{ 4817,	MACH_PORT_TASK,		ONE_RIGHT,	5, .handler = make_memory_entry64 },
+	{ 4817,	MACH_PORT_TASK,		ONE_RIGHT,	5, .handler = make_memory_entry64, .remote = true },
 	{ 4818,	MACH_PORT_TASK,		NO_RIGHT,	4, .handler = vm_purgable64 },
 };
 

@@ -429,3 +429,27 @@ unsigned long darwin_mmap_remote(struct mm_struct *mm, struct file *file, unsign
 	return map.address;
 }
 EXPORT_SYMBOL_GPL(darwin_mmap_remote);
+
+struct remote_unmap {
+	unsigned long		start;
+	unsigned long		len;
+	int			ret;
+};
+
+static void do_remote_unmap(void *data)
+{
+	struct remote_unmap *unmap = data;
+
+	unmap->ret = vm_munmap(unmap->start, unmap->len);
+}
+
+int darwin_munmap_remote(struct mm_struct *mm, unsigned long start, unsigned long len)
+{
+	struct remote_unmap unmap = { .start = start, .len = len };
+
+	if (len > mm->task_size || start > mm->task_size - len)
+		return -EINVAL;
+	call_in_mm(mm, do_remote_unmap, &unmap);
+	return unmap.ret;
+}
+EXPORT_SYMBOL_GPL(darwin_munmap_remote);

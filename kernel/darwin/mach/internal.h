@@ -315,8 +315,10 @@ bool mach_control_begin(struct task_struct *task);
 void mach_control_end(struct task_struct *task);
 
 /* memory.c */
-int mach_memory_create(u64 *size, u64 offset, u32 permission, struct mach_right *parent,
-		       struct mach_right *result);
+/* @port is the task that has the memory */
+int mach_memory_create(struct mach_space *space, struct mach_port *port, u64 *size, u64 offset,
+		       u32 permission, struct mach_right *parent, struct mach_right *result);
+int mach_memory_deallocate(struct mach_space *space, struct mach_port *port, u64 address, u64 size);
 /* The tasks can be other processes. Without @memory, this gives zeroes. */
 int mach_memory_map(struct mach_space *space, struct mach_port *task, struct mach_port *memory,
 		    u64 *address, u64 size, u64 mask, u32 flags, u64 offset, bool copy,
