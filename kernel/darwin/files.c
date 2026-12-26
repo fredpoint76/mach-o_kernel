@@ -156,7 +156,8 @@ static u32 mount_flags(const struct path *path, const char *mountpoint)
 	return flags;
 }
 
-static int fill_statfs64(struct darwin_statfs64 *out, const struct path *path)
+/* @out is full of zeroes */
+int darwin_fill_statfs(struct darwin_statfs64 *out, const struct path *path)
 {
 	const struct super_block *sb = path->mnt->mnt_sb;
 	const struct path root = {
@@ -243,7 +244,7 @@ static s64 do_statfs(struct darwin_call *call, const struct path *path, u64 uadd
 
 	if (!st)
 		return -ENOMEM;
-	ret = fill_statfs64(st, path);
+	ret = darwin_fill_statfs(st, path);
 	if (!ret && wide)
 		ret = copy_to_user(user_ptr(uaddr), st, sizeof(*st)) ? -EFAULT : 0;
 	else if (!ret)

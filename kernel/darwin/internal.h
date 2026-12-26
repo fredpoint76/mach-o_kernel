@@ -25,6 +25,7 @@ struct darwin_mach_ops;
 struct file;
 struct kstat;
 struct ktermios;
+struct path;
 struct pid;
 struct rusage;
 struct task_struct;
@@ -223,6 +224,8 @@ s64 darwin_statfs64(struct darwin_call *call);
 s64 darwin_fstatfs64(struct darwin_call *call);
 s64 darwin_getfsstat(struct darwin_call *call);
 s64 darwin_getfsstat64(struct darwin_call *call);
+s64 darwin_getattrlist(struct darwin_call *call);
+s64 darwin_fgetattrlist(struct darwin_call *call);
 s64 darwin_mkfifo(struct darwin_call *call);
 s64 darwin_proc_info(struct darwin_call *call);
 s64 darwin_utimes(struct darwin_call *call);
@@ -549,6 +552,7 @@ struct darwin_statfs64 {
 	u32	f_reserved[8];
 };
 static_assert(sizeof(struct darwin_statfs64) == 2168);
+int darwin_fill_statfs(struct darwin_statfs64 *out, const struct path *path);
 
 #define DARWIN_STATFS(slong) {			\
 	s16	f_otype;			\

@@ -884,15 +884,6 @@ static s64 darwin_select(struct darwin_call *call)
 			       utv ? &end : NULL);
 }
 
-/*
- * None of the file systems has the attributes of HFS+. Libc falls back on
- * lstat() with this error.
- */
-static s64 darwin_getattrlist(struct darwin_call *call)
-{
-	return -EOPNOTSUPP;
-}
-
 /* Called by a thread that is about to exit */
 static s64 darwin_disable_threadsignal(struct darwin_call *call)
 {
@@ -1161,6 +1152,7 @@ static const struct darwin_sysent darwin_sysent[] = {
 	[203]	= LINUX("pp", mlock),
 	[204]	= LINUX("pp", munlock),
 	[220]	= HANDLER("ppppp", darwin_getattrlist),
+	[228]	= HANDLER("ipppp", darwin_fgetattrlist),
 	[230]	= LINUX("pii", poll),
 	[244]	= HANDLER("ppppp", darwin_posix_spawn),
 	[266]	= HANDLER("pii", darwin_shm_open),
