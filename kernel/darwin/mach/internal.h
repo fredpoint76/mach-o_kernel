@@ -2,6 +2,7 @@
 #ifndef _DARWIN_MACH_INTERNAL_H
 #define _DARWIN_MACH_INTERNAL_H
 
+#include <linux/idr.h>
 #include <linux/init.h>
 #include <linux/ktime.h>
 #include <linux/list.h>
@@ -128,6 +129,7 @@ struct mach_entry {
 	struct rb_node		node;	/* Not for send-once rights, dead names */
 	struct mach_port	*port;	/* NULL for a dead name */
 	u32			name;
+	bool			has_index;	/* Not if its index was in use */
 	u32			type;	/* MACH_PORT_TYPE_* */
 	u32			urefs;	/* Send rights or dead name */
 	/* A send-once right, for when the port dies or the name goes away */
@@ -145,7 +147,12 @@ struct mach_space {
 	struct xarray		names;
 	struct rb_root		by_port;
 	unsigned int		nr_names;
-	u32			last_name;
+	/*
+	 * The high bits of a name, which programs use as the index of an array:
+	 * the lowest ones are used first. The low bits tell its uses apart.
+	 */
+	struct ida		indexes;
+	struct xarray		generations;
 	struct list_head	objects;
 	unsigned int		nr_objects;
 	struct mach_port	*task;

@@ -12,8 +12,19 @@
 #include "internal.h"
 
 /* As XNU, never give out small names: some programs take these as errors */
-#define FIRST_NAME	0x103
-#define NAME_STEP	4
+/* A name is an index, 6 bits for the generation, and 2 bits that are set */
+#define MACH_NAME_INDEX_MAX	0xfffffe
+#define MACH_NAME_GENERATIONS	64
+
+static u32 mach_name(u32 index, u32 generation)
+{
+	return index << 8 | generation << 2 | 3;
+}
+
+static u32 mach_name_index(u32 name)
+{
+	return name >> 8;
+}
 
 static DEFINE_MUTEX(mutex);
 /* Messages to free, whose rights are still to be dropped */
@@ -378,7 +389,36 @@ u32 mach_port_name(struct mach_space *space, struct mach_port *port)
 	return entry ? entry->name : MACH_PORT_NULL;
 }
 
-/* Takes over the reference on the port */
+/*
+ * A name is not used again soon, so that using a stale one is an error: its
+ * index is, but with another generation. Programs can choose names too, which
+ * is why the new one can be in use.
+ */
+static int unused_name(struct mach_space *space, u32 *name)
+{
+	int index = ida_alloc_range(&space->indexes, 1, MACH_NAME_INDEX_MAX, GFP_KERNEL_ACCOUNT);
+	unsigned long generation;
+	void *old;
+
+	if (index < 0)
+		return KERN_RESOURCE_SHORTAGE;
+	generation = xa_to_value(xa_load(&space->generations, index) ?: xa_mk_value(0));
+	do {
+		generation = (generation + 1) % MACH_NAME_GENERATIONS;
+		*name = mach_name(index, generation);
+	} while (xa_load(&space->names, *name));
+	old = xa_store(&space->generations, index, xa_mk_value(generation), GFP_KERNEL_ACCOUNT);
+	if (xa_is_err(old)) {
+		ida_free(&space->indexes, index);
+		return KERN_RESOURCE_SHORTAGE;
+	}
+	return KERN_SUCCESS;
+}
+
+/*
+ * @name is MACH_PORT_NULL to get any name. Takes over the reference on the port,
+ * unless it fails.
+ */
 static int entry_add(struct mach_space *space, u32 name, struct mach_port *port,
 		     u32 type, struct mach_entry **ret)
 {
@@ -390,15 +430,30 @@ static int entry_add(struct mach_space *space, u32 name, struct mach_port *port,
 	entry = kzalloc_obj(*entry, GFP_KERNEL_ACCOUNT);
 	if (!entry)
 		return KERN_RESOURCE_SHORTAGE;
+	if (!name) {
+		err = unused_name(space, &name);
+		if (err) {
+			kfree(entry);
+			return err;
+		}
+		entry->has_index = true;
+	}
 	entry->name = name;
 	entry->port = port;
 	entry->type = type;
 	INIT_LIST_HEAD(&entry->request);
 	err = xa_insert(&space->names, name, entry, GFP_KERNEL_ACCOUNT);
 	if (err) {
+		if (entry->has_index)
+			ida_free(&space->indexes, mach_name_index(name));
 		kfree(entry);
 		return err == -EBUSY ? KERN_NAME_EXISTS : KERN_RESOURCE_SHORTAGE;
 	}
+	/* A name that the program has chosen keeps others from its index */
+	if (!entry->has_index && mach_name_index(name))
+		entry->has_index = ida_alloc_range(&space->indexes, mach_name_index(name),
+						   mach_name_index(name),
+						   GFP_KERNEL_ACCOUNT) >= 0;
 	if (entry_in_tree(entry))
 		rb_add(&entry->node, &space->by_port, entry_less);
 	space->nr_names++;
@@ -406,25 +461,13 @@ static int entry_add(struct mach_space *space, u32 name, struct mach_port *port,
 	return KERN_SUCCESS;
 }
 
-/* A name is not used again soon, so that using a stale one is an error */
-static u32 unused_name(struct mach_space *space)
-{
-	u32 name = space->last_name;
-
-	do {
-		name += NAME_STEP;
-		if (name < FIRST_NAME || name == MACH_PORT_DEAD)
-			name = FIRST_NAME;
-	} while (xa_load(&space->names, name));
-	space->last_name = name;
-	return name;
-}
-
 static void entry_remove(struct mach_space *space, struct mach_entry *entry)
 {
 	struct mach_right notify;
 
 	xa_erase(&space->names, entry->name);
+	if (entry->has_index)
+		ida_free(&space->indexes, mach_name_index(entry->name));
 	if (entry_in_tree(entry))
 		rb_erase(&entry->node, &space->by_port);
 	space->nr_names--;
@@ -577,7 +620,7 @@ static int right_insert(struct mach_space *space, struct mach_right *right, u32 
 		/* The name has a reference already */
 		mach_port_put(right->port);
 	} else {
-		ret = entry_add(space, name ?: unused_name(space), right->port, type, &entry);
+		ret = entry_add(space, name, right->port, type, &entry);
 		if (ret)
 			return ret;
 	}
@@ -633,22 +676,24 @@ int mach_port_allocate(struct mach_space *space, u32 right, u32 *name)
 		mach_right_drop(&receive);
 		return ret;
 	case MACH_PORT_RIGHT_DEAD_NAME:
-		*name = unused_name(space);
-		ret = entry_add(space, *name, NULL, MACH_PORT_TYPE_DEAD_NAME, &entry);
-		if (!ret)
-			entry->urefs = 1;
-		return ret;
+		ret = entry_add(space, MACH_PORT_NULL, NULL, MACH_PORT_TYPE_DEAD_NAME, &entry);
+		if (ret)
+			return ret;
+		entry->urefs = 1;
+		*name = entry->name;
+		return KERN_SUCCESS;
 	case MACH_PORT_RIGHT_PORT_SET:
 		set = mach_port_alloc(MACH_PORT_SET);
 		if (!set)
 			return KERN_RESOURCE_SHORTAGE;
-		*name = unused_name(space);
-		ret = entry_add(space, *name, set, MACH_PORT_TYPE_PORT_SET, &entry);
-		if (ret)
+		ret = entry_add(space, MACH_PORT_NULL, set, MACH_PORT_TYPE_PORT_SET, &entry);
+		if (ret) {
 			mach_port_put(set);
-		else
-			set->space = space;
-		return ret;
+			return ret;
+		}
+		set->space = space;
+		*name = entry->name;
+		return KERN_SUCCESS;
 	default:
 		return KERN_INVALID_VALUE;
 	}
@@ -1117,6 +1162,8 @@ struct mach_space *mach_space_create(struct signal_struct *key)
 		return NULL;
 	space->key = key;
 	xa_init_flags(&space->names, XA_FLAGS_ACCOUNT);
+	xa_init_flags(&space->generations, XA_FLAGS_ACCOUNT);
+	ida_init(&space->indexes);
 	space->by_port = RB_ROOT;
 	INIT_LIST_HEAD(&space->objects);
 	space->task = mach_object_create(space, MACH_PORT_TASK);
@@ -1172,6 +1219,8 @@ void mach_space_free(struct mach_space *space)
 	for (i = 0; i < TASK_PORT_REGISTER_MAX; i++)
 		mach_right_drop(&space->registered[i]);
 	xa_destroy(&space->names);
+	xa_destroy(&space->generations);
+	ida_destroy(&space->indexes);
 	kfree(space);
 }
 

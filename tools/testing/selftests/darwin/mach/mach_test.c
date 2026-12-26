@@ -968,6 +968,44 @@ static u32 members(u32 set, u32 *sum)
 	return count;
 }
 
+/* The high bits are an index that is used again, as launchd expects */
+static void test_names(void)
+{
+	u32 ports[20], port, first, i, max = 0;
+
+	for (i = 0; i < 20; i++) {
+		ports[i] = new_port();
+		check("name, low bits", ports[i] & 3, 3);
+		if (i)
+			check("name, other index", ports[i] >> 8 != ports[i - 1] >> 8, 1);
+		if (ports[i] >> 8 > max)
+			max = ports[i] >> 8;
+	}
+	check("name, small index", max < 200, 1);
+	first = ports[3];
+	RPC(task, 3205, first);
+	for (i = 0; i < 63; i++) {
+		port = new_port();
+		check("name, same index", port >> 8, first >> 8);
+		check("name, not the same", port != first, 1);
+		RPC(task, 3205, port);
+	}
+	port = new_port();
+	check("name, last generation", port, first);
+
+	/* A name chosen by the program keeps its index from others */
+	RPC(task, 3205, port);
+	port = first ^ 0x40;
+	check("name, chosen", RPC_RIGHT(task, 3214, MAKE_SEND_ONCE, ports[0], port), 0);
+	check("name, chosen, same index", RPC_RIGHT(task, 3214, MAKE_SEND_ONCE, ports[0], first), 0);
+	ports[3] = new_port();
+	check("name, another index", ports[3] >> 8 != first >> 8, 1);
+	RPC(task, 3205, port);
+	RPC(task, 3205, first);
+	for (i = 0; i < 20; i++)
+		RPC(task, 3205, ports[i]);
+}
+
 static void test_port_sets(void)
 {
 	u32 a = new_port(), b = new_port(), set, other, sum, i;
@@ -1702,6 +1740,7 @@ static void run(const char *name, long (*how)(long nr, ...))
 	test_overwrite();
 	test_host();
 	test_notifications();
+	test_names();
 	test_port_sets();
 	test_timers();
 	test_semaphores();
