@@ -962,6 +962,22 @@ static s64 darwin_disable_threadsignal(struct darwin_call *call)
 	return 0;
 }
 
+#define DARWIN_NGROUPS		16
+
+/*
+ * initgroups(u_int size, gid_t *groups, int uid): as setgroups(), and gives the
+ * user whose groups XNU can ask opendirectoryd for, when it is in more of them
+ * than there is room for. Linux only knows those of the list.
+ */
+static s64 darwin_initgroups(struct darwin_call *call)
+{
+	if ((u32)call->args[0] > DARWIN_NGROUPS)
+		return -EINVAL;
+	if (call->abi32)
+		return darwin_linux_syscall(true, DARWIN_NR32(setgroups32), call->args);
+	return darwin_linux_syscall(false, DARWIN_NR64(setgroups), call->args);
+}
+
 /*
  * Set whether the thread can be cancelled (1 or 2), or tell that it is, by not
  * failing (0). There is no way to cancel one yet: Libc only asks for it on
@@ -1220,6 +1236,7 @@ static const struct darwin_sysent darwin_sysent[] = {
 	[220]	= HANDLER("ppppp", darwin_getattrlist),
 	[228]	= HANDLER("ipppp", darwin_fgetattrlist),
 	[230]	= LINUX("pii", poll),
+	[243]	= HANDLER("ipi", darwin_initgroups),
 	[244]	= HANDLER("ppppp", darwin_posix_spawn),
 	[266]	= HANDLER("pii", darwin_shm_open),
 	[267]	= HANDLER("p", darwin_shm_unlink),
