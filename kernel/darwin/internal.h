@@ -190,6 +190,7 @@ void darwin_arch_start_workq(struct task_struct *task, bool abi32);
 
 /* sysctl.c, ioctl.c and files.c */
 s64 darwin_sysctl(struct darwin_call *call);
+s64 darwin_gethostuuid(struct darwin_call *call);
 int darwin_sysctl_result(struct darwin_call *call, const void *data, size_t size);
 s64 darwin_ioctl(struct darwin_call *call);
 s64 darwin_getdirentries(struct darwin_call *call);
@@ -199,6 +200,7 @@ s64 darwin_fstatfs(struct darwin_call *call);
 s64 darwin_statfs64(struct darwin_call *call);
 s64 darwin_fstatfs64(struct darwin_call *call);
 s64 darwin_mkfifo(struct darwin_call *call);
+s64 darwin_proc_info(struct darwin_call *call);
 s64 darwin_utimes(struct darwin_call *call);
 s64 darwin_futimes(struct darwin_call *call);
 int darwin_get_path(int fd, u64 uaddr);

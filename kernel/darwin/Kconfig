@@ -2,6 +2,7 @@
 config DARWIN_SYSCALLS
 	bool "Darwin (Mac OS X) BSD system calls"
 	depends on X86 && MMU && FILE_LOCKING && POSIX_TIMERS
+	select CRYPTO_LIB_SHA256
 	help
 	  Let processes started from a Darwin binary use the BSD system calls
 	  of XNU: arguments, flags, structures, signal numbers and error

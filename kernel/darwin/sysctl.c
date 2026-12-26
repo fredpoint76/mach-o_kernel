@@ -8,11 +8,13 @@
 #include <linux/cache.h>
 #include <linux/cpumask.h>
 #include <linux/cred.h>
+#include <linux/dmi.h>
 #include <linux/err.h>
 #include <linux/fs.h>
 #include <linux/kernel.h>
 #include <linux/limits.h>
 #include <linux/mm.h>
+#include <linux/rwsem.h>
 #include <linux/sched.h>
 #include <linux/sched/loadavg.h>
 #include <linux/sched/mm.h>
@@ -22,6 +24,8 @@
 #include <linux/topology.h>
 #include <linux/uaccess.h>
 #include <linux/utsname.h>
+
+#include <crypto/sha2.h>
 
 #include <generated/utsrelease.h>
 
@@ -426,6 +430,36 @@ static int name_to_id(struct darwin_call *call)
 	pr_debug_ratelimited("%s[%d]: Darwin sysctl %s is missing\n",
 			     current->comm, task_pid_nr(current), name);
 	return -ENOENT;
+}
+
+/*
+ * gethostuuid(unsigned char uuid[16], const struct timespec *timeout)
+ *
+ * Programs name their settings of this machine after it, so it must not change.
+ * Linux only shows the one of the firmware to root: give a hash of it. Without
+ * one, the name of the machine is all there is. There is nothing to wait for.
+ */
+s64 darwin_gethostuuid(struct darwin_call *call)
+{
+	static const char prefix[] = "darwin gethostuuid";
+	const char *id = dmi_get_system_info(DMI_PRODUCT_UUID);
+	char data[sizeof(prefix) + __NEW_UTS_LEN + 1] = {};
+	u8 hash[SHA256_DIGEST_SIZE];
+
+	memcpy(data, prefix, sizeof(prefix));
+	if (id && *id) {
+		strscpy(data + sizeof(prefix), id, sizeof(data) - sizeof(prefix));
+	} else {
+		guard(rwsem_read)(&uts_sem);
+		strscpy(data + sizeof(prefix), init_uts_ns.name.nodename,
+			sizeof(data) - sizeof(prefix));
+	}
+	sha256(data, sizeof(data), hash);
+
+	/* The form of a UUID made from a hash */
+	hash[6] = (hash[6] & 0x0f) | 0x80;
+	hash[8] = (hash[8] & 0x3f) | 0x80;
+	return copy_to_user((void __user *)(unsigned long)call->args[0], hash, 16) ? -EFAULT : 0;
 }
 
 static int set_comm(struct darwin_call *call)

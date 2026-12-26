@@ -10,6 +10,9 @@
 #include <linux/mount.h>
 #include <linux/namei.h>
 #include <linux/path.h>
+#include <linux/ptrace.h>
+#include <linux/sched/mm.h>
+#include <linux/sched/task.h>
 #include <linux/slab.h>
 #include <linux/stat.h>
 #include <linux/statfs.h>
@@ -290,28 +293,23 @@ s64 darwin_fstatfs64(struct darwin_call *call)
 	return statfs_fd(call, true);
 }
 
-/* fcntl(F_GETPATH): getcwd() is built on it */
-int darwin_get_path(int fd, u64 uaddr)
+static int put_path(const struct path *path, u64 uaddr)
 {
 	char *buf, *name;
 	size_t size;
 	int ret = 0;
 
-	CLASS(fd_raw, f)(fd);
-	if (fd_empty(f))
-		return -EBADF;
-
 	buf = kmalloc(PATH_MAX, GFP_KERNEL);
 	if (!buf)
 		return -ENOMEM;
 
-	name = d_path(&fd_file(f)->f_path, buf, PATH_MAX);
+	name = d_path(path, buf, PATH_MAX);
 	if (IS_ERR(name)) {
 		ret = PTR_ERR(name);
 	} else if (*name != '/') {
 		/* A pipe, a socket... */
 		ret = -EBADF;
-	} else if (d_unlinked(fd_file(f)->f_path.dentry)) {
+	} else if (d_unlinked(path->dentry)) {
 		ret = -ENOENT;
 	} else {
 		size = strlen(name) + 1;
@@ -321,6 +319,57 @@ int darwin_get_path(int fd, u64 uaddr)
 			ret = -EFAULT;
 	}
 	kfree(buf);
+	return ret;
+}
+
+/* fcntl(F_GETPATH): getcwd() is built on it */
+int darwin_get_path(int fd, u64 uaddr)
+{
+	CLASS(fd_raw, f)(fd);
+	if (fd_empty(f))
+		return -EBADF;
+	return put_path(&fd_file(f)->f_path, uaddr);
+}
+
+#define DARWIN_PROC_INFO_PIDINFO	2
+#define DARWIN_PROC_PIDPATHINFO		11
+
+/*
+ * proc_info(int call, int pid, int flavor, u64 arg, void *buf, int size)
+ *
+ * Only the path of the program of a process, for proc_pidpath().
+ */
+s64 darwin_proc_info(struct darwin_call *call)
+{
+	struct task_struct *task;
+	int size = call->args[5];
+	struct file *exe = NULL;
+	int ret;
+
+	if ((int)call->args[0] != DARWIN_PROC_INFO_PIDINFO ||
+	    (int)call->args[2] != DARWIN_PROC_PIDPATHINFO)
+		return -EINVAL;
+	if (size < DARWIN_MAXPATHLEN)
+		return -ENOMEM;
+	if (size > 4 * DARWIN_MAXPATHLEN)
+		return -EOVERFLOW;
+
+	task = find_get_task_by_vpid(call->args[1]);
+	if (!task)
+		return -ESRCH;
+	/* As for /proc/<pid>/exe */
+	ret = ptrace_may_access(task, PTRACE_MODE_READ_FSCREDS) ? 0 : -EPERM;
+	if (!ret) {
+		exe = get_task_exe_file(task);
+		if (!exe)
+			ret = -ESRCH;
+	}
+	put_task_struct(task);
+	if (ret)
+		return ret;
+
+	ret = put_path(&exe->f_path, call->args[4]);
+	fput(exe);
 	return ret;
 }
 
