@@ -3310,9 +3310,24 @@ static void test_attributes(void)
 
 static void test_mac(void)
 {
+	u64 answer = 5, words[4] = { (unsigned long)&answer, SYS(20) };
+
 	OK("sandbox", 0, 381, P("Sandbox"), 0L, P("(version 1)"));
 	FAIL("sandbox, no profile", 14, 381, P("Sandbox"), 0L, 0L);
-	FAIL("sandbox, another call", 78, 381, P("Sandbox"), 2L, P(""));
+	FAIL("sandbox, another call", 78, 381, P("Sandbox"), 3L, P(""));
+
+	OK("sandbox_check", 0, 381, P("Sandbox"), 2L, P(words));
+	check("allowed", answer, 0);
+	answer = 5;
+	words[1] = 99999;
+	FAIL("sandbox_check, no such process", 3, 381, P("Sandbox"), 2L, P(words));
+	words[1] |= 1ULL << 32;
+	FAIL("sandbox_check, bad process", 22, 381, P("Sandbox"), 2L, P(words));
+	check("no answer", answer, 5);
+	words[0] = 1;
+	words[1] = SYS(20);
+	FAIL("sandbox_check, bad address", 14, 381, P("Sandbox"), 2L, P(words));
+	FAIL("sandbox_check, bad words", 14, 381, P("Sandbox"), 2L, 1L);
 	FAIL("another policy", 78, 381, P("Quarantine"), 0L, P(""));
 	FAIL("bad address", 14, 381, 1L, 0L, 0L);
 }
