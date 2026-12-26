@@ -889,6 +889,35 @@ static s64 darwin_select(struct darwin_call *call)
 			       utv ? &end : NULL);
 }
 
+#define DARWIN_SANDBOX_SET_PROFILE	0
+
+/*
+ * __mac_syscall(char *policy, int call, void *arg): call a security module.
+ *
+ * Only for sandbox_init(), which confines a process: the daemons of Mac OS X
+ * 10.7 stop if it fails. It does nothing. Those who trust the profile of a
+ * program have to confine it by other means, so say it in the log.
+ */
+static s64 darwin_mac_syscall(struct darwin_call *call)
+{
+	char policy[32];
+	long len;
+
+	len = strncpy_from_user(policy, user_ptr(call->args[0]), sizeof(policy));
+	if (len < 0)
+		return len;
+	if (len == sizeof(policy))
+		return -ENAMETOOLONG;
+	if (strcmp(policy, "Sandbox") || call->args[1] != DARWIN_SANDBOX_SET_PROFILE)
+		return -ENOSYS;
+	if (!call->args[2])
+		return -EFAULT;
+
+	pr_warn_once("darwin: %s[%d] asked for a sandbox: it is NOT confined\n",
+		     current->comm, task_tgid_nr(current));
+	return 0;
+}
+
 /* Called by a thread that is about to exit */
 static s64 darwin_disable_threadsignal(struct darwin_call *call)
 {
@@ -1204,6 +1233,7 @@ static const struct darwin_sysent darwin_sysent[] = {
 	[367]	= HANDLER("", darwin_workq_open),
 	[368]	= HANDLER("ipii", darwin_workq_kernreturn),
 	[372]	= LINUX("", gettid),
+	[381]	= HANDLER("pip", darwin_mac_syscall),
 	/* The _nocancel variants only differ by pthread cancellation */
 	[396]	= LINUX("ipp", read),
 	[397]	= LINUX("ipp", write),

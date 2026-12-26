@@ -8,6 +8,10 @@ config DARWIN_SYSCALLS
 	  of XNU: arguments, flags, structures, signal numbers and error
 	  returns are converted to and from their Linux counterparts.
 
+	  A program that asks to be confined with sandbox_init() is told that
+	  it is, but nothing confines it: its profile is ignored. The kernel
+	  logs the first request.
+
 	  This needs a loader for Mach-O binaries to be of any use. Mach traps
 	  are not implemented here, only routed.
 
