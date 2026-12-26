@@ -353,22 +353,25 @@ struct remote_map {
 /* What the architecture does depends on the current process, which this is not */
 static unsigned long find_free(struct mm_struct *mm, unsigned long len, unsigned long mask)
 {
+	unsigned long lowest = max(PAGE_SIZE, PAGE_ALIGN(mmap_min_addr));
+	bool topdown = mm_flags_test(MMF_TOPDOWN, mm);
+	unsigned long base = mm->mmap_base, address;
 	struct vm_unmapped_area_info info = {
-		.flags		= VM_UNMAPPED_AREA_TOPDOWN,
+		.flags		= topdown ? VM_UNMAPPED_AREA_TOPDOWN : 0,
 		.length		= len,
-		.low_limit	= max(PAGE_SIZE, PAGE_ALIGN(mmap_min_addr)),
-		.high_limit	= mm->mmap_base,
 		.align_mask	= mask & PAGE_MASK,
 	};
-	unsigned long address;
 
 #ifdef CONFIG_HAVE_ARCH_COMPAT_MMAP_BASES
 	if (mm->task_size <= SZ_4G)
-		info.high_limit = mm->mmap_compat_base;
+		base = mm->mmap_compat_base;
 #endif
-	info.high_limit = min(info.high_limit, mm->task_size);
+	base = min(base, mm->task_size);
+	info.low_limit = topdown ? lowest : base;
+	info.high_limit = topdown ? base : mm->task_size;
 	address = vm_unmapped_area(&info);
 	if (IS_ERR_VALUE(address)) {
+		info.low_limit = lowest;
 		info.high_limit = mm->task_size;
 		address = vm_unmapped_area(&info);
 	}

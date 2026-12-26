@@ -101,6 +101,31 @@ bool darwin_task_is_64bit(struct task_struct *task)
 }
 
 /*
+ * Look for free memory of i386 programs from the bottom, as XNU does. Some of
+ * them take an address for a positive number: with garbage collection, that of an
+ * object is its retainCount. This keeps addresses below 2 GB while there is room.
+ *
+ * Start from 256 to 512 MB, which is above most programs. Linux has already
+ * chosen a base, with a random part: keep what is not a multiple of 256 MB.
+ */
+static unsigned long base32(unsigned long legacy_base)
+{
+	return SZ_256M + (legacy_base & (SZ_256M - 1));
+}
+
+static void set_layout32(struct mm_struct *mm)
+{
+#ifdef CONFIG_HAVE_ARCH_COMPAT_MMAP_BASES
+	mm->mmap_compat_legacy_base = base32(mm->mmap_compat_legacy_base);
+	mm->mmap_compat_base = mm->mmap_compat_legacy_base;
+#else
+	mm->mmap_legacy_base = base32(mm->mmap_legacy_base);
+	mm->mmap_base = mm->mmap_legacy_base;
+#endif
+	mm_flags_clear(MMF_TOPDOWN, mm);
+}
+
+/*
  * Set up what the address space of a Darwin process has besides its program.
  *
  * On a 32-bit kernel, the kernel itself is where the common page should be:
@@ -108,6 +133,8 @@ bool darwin_task_is_64bit(struct task_struct *task)
  */
 int darwin_arch_setup_mm(void)
 {
+	if (!darwin_task_is_64bit(current))
+		set_layout32(current->mm);
 	return IS_ENABLED(CONFIG_X86_64) ? darwin_map_commpage() : 0;
 }
 
