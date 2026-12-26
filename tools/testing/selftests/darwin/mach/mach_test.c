@@ -1751,6 +1751,42 @@ static void test_kevent(void)
 	RPC(task, 3205, done);
 }
 
+/* Audit sessions, which are given as ports */
+struct auditinfo {
+	u32	auid, mask[2], port, type, addr[4];
+	s32	asid;
+	u32	flags[2];
+};
+
+static void test_sessions(void)
+{
+	struct auditinfo info = { .type = 4, .asid = -1 }, other = { .type = 4, .asid = -1 };
+	u32 port, name = 0;
+
+	check("setaudit_addr", UNIX(358, P(&info), 48L), 0);
+	port = UNIX(428);
+	check("session port", port_type(port), TYPE(SEND));
+	check("session port again", UNIX(428), port);
+	check("session port refs", port_refs(port, SEND), 2);
+	check("session of a port", UNIX(429, (long)port), info.asid);
+	check("session of a task", UNIX(429, (long)task), 22);
+	check("session of nothing", UNIX(429, 0x7777L), 22);
+	if (!do_fork()) {
+		start_task();
+		UNIX(358, P(&other), 48L);
+		port = UNIX(428);
+		UNIX(432, (long)info.asid, P(&name));
+		if (other.asid == info.asid || port == name || port_type(name) != TYPE(SEND))
+			do_exit(1);
+		if (UNIX(429, (long)name) != info.asid)
+			do_exit(2);
+		/* It is in the first session now */
+		do_exit((u32)UNIX(428) == name ? 0 : 3);
+	}
+	check("session in a child", wait_for(-1), 0);
+	RPC(task, 3205, port);
+}
+
 static u32 rand_state = 1;
 
 static u32 rand(u32 n)
@@ -1844,6 +1880,7 @@ static void run(const char *name, long (*how)(long nr, ...))
 	test_semwait();
 	test_thread();
 	test_kevent();
+	test_sessions();
 	test_processes();
 	test_load();
 	test_random();

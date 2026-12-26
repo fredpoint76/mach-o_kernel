@@ -373,6 +373,44 @@ static void mach_set_unwatch(void *watched, struct wait_queue_entry *wait)
 	mach_port_put(set);
 }
 
+static int mach_session_port_name(s32 session, u32 *name)
+{
+	struct mach_space *space;
+	struct mach_right right;
+	struct mach_port *port;
+	int ret = -ENOMEM;
+
+	mach_lock();
+	space = mach_space_current();
+	port = space ? mach_session_port(session) : NULL;
+	if (port) {
+		right = mach_make_send(port);
+		if (!mach_right_insert(space, &right, name))
+			ret = 0;
+		else
+			mach_right_drop(&right);
+	}
+	mach_unlock();
+	return ret;
+}
+
+static int mach_port_session(u32 name, s32 *session)
+{
+	struct mach_space *space;
+	struct mach_entry *entry;
+	int ret = -EINVAL;
+
+	mach_lock();
+	space = mach_space_find(current->signal);
+	entry = space ? mach_entry_find(space, name) : NULL;
+	if (entry && entry->port && entry->port->kind == MACH_PORT_SESSION) {
+		*session = entry->port->session;
+		ret = 0;
+	}
+	mach_unlock();
+	return ret;
+}
+
 static const struct darwin_mach_ops mach_ops = {
 	.owner		= THIS_MODULE,
 	.trap		= mach_trap,
@@ -380,6 +418,8 @@ static const struct darwin_mach_ops mach_ops = {
 	.release	= mach_release,
 	.exec		= mach_exec,
 	.semwait	= mach_semwait,
+	.session_port	= mach_session_port_name,
+	.port_session	= mach_port_session,
 	.thread_exit	= mach_thread_exit,
 	.thread_pid	= mach_thread_pid,
 	.set_watch	= mach_set_watch,

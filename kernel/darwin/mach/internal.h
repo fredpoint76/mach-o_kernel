@@ -47,6 +47,7 @@ enum mach_port_kind {
 	MACH_PORT_HOST,
 	MACH_PORT_CLOCK,
 	MACH_PORT_SEMAPHORE,
+	MACH_PORT_SESSION,	/* Of audit: only something to show */
 };
 
 /* A right outside of any space. It owns a reference on the port. */
@@ -93,10 +94,11 @@ struct mach_port {
 		/* The first member is the next to be received from */
 		struct list_head	members;		/* struct mach_member */
 		struct {
-			struct list_head	object;	/* In the space */
+			struct list_head	object;	/* In the space, or all sessions */
 			union {
 				struct pid	*thread;
 				unsigned int	clock;
+				s32		session;
 				struct {
 					spinlock_t		lock;
 					bool			terminated;
@@ -247,6 +249,7 @@ void mach_space_clean(struct mach_space *space);
 void mach_space_free(struct mach_space *space);
 struct mach_port *mach_object_create(struct mach_space *space, enum mach_port_kind kind);
 void mach_object_destroy(struct mach_port *port);
+struct mach_port *mach_session_port(s32 session);
 struct mach_port *mach_thread_port(struct mach_space *space);
 
 struct mach_entry *mach_entry_find(struct mach_space *space, u32 name);

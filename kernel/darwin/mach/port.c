@@ -1143,6 +1143,42 @@ struct mach_port *mach_thread_port(struct mach_space *space)
 	return port;
 }
 
+/*
+ * Audit sessions. All who ask for the port of a session get the same one, for as
+ * long as someone has a right on it. The list has a reference.
+ */
+static LIST_HEAD(sessions);
+
+static void put_unused_sessions(void)
+{
+	struct mach_port *port, *next;
+
+	list_for_each_entry_safe(port, next, &sessions, object) {
+		/* Others only get a reference from another one, or from here */
+		if (refcount_read(&port->refs) > 1)
+			continue;
+		list_del(&port->object);
+		mach_port_put(port);
+	}
+}
+
+struct mach_port *mach_session_port(s32 session)
+{
+	struct mach_port *port;
+
+	mach_assert_locked();
+	list_for_each_entry(port, &sessions, object)
+		if (port->session == session)
+			return port;
+	put_unused_sessions();
+	port = mach_port_alloc(MACH_PORT_SESSION);
+	if (!port)
+		return NULL;
+	port->session = session;
+	list_add(&port->object, &sessions);
+	return port;
+}
+
 /* Spaces */
 
 struct mach_space *mach_space_find(struct signal_struct *key)
@@ -1256,6 +1292,11 @@ void mach_port_exit(void)
 	hash_for_each_safe(spaces, i, next, space, hash)
 		mach_space_free(space);
 	mach_unlock();
+	/* The messages are gone too: nobody has a right any more */
+	mach_lock();
+	put_unused_sessions();
+	mach_unlock();
+	WARN_ON(!list_empty(&sessions));
 
 	for (i = 0; i < ARRAY_SIZE(mach_clock_ports); i++)
 		if (mach_clock_ports[i])
