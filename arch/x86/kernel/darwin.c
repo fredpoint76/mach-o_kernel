@@ -95,6 +95,11 @@ s64 darwin_arch_fork(bool vfork)
 	return pid;
 }
 
+bool darwin_task_is_64bit(struct task_struct *task)
+{
+	return IS_ENABLED(CONFIG_X86_64) && !test_tsk_thread_flag(task, TIF_ADDR32);
+}
+
 /*
  * Set up what the address space of a Darwin process has besides its program.
  *

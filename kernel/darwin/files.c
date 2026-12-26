@@ -11,9 +11,6 @@
 #include <linux/mount.h>
 #include <linux/namei.h>
 #include <linux/path.h>
-#include <linux/ptrace.h>
-#include <linux/sched/mm.h>
-#include <linux/sched/task.h>
 #include <linux/slab.h>
 #include <linux/stat.h>
 #include <linux/statfs.h>
@@ -24,8 +21,6 @@
 #include <asm/darwin.h>
 
 #include "internal.h"
-
-#define DARWIN_MAXPATHLEN	1024
 
 static void __user *user_ptr(u64 arg)
 {
@@ -347,7 +342,8 @@ s64 darwin_getfsstat64(struct darwin_call *call)
 	return getfsstat(call, true);
 }
 
-static int put_path(const struct path *path, u64 uaddr)
+/* The absolute path, in a buffer of DARWIN_MAXPATHLEN */
+int darwin_put_path(const struct path *path, u64 uaddr)
 {
 	char *buf, *name;
 	size_t size;
@@ -382,49 +378,7 @@ int darwin_get_path(int fd, u64 uaddr)
 	CLASS(fd_raw, f)(fd);
 	if (fd_empty(f))
 		return -EBADF;
-	return put_path(&fd_file(f)->f_path, uaddr);
-}
-
-#define DARWIN_PROC_INFO_PIDINFO	2
-#define DARWIN_PROC_PIDPATHINFO		11
-
-/*
- * proc_info(int call, int pid, int flavor, u64 arg, void *buf, int size)
- *
- * Only the path of the program of a process, for proc_pidpath().
- */
-s64 darwin_proc_info(struct darwin_call *call)
-{
-	struct task_struct *task;
-	int size = call->args[5];
-	struct file *exe = NULL;
-	int ret;
-
-	if ((int)call->args[0] != DARWIN_PROC_INFO_PIDINFO ||
-	    (int)call->args[2] != DARWIN_PROC_PIDPATHINFO)
-		return -EINVAL;
-	if (size < DARWIN_MAXPATHLEN)
-		return -ENOMEM;
-	if (size > 4 * DARWIN_MAXPATHLEN)
-		return -EOVERFLOW;
-
-	task = find_get_task_by_vpid(call->args[1]);
-	if (!task)
-		return -ESRCH;
-	/* As for /proc/<pid>/exe */
-	ret = ptrace_may_access(task, PTRACE_MODE_READ_FSCREDS) ? 0 : -EPERM;
-	if (!ret) {
-		exe = get_task_exe_file(task);
-		if (!exe)
-			ret = -ESRCH;
-	}
-	put_task_struct(task);
-	if (ret)
-		return ret;
-
-	ret = put_path(&exe->f_path, call->args[4]);
-	fput(exe);
-	return ret;
+	return darwin_put_path(&fd_file(f)->f_path, uaddr);
 }
 
 /* mkfifo(const char *path, int mode) */

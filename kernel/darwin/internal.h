@@ -558,6 +558,9 @@ struct darwin_statfs64 {
 	u32	f_reserved[8];
 };
 static_assert(sizeof(struct darwin_statfs64) == 2168);
+#define DARWIN_MAXPATHLEN	1024
+
+int darwin_put_path(const struct path *path, u64 uaddr);
 int darwin_fill_statfs(struct darwin_statfs64 *out, const struct path *path);
 
 #define DARWIN_STATFS(slong) {			\

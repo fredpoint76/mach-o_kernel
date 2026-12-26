@@ -39,6 +39,8 @@
 # define DARWIN_NR64(name)	-1
 #endif
 
+bool darwin_task_is_64bit(struct task_struct *task);
+
 /*
  * System call restarting moves EIP back by two bytes, the size of INT $0x80.
  * After SYSENTER it is past the five byte CALL to the function holding it, and

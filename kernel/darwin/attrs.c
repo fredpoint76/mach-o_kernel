@@ -28,7 +28,6 @@
 
 #include "internal.h"
 
-#define DARWIN_MAXPATHLEN	1024
 #define ATTR_MAX_BUFFER		8192
 
 #define FSOPT_NOFOLLOW		0x1
