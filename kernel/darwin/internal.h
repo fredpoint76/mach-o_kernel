@@ -100,6 +100,8 @@ struct darwin_process {
 	u64			workq_start;
 	u32			pthread_size;
 	struct darwin_workq	workq;
+	bool			resolver;	/* of identities */
+	wait_queue_head_t	resolver_wait;
 	spinlock_t		psynch_lock;	/* protects what follows */
 	DECLARE_HASHTABLE(psynchs, 6);
 };
@@ -170,6 +172,7 @@ s64 darwin_shm_unlink(struct darwin_call *call);
 void darwin_login_fork(struct task_struct *child);
 s64 darwin_getlogin(struct darwin_call *call);
 s64 darwin_setlogin(struct darwin_call *call);
+s64 darwin_identitysvc(struct darwin_call *call);
 s64 darwin_getauid(struct darwin_call *call);
 s64 darwin_setauid(struct darwin_call *call);
 s64 darwin_getaudit(struct darwin_call *call);

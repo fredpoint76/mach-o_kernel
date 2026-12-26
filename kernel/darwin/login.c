@@ -389,3 +389,67 @@ s64 darwin_audit_session_join(struct darwin_call *call)
 	login_set_locked(login);
 	return (u32)asid;
 }
+
+#define IDENTITY_REGISTER	0
+#define IDENTITY_RESULT		0x1
+#define IDENTITY_WORKER		0x2
+#define IDENTITY_DEREGISTER	0x4
+
+#define IDENTITY_RESULT_FATAL	3
+
+static void stop_resolver(struct darwin_process *process)
+{
+	WRITE_ONCE(process->resolver, false);
+	wake_up_all(&process->resolver_wait);
+}
+
+/*
+ * identitysvc(int opcode, void *message)
+ *
+ * opendirectoryd registers to tell the kernel of Mac OS X who is behind a UUID,
+ * or whether a user is in a group. Linux has no such question: a thread that
+ * waits for one does it until there is a signal, or until the process gives up
+ * its role.
+ */
+s64 darwin_identitysvc(struct darwin_call *call)
+{
+	struct darwin_process *process;
+	int opcode = call->args[0];
+	u32 message[2];		/* a number, and the result */
+	s64 ret = 0;
+
+	if (opcode == IDENTITY_REGISTER && !capable(CAP_SYS_ADMIN))
+		return -EPERM;
+	process = darwin_process_get();
+	if (!process)
+		return -ENOMEM;
+
+	if (opcode == IDENTITY_REGISTER) {
+		WRITE_ONCE(process->resolver, true);
+		goto out;
+	}
+	if (!READ_ONCE(process->resolver)) {
+		ret = -EPERM;
+		goto out;
+	}
+
+	if (opcode & IDENTITY_DEREGISTER)
+		stop_resolver(process);
+	if (opcode & IDENTITY_RESULT) {
+		if (copy_from_user(message, user_ptr(call->args[1]), sizeof(message))) {
+			ret = -EFAULT;
+		} else if (message[1] == IDENTITY_RESULT_FATAL) {
+			stop_resolver(process);
+			ret = -EIO;
+		}
+	}
+	if (!ret && (opcode & IDENTITY_WORKER)) {
+		ret = wait_event_interruptible(process->resolver_wait,
+					       !READ_ONCE(process->resolver));
+		if (!ret)
+			ret = -EIO;
+	}
+out:
+	darwin_process_put(process);
+	return ret;
+}

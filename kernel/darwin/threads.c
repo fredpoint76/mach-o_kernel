@@ -73,6 +73,7 @@ struct darwin_process *darwin_process_get(void)
 		mutex_init(&process->lock);
 		INIT_LIST_HEAD(&process->kqueues);
 		workq_init(&process->workq);
+		init_waitqueue_head(&process->resolver_wait);
 		darwin_psynch_init(process);
 
 		old = cmpxchg(&sig->darwin, NULL, process);
