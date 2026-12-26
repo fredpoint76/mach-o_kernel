@@ -381,6 +381,106 @@ int darwin_get_path(int fd, u64 uaddr)
 	return darwin_put_path(&fd_file(f)->f_path, uaddr);
 }
 
+#define DARWIN_ID_NONE		((u32)~0 - 100)
+
+#define FILESEC_MAGIC		0x012cc16d
+#define FILESEC_NOACL		((u32)~0)
+
+struct darwin_filesec {
+	u32	magic;
+	u8	owner[16];
+	u8	group[16];
+	u32	entrycount;
+	u32	flags;
+};
+
+/*
+ * There are no access control lists, so there is none to remove. What asks for
+ * one has to know that it has not been set.
+ */
+static int check_filesec(struct darwin_call *call)
+{
+	struct darwin_filesec sec;
+	u64 uaddr = call->args[4];
+
+	/* "None" and "the same as before", in several ways */
+	if (!uaddr || uaddr == 1 || (s32)uaddr == -1)
+		return 0;
+	if (copy_from_user(&sec, user_ptr(uaddr), sizeof(sec)))
+		return -EFAULT;
+	if (sec.magic != FILESEC_MAGIC)
+		return -EINVAL;
+	return sec.entrycount && sec.entrycount != FILESEC_NOACL ? -EOPNOTSUPP : 0;
+}
+
+/* The Linux calls that do it */
+struct chmod_calls {
+	int chown, chmod, check;
+	u64 check_arg;
+};
+
+static s64 chmod_extended(struct darwin_call *call, const struct chmod_calls *nr)
+{
+	u32 uid = call->args[1], gid = call->args[2], mode = call->args[3];
+	u64 args[DARWIN_MAX_ARGS] = { call->args[0] };
+	s64 ret;
+
+	ret = check_filesec(call);
+	if (ret)
+		return ret;
+
+	/* First, as it takes the set-user-ID bit away */
+	if (uid != DARWIN_ID_NONE || gid != DARWIN_ID_NONE) {
+		args[1] = uid == DARWIN_ID_NONE ? (u32)-1 : uid;
+		args[2] = gid == DARWIN_ID_NONE ? (u32)-1 : gid;
+		ret = darwin_linux_syscall(call->abi32, nr->chown, args);
+		if (ret)
+			return ret;
+	}
+	if (mode != (u32)-1) {
+		args[1] = mode & S_IALLUGO;
+		return darwin_linux_syscall(call->abi32, nr->chmod, args);
+	}
+	/* Only tell whether there is a file */
+	args[1] = nr->check_arg;
+	ret = darwin_linux_syscall(call->abi32, nr->check, args);
+	return min(ret, 0);
+}
+
+/* chmod_extended(char *path, uid_t uid, gid_t gid, int mode, struct kauth_filesec *sec) */
+s64 darwin_chmod_extended(struct darwin_call *call)
+{
+	static const struct chmod_calls nr32 = {
+		.chown	= DARWIN_NR32(chown32),
+		.chmod	= DARWIN_NR32(chmod),
+		.check	= DARWIN_NR32(access),	/* F_OK */
+	}, nr64 = {
+		.chown	= DARWIN_NR64(chown),
+		.chmod	= DARWIN_NR64(chmod),
+		.check	= DARWIN_NR64(access),
+	};
+
+	return chmod_extended(call, call->abi32 ? &nr32 : &nr64);
+}
+
+/* The same, with a file descriptor */
+s64 darwin_fchmod_extended(struct darwin_call *call)
+{
+	static const struct chmod_calls nr32 = {
+		.chown		= DARWIN_NR32(fchown32),
+		.chmod		= DARWIN_NR32(fchmod),
+		.check		= DARWIN_NR32(fcntl64),
+		.check_arg	= F_GETFD,
+	}, nr64 = {
+		.chown		= DARWIN_NR64(fchown),
+		.chmod		= DARWIN_NR64(fchmod),
+		.check		= DARWIN_NR64(fcntl),
+		.check_arg	= F_GETFD,
+	};
+
+	return chmod_extended(call, call->abi32 ? &nr32 : &nr64);
+}
+
 /* mkfifo(const char *path, int mode) */
 s64 darwin_mkfifo(struct darwin_call *call)
 {

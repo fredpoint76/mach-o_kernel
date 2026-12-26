@@ -234,6 +234,8 @@ s64 darwin_getattrlist(struct darwin_call *call);
 s64 darwin_fgetattrlist(struct darwin_call *call);
 s64 darwin_mkfifo(struct darwin_call *call);
 s64 darwin_proc_info(struct darwin_call *call);
+s64 darwin_chmod_extended(struct darwin_call *call);
+s64 darwin_fchmod_extended(struct darwin_call *call);
 s64 darwin_utimes(struct darwin_call *call);
 s64 darwin_futimes(struct darwin_call *call);
 int darwin_get_path(int fd, u64 uaddr);
