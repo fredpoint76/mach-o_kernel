@@ -2,6 +2,7 @@
 /*
  * Ports, rights on them, and the names that processes give to these rights.
  */
+#include <linux/darwin.h>
 #include <linux/file.h>
 #include <linux/hashtable.h>
 #include <linux/mutex.h>
@@ -275,6 +276,16 @@ static bool send_back(struct mach_port *port)
 }
 
 /* All send rights become dead names, when somebody looks at them */
+/* Let a thread run again, no matter how many times it was suspended */
+void mach_thread_release(struct mach_port *port)
+{
+	mach_assert_locked();
+	port->suspended = 0;
+	if (port->stop)
+		darwin_thread_continue(port->stop);
+	port->stop = NULL;
+}
+
 static void port_kill(struct mach_port *port)
 {
 	struct mach_member *member, *next;
@@ -303,6 +314,8 @@ static void port_kill(struct mach_port *port)
 		wake_up_all(&port->receivers);
 	} else if (port->kind == MACH_PORT_SEMAPHORE) {
 		mach_semaphore_terminate(port);
+	} else if (port->kind == MACH_PORT_THREAD) {
+		mach_thread_release(port);
 	}
 }
 
@@ -1239,8 +1252,11 @@ void mach_space_clean(struct mach_space *space)
 	}
 	list_for_each_entry_safe(port, next, &space->objects, object) {
 		if (port == space->task ||
-		    (port->kind == MACH_PORT_THREAD && port->thread == task_pid(current)))
+		    (port->kind == MACH_PORT_THREAD && port->thread == task_pid(current))) {
+			if (port->kind == MACH_PORT_THREAD)
+				mach_thread_release(port);
 			continue;
+		}
 		mach_object_destroy(port);
 		cond_resched();
 	}

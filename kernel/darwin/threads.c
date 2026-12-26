@@ -13,6 +13,7 @@
  */
 #include <linux/cpumask.h>
 #include <linux/darwin.h>
+#include <linux/delay.h>
 #include <linux/err.h>
 #include <linux/hrtimer.h>
 #include <linux/mm.h>
@@ -810,3 +811,104 @@ int darwin_thread_terminate(struct pid *thread)
 	return 0;
 }
 EXPORT_SYMBOL_GPL(darwin_thread_terminate);
+
+/* Used by the thread, until it has gone through it, and by who made it */
+struct darwin_stop {
+	struct callback_head	work;
+	refcount_t		refs;
+	bool			over;
+	wait_queue_head_t	wait;
+	struct task_struct	*task;
+};
+
+static void put_stop(struct darwin_stop *stop)
+{
+	if (!refcount_dec_and_test(&stop->refs))
+		return;
+	put_task_struct(stop->task);
+	kfree(stop);
+}
+
+/* Signals have to wait too, other than those that end the process */
+static void stop_work(struct callback_head *work)
+{
+	struct darwin_stop *stop = container_of(work, struct darwin_stop, work);
+
+	if (!(current->flags & PF_EXITING))
+		wait_event_state(stop->wait, READ_ONCE(stop->over),
+				 (TASK_KILLABLE | TASK_NOLOAD | TASK_FREEZABLE));
+	put_stop(stop);
+}
+
+struct darwin_stop *darwin_thread_stop(struct pid *thread)
+{
+	struct darwin_stop *stop = kzalloc_obj(*stop, GFP_KERNEL_ACCOUNT);
+
+	if (!stop)
+		return ERR_PTR(-ENOMEM);
+	init_task_work(&stop->work, stop_work);
+	refcount_set(&stop->refs, 2);
+	init_waitqueue_head(&stop->wait);
+	stop->task = get_pid_task(thread, PIDTYPE_PID);
+	if (stop->task && same_thread_group(stop->task, current) &&
+	    !task_work_add(stop->task, &stop->work, TWA_RESUME))
+		return stop;
+	if (stop->task)
+		put_task_struct(stop->task);
+	kfree(stop);
+	return NULL;
+}
+EXPORT_SYMBOL_GPL(darwin_thread_stop);
+
+void darwin_thread_continue(struct darwin_stop *stop)
+{
+	/* A thread that sleeps for long would collect them */
+	if (task_work_cancel(stop->task, &stop->work)) {
+		put_stop(stop);
+	} else {
+		WRITE_ONCE(stop->over, true);
+		wake_up(&stop->wait);
+	}
+	put_stop(stop);
+}
+EXPORT_SYMBOL_GPL(darwin_thread_continue);
+
+/*
+ * The thread looks for work each time that it is about to leave the kernel. So
+ * once it is seen to be there after the work was added, it can't leave. It is
+ * seen when it does not run, which does not take long: it was interrupted.
+ */
+void darwin_thread_wait_stop(struct pid *thread)
+{
+	struct task_struct *task = get_pid_task(thread, PIDTYPE_PID);
+
+	if (!task)
+		return;
+	/*
+	 * This sleeps in between, as the thread may be waiting here for the
+	 * current one.
+	 */
+	/* What is saved when it stops running has to be seen too */
+	while ((task_is_running(task) || smp_load_acquire(&task->on_cpu)) &&
+	       !fatal_signal_pending(current))
+		usleep_range(20, 50);
+	put_task_struct(task);
+}
+EXPORT_SYMBOL_GPL(darwin_thread_wait_stop);
+
+int darwin_thread_state(struct pid *thread, u32 flavor, u32 *state, u32 *count)
+{
+	struct task_struct *task = get_pid_task(thread, PIDTYPE_PID);
+	int ret = -ESRCH;
+
+	if (!task)
+		return ret;
+	if (try_get_task_stack(task)) {
+		if (!(READ_ONCE(task->flags) & PF_EXITING))
+			ret = darwin_arch_thread_state(task, flavor, state, count);
+		put_task_stack(task);
+	}
+	put_task_struct(task);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(darwin_thread_state);

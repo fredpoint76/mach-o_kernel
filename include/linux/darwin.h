@@ -114,6 +114,30 @@ int darwin_mprotect(unsigned long start, size_t len, unsigned long prot);
 int darwin_thread_terminate(struct pid *thread);
 
 /*
+ * Keep a thread of the current process out of user space, from the next time it
+ * would go there. This does not interrupt what it does in the kernel. Returns
+ * NULL if it has ended, or -ENOMEM. For something that ends the thread as well,
+ * the stop has to be over.
+ */
+struct darwin_stop;
+struct darwin_stop *darwin_thread_stop(struct pid *thread);
+void darwin_thread_continue(struct darwin_stop *stop);
+/*
+ * Wait until a thread that has a stop is in the kernel, where it either sleeps
+ * or waits for darwin_thread_continue(). Not for the current thread.
+ */
+void darwin_thread_wait_stop(struct pid *thread);
+
+/*
+ * The registers that a thread has in user space, in a layout that Mach defines.
+ * The thread is the current one or has a stop. @count is the size of @state in
+ * 32-bit words, and then how many are set. Returns -EINVAL if it is too small or
+ * for an unknown layout, and -ESRCH if the thread has ended.
+ */
+#define DARWIN_THREAD_STATE_MAX	44
+int darwin_thread_state(struct pid *thread, u32 flavor, u32 *state, u32 *count);
+
+/*
  * Whether the current process may take control of @task, as with ptrace(). To be
  * called with the exec_update_lock of @task, as exec can change the answer.
  */
