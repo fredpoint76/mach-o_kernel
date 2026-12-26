@@ -2299,7 +2299,7 @@ static void test_iokit(void)
 {
 	const char root[] = "IOPower:/IOPowerConnection/IOPMrootDomain";
 	u32 master, power, connect, notify, port = new_port(), args[64], *p;
-	const u32 wide = sizeof(long) / 4, id = sizeof(long) == 8 ? 2884 : 2860;
+	const u32 wide = sizeof(long) / 4, id = sizeof(long) == 8 ? 2869 : 2850;
 	struct msg msg;
 
 	check("io_master", rpc_port(MACH(29), 205, 0, 0, 0, 0), 0);
@@ -2317,12 +2317,12 @@ static void test_iokit(void)
 	check("entry, not the master", RPC(power, 2809, 0, 1, 0), 4);
 
 	msg = (struct msg){ .bits = COPY_SEND | MAKE_SEND_ONCE << 8 | COMPLEX, .remote = power,
-			    .local = reply_port, .id = 2877,
+			    .local = reply_port, .id = 2862,
 			    .body = { 2, task, 0, COPY_SEND << 16,
 				      OOL(0, 0, 1 << 24 | 1 << 8), 0, 1, 0, 0, 1, 0 } };
 	check("io_service_open", mach_msg(&msg, SEND_MSG | RCV_MSG, 24 + 4 * (10 + OOL_WORDS),
 					  sizeof(msg), reply_port, 0), 0);
-	check("io_service_open, id", msg.id, 2977);
+	check("io_service_open, id", msg.id, 2962);
 	check("io_service_open, size", msg.size, 24 + 4 * 7);
 	check("io_service_open, result", msg.body[6], 0);
 	connect = msg.body[1];
@@ -2346,6 +2346,28 @@ static void test_iokit(void)
 	check("no notification", receive(port, RCV_TIMEOUT, sizeof(in), 20), 0x10004003);
 	check("release the notification", RPC(task, 3206, notify), 0);
 	check("notification is gone", port_type(notify), 0);
+	/* A search, which finds nothing */
+	p = put_string(args, "<dict><key>IOProviderClass</key><string>IOMedia</string></dict>");
+	check("search", rpc_port(master, 2804, 0, 0, p - args, args), 0);
+	notify = reply.body[1];
+	check("iterator type", port_type(notify), TYPE(SEND));
+	check("iterator is valid", rpc_port(notify, 2834, 0, 0, 0, 0), 0);
+	check("iterator is valid", RESULT(0), 1);
+	check("nothing found", rpc_port(notify, 2802, 0, 0, 0, 0), (s32)0xe00002c0);
+	check("iterator, again", rpc_port(notify, 2803, 0, 0, 0, 0), 0);
+	RPC(task, 3205, notify);
+	check("search, too long", rpc_port(master, 2804, 0, 0, p - args + 1, args), -304);
+	p = put_string(put_string(args, "IOServicePublish"), "<dict></dict>");
+	*p++ = 4;
+	p += 4 * wide;
+	check("wait for a service", rpc_port(master, id - 1, MAKE_SEND, port, p - args, args), 0);
+	notify = reply.body[1];
+	check("no service yet", rpc_port(notify, 2802, 0, 0, 0, 0), (s32)0xe00002c0);
+	RPC(task, 3205, notify);
+	check("wait, too short", rpc_port(master, id - 1, MAKE_SEND, port, p - args - 1, args),
+	      -304);
+	check("superclass", rpc_port(power, 2860, 0, 0, 0, 0), -303);
+
 	check("io_service_close", rpc_port(connect, 2816, 0, 0, 0, 0), 0);
 	RPC(task, 3205, connect);
 	RPC(task, 3205, power);

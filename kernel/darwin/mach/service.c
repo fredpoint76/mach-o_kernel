@@ -23,7 +23,9 @@
 
 #define MAX_RESULTS	(1 + DARWIN_THREAD_STATE_MAX)
 
-#define IO_ADD_INTEREST_64 2884	/* The reference has 64-bit values */
+/* The reference has 64-bit values */
+#define IO_ADD_NOTIFICATION_64 2868
+#define IO_ADD_INTEREST_64 2869
 #define IO_STRING_MAX	512
 #define IO_NAME_MAX	128
 #define IO_ASYNC_REF_MAX 8
@@ -884,7 +886,11 @@ static int vm_purgable64(struct call *call)
 /*
  * IOKit, for programs that want to know when the computer goes to sleep. They
  * find the root of power management, open it and ask for notifications, but none
- * is ever sent. There is nothing else: no other service, and no driver.
+ * is ever sent. There is nothing else, so no search finds a service, and there is
+ * no driver.
+ *
+ * The definitions have alternatives that depend on what they are for. The numbers
+ * are those with the ones of the kernel, where each request counts only once.
  */
 
 static int host_get_io_master(struct call *call)
@@ -895,18 +901,31 @@ static int host_get_io_master(struct call *call)
 
 /*
  * A string is in the message with an offset, which is not used, and its size. It
- * takes whole words. Returns how many words there are up to its end, or 0.
+ * takes whole words, from @start on. Returns where the next argument is, or 0.
  */
-static unsigned int get_string(const struct call *call, u32 max, const char **string)
+static unsigned int get_string(const struct call *call, unsigned int start, u32 max,
+			       const char **string)
 {
-	u32 size = call->args[1];
+	unsigned int words;
+	u32 size;
 
-	if (!size || size > max || call->nr_args - 2 < DIV_ROUND_UP(size, sizeof(u32)))
+	if (call->nr_args < start + 2)
 		return 0;
-	*string = (const char *)(call->args + 2);
+	size = call->args[start + 1];
+	words = DIV_ROUND_UP(size, sizeof(u32));
+	if (!size || size > max || call->nr_args - start - 2 < words)
+		return 0;
+	*string = (const char *)(call->args + start + 2);
 	if (strnlen(*string, size) == size)
 		return 0;
-	return 2 + DIV_ROUND_UP(size, sizeof(u32));
+	return start + 2 + words;
+}
+
+/* Something for the program itself is last, after its size: values of @width words */
+static bool is_reference(const struct call *call, unsigned int start, unsigned int width)
+{
+	return start < call->nr_args && call->args[start] <= IO_ASYNC_REF_MAX &&
+	       call->nr_args - start - 1 == call->args[start] * width;
 }
 
 /* It is not an error if there is no such entry */
@@ -914,7 +933,7 @@ static int io_registry_entry_from_path(struct call *call)
 {
 	const char *path;
 
-	if (get_string(call, IO_STRING_MAX, &path) != call->nr_args)
+	if (get_string(call, 0, IO_STRING_MAX, &path) != call->nr_args)
 		return MIG_BAD_ARGUMENTS;
 	set_right(call, strcmp(path, "IOPower:/IOPowerConnection/IOPMrootDomain") ?
 			NULL : mach_io_power_port);
@@ -936,7 +955,6 @@ static int new_io_object(struct call *call, enum mach_port_kind kind)
 	return port ? KERN_SUCCESS : KERN_RESOURCE_SHORTAGE;
 }
 
-/* 64-bit programs have their own request, with a larger reference */
 static int io_service_add_interest_notification(struct call *call)
 {
 	static const char * const interests[] = {
@@ -946,15 +964,51 @@ static int io_service_add_interest_notification(struct call *call)
 	const char *interest;
 	unsigned int words;
 
-	words = get_string(call, IO_NAME_MAX, &interest);
-	/* A reference for the program itself comes after its size */
-	if (!words || words == call->nr_args || call->args[words] > IO_ASYNC_REF_MAX ||
-	    call->nr_args - words - 1 !=
-	    call->args[words] * (call->id == IO_ADD_INTEREST_64 ? 2 : 1))
+	words = get_string(call, 0, IO_NAME_MAX, &interest);
+	if (!words || !is_reference(call, words, call->id == IO_ADD_INTEREST_64 ? 2 : 1))
 		return MIG_BAD_ARGUMENTS;
 	if (match_string(interests, ARRAY_SIZE(interests), interest) < 0)
 		return IO_RETURN_UNSUPPORTED;
 	return new_io_object(call, MACH_PORT_IO_NOTIFY);
+}
+
+static int io_service_get_matching_services(struct call *call)
+{
+	const char *matching;
+
+	if (get_string(call, 0, IO_STRING_MAX, &matching) != call->nr_args)
+		return MIG_BAD_ARGUMENTS;
+	return new_io_object(call, MACH_PORT_IO_ITERATOR);
+}
+
+/* This is for services to come, and gives those that are there already */
+static int io_service_add_notification(struct call *call)
+{
+	const char *type, *matching;
+	unsigned int words;
+
+	words = get_string(call, 0, IO_NAME_MAX, &type);
+	if (words)
+		words = get_string(call, words, IO_STRING_MAX, &matching);
+	if (!words || !is_reference(call, words, call->id == IO_ADD_NOTIFICATION_64 ? 2 : 1))
+		return MIG_BAD_ARGUMENTS;
+	return new_io_object(call, MACH_PORT_IO_ITERATOR);
+}
+
+static int io_iterator_next(struct call *call)
+{
+	return IO_RETURN_NO_DEVICE;
+}
+
+static int io_iterator_reset(struct call *call)
+{
+	return KERN_SUCCESS;
+}
+
+static int io_iterator_is_valid(struct call *call)
+{
+	set_result(call, true);
+	return KERN_SUCCESS;
 }
 
 static int io_service_open(struct call *call)
@@ -1006,13 +1060,22 @@ static const struct service services[] = {
 	{ 205,	MACH_PORT_HOST,		NO_RIGHT,	0, .handler = host_get_io_master },
 	{ 206,	MACH_PORT_HOST,		NO_RIGHT,	1, .handler = host_get_clock_service },
 	{ 1000,	MACH_PORT_CLOCK,	NO_RIGHT,	0, .handler = clock_get_time },
+	{ 2802,	MACH_PORT_IO_ITERATOR,	NO_RIGHT,	0, .handler = io_iterator_next },
+	{ 2803,	MACH_PORT_IO_ITERATOR,	NO_RIGHT,	0, .handler = io_iterator_reset },
+	{ 2804,	MACH_PORT_IO_MASTER,	NO_RIGHT,	2, .variable = true,
+	  .handler = io_service_get_matching_services },
 	{ 2809,	MACH_PORT_IO_MASTER,	NO_RIGHT,	2, .variable = true,
 	  .handler = io_registry_entry_from_path },
 	{ 2815,	MACH_PORT_IO_POWER,	ONE_RIGHT,	1, .handler = io_service_open },
 	{ 2816,	MACH_PORT_IO_CONNECT,	NO_RIGHT,	0, .handler = io_service_close },
-	{ 2860,	MACH_PORT_IO_POWER,	ONE_RIGHT,	3, .variable = true,
+	{ 2834,	MACH_PORT_IO_ITERATOR,	NO_RIGHT,	0, .handler = io_iterator_is_valid },
+	{ 2849,	MACH_PORT_IO_MASTER,	ONE_RIGHT,	5, .variable = true,
+	  .handler = io_service_add_notification },
+	{ 2850,	MACH_PORT_IO_POWER,	ONE_RIGHT,	3, .variable = true,
 	  .handler = io_service_add_interest_notification },
-	{ 2877,	MACH_PORT_IO_POWER,	RIGHT_AND_MEMORY, 4, .handler = io_service_open_extended },
+	{ 2862,	MACH_PORT_IO_POWER,	RIGHT_AND_MEMORY, 4, .handler = io_service_open_extended },
+	{ IO_ADD_NOTIFICATION_64, MACH_PORT_IO_MASTER, ONE_RIGHT, 5, .variable = true,
+	  .handler = io_service_add_notification },
 	{ IO_ADD_INTEREST_64, MACH_PORT_IO_POWER, ONE_RIGHT, 3, .variable = true,
 	  .handler = io_service_add_interest_notification },
 	{ 3201,	MACH_PORT_TASK,		NO_RIGHT,	1, .handler = port_type },

@@ -37,6 +37,7 @@
 #define MIG_BAD_ARGUMENTS		(-304)
 #define IO_RETURN_BAD_ARGUMENT		((int)0xe00002c2)
 #define IO_RETURN_UNSUPPORTED		((int)0xe00002c7)
+#define IO_RETURN_NO_DEVICE		((int)0xe00002c0)
 
 /* mach_msg_return_t */
 #define MACH_MSG_SUCCESS		0

@@ -57,6 +57,7 @@ enum mach_port_kind {
 	MACH_PORT_IO_POWER,
 	MACH_PORT_IO_CONNECT,	/* An open service */
 	MACH_PORT_IO_NOTIFY,	/* A notification that never comes */
+	MACH_PORT_IO_ITERATOR,	/* On nothing */
 };
 
 /* A right outside of any space. It owns a reference on the port. */
