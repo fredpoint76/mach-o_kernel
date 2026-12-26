@@ -9,8 +9,15 @@
 #include <linux/mm.h>
 #include <linux/mman.h>
 #include <linux/overflow.h>
+#include <linux/sched/signal.h>
+#include <linux/sizes.h>
+#include <linux/slab.h>
+#include <linux/uaccess.h>
 
 #include "internal.h"
+
+/* How much is copied at a time */
+#define COPY_SIZE	SZ_64K
 
 static int vm_error(long err)
 {
@@ -120,4 +127,55 @@ int mach_vm_protect(u64 address, u64 size, u32 prot)
 	ret = darwin_mprotect(start, len, prot);
 	/* Here this is about pages that are not mapped */
 	return ret == -ENOMEM ? KERN_INVALID_ADDRESS : vm_error(ret);
+}
+
+/*
+ * Only for private memory, and that a child does not get some of it is not
+ * enforced: it has a copy that it does not expect.
+ */
+int mach_vm_inherit(u64 address, u64 size, u32 inherit)
+{
+	unsigned long start, len;
+
+	if (inherit > VM_INHERIT_NONE || !page_range(address, size, &start, &len))
+		return KERN_INVALID_ARGUMENT;
+	return size && inherit == VM_INHERIT_SHARE ? KERN_NOT_SUPPORTED : KERN_SUCCESS;
+}
+
+/*
+ * Copy memory of the process to memory that is there already. If they overlap,
+ * the destination gets what the source was before.
+ */
+int mach_vm_copy(u64 from, u64 size, u64 to)
+{
+	bool backwards = to > from && to - from < size;
+	u64 done = 0, end, offset;
+	int ret = KERN_SUCCESS;
+	size_t len;
+	void *buf;
+
+	if (!size)
+		return KERN_SUCCESS;
+	if (check_add_overflow(from, size, &end) || check_add_overflow(to, size, &end))
+		return KERN_INVALID_ADDRESS;
+	buf = kvmalloc(COPY_SIZE, GFP_KERNEL);
+	if (!buf)
+		return KERN_RESOURCE_SHORTAGE;
+	while (done < size) {
+		len = min_t(u64, size - done, COPY_SIZE);
+		offset = backwards ? size - done - len : done;
+		if (copy_from_user(buf, (void __user *)(unsigned long)(from + offset), len) ||
+		    copy_to_user((void __user *)(unsigned long)(to + offset), buf, len)) {
+			ret = KERN_INVALID_ADDRESS;
+			break;
+		}
+		if (fatal_signal_pending(current)) {
+			ret = KERN_ABORTED;
+			break;
+		}
+		done += len;
+		cond_resched();
+	}
+	kvfree(buf);
+	return ret;
 }

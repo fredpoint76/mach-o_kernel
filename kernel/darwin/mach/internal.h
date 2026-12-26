@@ -82,6 +82,8 @@ struct mach_port {
 			struct mach_timer	*timer;
 			/* Names with send rights, and such rights in transit */
 			unsigned int		nr_send;
+			/* Send-once rights */
+			unsigned int		nr_send_once;
 			/* Since the receiver got it */
 			u32			make_send_count;
 			/* Send-once rights, for when these events happen */
@@ -292,6 +294,8 @@ void mach_service(struct mach_space *space, struct mach_message *request);
 /* vm.c: on the current process */
 int mach_vm_allocate(u64 *address, u64 size, u32 flags);
 int mach_vm_deallocate(u64 address, u64 size);
+int mach_vm_copy(u64 from, u64 size, u64 to);
+int mach_vm_inherit(u64 address, u64 size, u32 inherit);
 int mach_vm_protect(u64 address, u64 size, u32 prot);
 int mach_vm_map(u64 *address, u64 size, u64 mask, u32 flags, u32 prot, u32 inherit);
 

@@ -95,6 +95,8 @@
 #define MACH_PORT_QLIMIT_MAX		1024
 
 /* mach_port_flavor_t */
+#define MACH_PORT_RECEIVE_STATUS		2
+#define MACH_PORT_RECEIVE_STATUS_COUNT	10
 #define MACH_PORT_LIMITS_INFO		1
 
 /* mach_msg_type_name_t. A right that has been taken is one of the MOVE ones. */

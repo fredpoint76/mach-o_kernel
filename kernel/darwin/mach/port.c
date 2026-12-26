@@ -328,6 +328,8 @@ void mach_right_used(struct mach_right *right)
 	*right = (struct mach_right){};
 	if (old.type == MACH_MSG_TYPE_MOVE_SEND)
 		send_right_removed(old.port);
+	else
+		old.port->nr_send_once--;
 	mach_port_put(old.port);
 }
 
@@ -549,6 +551,7 @@ struct mach_right mach_right_take(struct mach_space *space, struct mach_entry *e
 		break;
 	case MACH_MSG_TYPE_MAKE_SEND_ONCE:
 		right.type = MACH_MSG_TYPE_MOVE_SEND_ONCE;
+		right.port->nr_send_once++;
 		break;
 	case MACH_MSG_TYPE_MAKE_SEND:
 		right.port->make_send_count++;

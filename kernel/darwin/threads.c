@@ -776,3 +776,36 @@ s64 darwin_workq_kernreturn(struct darwin_call *call)
 	}
 	return -EINVAL;
 }
+
+static void terminate_work(struct callback_head *work)
+{
+	if (current->flags & PF_EXITING) {
+		kfree(work);
+		return;
+	}
+	/* What comes after would be lost */
+	if (work->next && !task_work_add(current, work, TWA_RESUME))
+		return;
+	kfree(work);
+	workq_thread_exit(!any_64bit_mode(task_pt_regs(current)));
+	do_exit(0);
+}
+
+int darwin_thread_terminate(struct pid *thread)
+{
+	struct callback_head *work = kmalloc_obj(*work);
+	struct task_struct *task;
+
+	if (!work)
+		return -ENOMEM;
+	init_task_work(work, terminate_work);
+	task = get_pid_task(thread, PIDTYPE_PID);
+	/* It has to stop waiting, and cannot be interrupted if it is ending */
+	if (!task || !same_thread_group(task, current) ||
+	    task_work_add(task, work, TWA_SIGNAL))
+		kfree(work);
+	if (task)
+		put_task_struct(task);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(darwin_thread_terminate);

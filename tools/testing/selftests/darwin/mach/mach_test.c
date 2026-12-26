@@ -35,7 +35,8 @@ long trap_sysenter(long nr, ...);
 #define OOL_WORDS	3
 #define ADDR(x)		(u32)(x)
 #define GET_ADDR(p)	((p)[0])
-enum { VM_ALLOCATE = 3801, VM_DEALLOCATE, VM_PROTECT, VM_MAP = 3812 };
+enum { VM_ALLOCATE = 3801, VM_DEALLOCATE, VM_PROTECT, VM_INHERIT, VM_COPY = 3808, VM_OVERWRITE,
+       VM_MAP = 3812 };
 /* The other ways into the kernel have global variables */
 #define THREAD_TRAP	trap_int81
 #else
@@ -50,7 +51,8 @@ long trap_syscall(long nr, ...);
 #define OOL_WORDS	4
 #define ADDR(x)		L64((unsigned long)(x))
 #define GET_ADDR(p)	GET64(p)
-enum { VM_ALLOCATE = 4800, VM_DEALLOCATE, VM_PROTECT, VM_MAP = 4811 };
+enum { VM_ALLOCATE = 4800, VM_DEALLOCATE, VM_PROTECT, VM_INHERIT, VM_COPY = 4807, VM_OVERWRITE,
+       VM_MAP = 4811 };
 #define THREAD_TRAP	trap_simple
 #endif
 #define MACH(nr, ...)	trap(MACH_NR(nr), ##__VA_ARGS__, 0L, 0L, 0L, 0L)
@@ -485,7 +487,7 @@ static void start_task(void)
 /* Attributes of a port, and arrays of ports */
 static void test_port_state(void)
 {
-	u32 port = new_port(), other = new_port(), *names, i;
+	u32 port = new_port(), other = new_port(), set, *names, i;
 	u32 array[3];
 	struct msg msg;
 
@@ -510,6 +512,39 @@ static void test_port_state(void)
 	check("context trailer, low", in.body[14], 0x1234);
 	check("context trailer, high", in.body[15], 0x5678);
 
+	RPC(task, 3205, port);
+	port = new_port();
+	send_simple(port, MAKE_SEND, 1, 0, 0);
+	send_simple(port, MAKE_SEND, 1, 0, 0);
+	send_simple(port, MAKE_SEND_ONCE, 1, 0, 0);
+	RPC_RIGHT(task, 3214, MAKE_SEND_ONCE, port, 0x50003);
+	RPC(task, 3204, PORT_SET);
+	set = RESULT(0);
+	RPC(task, 3226, port, set);
+	receive(set, 0, sizeof(in), 0);
+	check("receive_status", RPC(task, 3217, port, 2, 10), 0);
+	check("receive_status, count", RESULT(0), 10);
+	check("receive_status, sets", RESULT(1), 1);
+	check("receive_status, sequence", RESULT(2), 1);
+	check("receive_status, make-send count", RESULT(3), 2);
+	check("receive_status, limit", RESULT(4), 5);
+	check("receive_status, messages", RESULT(5), 2);
+	check("receive_status, send-once", RESULT(6), 2);
+	check("receive_status, send rights", RESULT(7), 1);
+	check("receive_status, requests", RESULT(8) | RESULT(9) | RESULT(10), 0);
+	receive(port, 0, sizeof(in), 0);
+	receive(port, 0, sizeof(in), 0);
+	RPC_RIGHT(task, 3213, MAKE_SEND_ONCE, port, port, 70, 9);
+	RPC(task, 3217, port, 2, 10);
+	check("receive_status, no message", RESULT(5), 0);
+	check("receive_status, two send-once", RESULT(6), 2);
+	check("receive_status, no send right", RESULT(7), 0);
+	check("receive_status, no-senders request", RESULT(9), 1);
+	check("receive_status, too short", RPC(task, 3217, port, 2, 9), 5);
+	check("receive_status, send right", RPC(task, 3217, task, 2, 10), 17);
+	RPC(task, 3205, 0x50003);
+	receive(port, 0, sizeof(in), 0);
+	RPC(task, 3205, set);
 	check("get_attributes", RPC(task, 3217, port, 1, 1), 0);
 	check("get_attributes, count", RESULT(0), 1);
 	check("get_attributes, limit", RESULT(1), 5);
@@ -640,6 +675,48 @@ static void test_memory(void)
 #else
 #define LARGE	0x400000000UL
 #endif
+
+static void test_copy(void)
+{
+	const u32 size = 300000, n = size / 4;
+	unsigned long address;
+	u32 *p, i, bad = 0;
+
+	RPC(task, VM_ALLOCATE, ADDR(0), ADDR(2 * size), 1);
+	address = RESULT_ADDR;
+	p = (u32 *)address;
+	for (i = 0; i < n; i++)
+		p[i] = i;
+	check("vm_copy", RPC(task, VM_COPY, ADDR(address), ADDR(size - 1), ADDR(address + size)), 0);
+	for (i = 0; i < n - 1; i++)
+		bad += p[n + i] != i;
+	check("vm_copy, data", bad, 0);
+	check("vm_copy, odd end", p[2 * n - 1], (n - 1) & 0xffffff);
+	/* Both ways, over itself */
+	check("vm_copy, up", RPC(task, VM_COPY, ADDR(address), ADDR(size), ADDR(address + 400)), 0);
+	for (i = 0; i < n; i++)
+		bad += p[100 + i] != i;
+	check("vm_copy, up, data", bad, 0);
+	check("vm_copy, down", RPC(task, VM_COPY, ADDR(address + 400), ADDR(size), ADDR(address)), 0);
+	for (i = 0; i < n; i++)
+		bad += p[i] != i;
+	check("vm_copy, down, data", bad, 0);
+	check("vm_read_overwrite", RPC(task, VM_OVERWRITE, ADDR(address), ADDR(size),
+				       ADDR(address + size)), 0);
+	check("vm_read_overwrite, size", RESULT_ADDR, size);
+	check("vm_read_overwrite, data", p[2 * n - 1], n - 1);
+	check("vm_copy, nothing", RPC(task, VM_COPY, ADDR(1), ADDR(0), ADDR(1)), 0);
+	check("vm_copy, bad source", RPC(task, VM_COPY, ADDR(1), ADDR(4), ADDR(address)), 1);
+	check("vm_copy, bad destination", RPC(task, VM_COPY, ADDR(address), ADDR(4), ADDR(1)), 1);
+	check("vm_copy, overflow", RPC(task, VM_COPY, ADDR(address), ADDR(-1L), ADDR(address)), 1);
+	RPC(task, VM_PROTECT, ADDR(address), ADDR(4096), 0, 1);
+	check("vm_copy, read only", RPC(task, VM_COPY, ADDR(address + size), ADDR(4),
+					ADDR(address)), 1);
+	check("vm_inherit", RPC(task, VM_INHERIT, ADDR(address), ADDR(4096), 1), 0);
+	check("vm_inherit, shared", RPC(task, VM_INHERIT, ADDR(address), ADDR(4096), 0), 46);
+	check("vm_inherit, bad", RPC(task, VM_INHERIT, ADDR(address), ADDR(4096), 3), 4);
+	RPC(task, VM_DEALLOCATE, ADDR(address), ADDR(2 * size));
+}
 
 static void test_memory64(void)
 {
@@ -1541,6 +1618,25 @@ static void test_thread(void)
 	check("destroy the semaphore", RPC_RIGHT(task, 3419, COPY_SEND, sem), 0);
 	MACH(36, (long)thread_done);
 	check("semaphore destroyed while waiting", thread_result, 37);
+
+	/* The thread is not there any more to take the message */
+	port = new_port();
+	start_waiting(port, 0);
+	check("terminate a thread", RPC(thread_self, 3600), 0);
+	msleep(50);
+	send_simple(port, MAKE_SEND, 1, 0, 0);
+	msleep(50);
+	check("thread is gone", thread_result, (u32)-1);
+	check("message is left", receive(port, RCV_TIMEOUT, sizeof(in), 0), 0);
+	check("terminate it again", RPC(thread_self, 3600), 0);
+	check("terminate a task", RPC(task, 3600), 4);
+	RPC(task, 3205, port);
+	if (!do_fork()) {
+		start_task();
+		RPC(MACH(27), 3600);
+		do_exit(9);
+	}
+	check("terminate the current thread", wait_for(-1), 0);
 }
 
 /*
@@ -1737,6 +1833,7 @@ static void run(const char *name, long (*how)(long nr, ...))
 	test_port_state();
 	test_memory();
 	test_memory64();
+	test_copy();
 	test_overwrite();
 	test_host();
 	test_notifications();

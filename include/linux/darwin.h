@@ -9,6 +9,7 @@
 
 struct module;
 struct pid;
+struct pid;
 struct wait_queue_entry;
 struct pt_regs;
 
@@ -96,6 +97,12 @@ void darwin_mach_unregister(const struct darwin_mach_ops *ops);
  * can use vm_mmap() and vm_munmap(). Takes PROT_* flags, returns -errno.
  */
 int darwin_mprotect(unsigned long start, size_t len, unsigned long prot);
+
+/*
+ * End a thread of the current process, which may be the current one, when it is
+ * about to return to user space. This does nothing if it has ended already.
+ */
+int darwin_thread_terminate(struct pid *thread);
 
 void darwin_syscall_enter(struct pt_regs *regs);
 void __darwin_fork(struct task_struct *child);

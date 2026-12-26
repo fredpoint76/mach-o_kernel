@@ -9,6 +9,7 @@
  */
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
 
+#include <linux/darwin.h>
 #include <linux/cpumask.h>
 #include <linux/ktime.h>
 #include <linux/mm.h>
@@ -213,17 +214,39 @@ static int port_mod_refs(struct call *call)
 static int port_get_attributes(struct call *call)
 {
 	struct mach_port *port;
+	unsigned int count;
 	int ret;
 
-	if (call->args[1] != MACH_PORT_LIMITS_INFO)
+	switch (call->args[1]) {
+	case MACH_PORT_LIMITS_INFO:
+		count = 1;
+		break;
+	case MACH_PORT_RECEIVE_STATUS:
+		count = MACH_PORT_RECEIVE_STATUS_COUNT;
+		break;
+	default:
 		return KERN_INVALID_ARGUMENT;
-	if (!call->args[2])
+	}
+	if (call->args[2] < count)
 		return KERN_FAILURE;
 	mach_lock();
 	port = mach_port_find_receive(call->space, call->args[0], &ret);
 	if (port) {
-		set_result(call, 1);
-		set_result(call, port->limit);
+		set_result(call, count);
+		if (count == 1) {
+			set_result(call, port->limit);
+		} else {
+			set_result(call, list_count_nodes(&port->sets));
+			set_result(call, port->seqno);
+			set_result(call, port->make_send_count);
+			set_result(call, port->limit);
+			set_result(call, port->nr_messages);
+			set_result(call, port->nr_send_once);
+			set_result(call, port->nr_send > 0);
+			set_result(call, mach_right_valid(&port->destroyed));
+			set_result(call, mach_right_valid(&port->no_senders));
+			set_result(call, 0);	/* Flags */
+		}
 	}
 	mach_unlock();
 	return ret;
@@ -397,6 +420,13 @@ static int task_get_exception_ports(struct call *call)
 	return KERN_SUCCESS;
 }
 
+/* The reply is sent, even if it is about the current thread */
+static int thread_terminate(struct call *call)
+{
+	return darwin_thread_terminate(call->port->thread) ? KERN_RESOURCE_SHORTAGE :
+							     KERN_SUCCESS;
+}
+
 /*
  * policy, number of parameters, parameters, whether they are a limit. This is
  * only a hint about scheduling: it is checked, then left to Linux.
@@ -534,6 +564,40 @@ static int vm_deallocate(struct call *call)
 	return mach_vm_deallocate(call->args[0], call->args[1]);
 }
 
+static int vm_inherit(struct call *call)
+{
+	return mach_vm_inherit(call->args[0], call->args[1], call->args[2]);
+}
+
+static int vm_inherit64(struct call *call)
+{
+	return mach_vm_inherit(arg64(call, 0), arg64(call, 2), call->args[4]);
+}
+
+/* source, size, destination */
+static int vm_copy(struct call *call)
+{
+	return mach_vm_copy(call->args[0], call->args[1], call->args[2]);
+}
+
+static int vm_copy64(struct call *call)
+{
+	return mach_vm_copy(arg64(call, 0), arg64(call, 2), arg64(call, 4));
+}
+
+/* The same in a single process, with the size that was read */
+static int vm_read_overwrite(struct call *call)
+{
+	set_result(call, call->args[1]);
+	return vm_copy(call);
+}
+
+static int vm_read_overwrite64(struct call *call)
+{
+	set_result64(call, arg64(call, 2));
+	return vm_copy64(call);
+}
+
 static int vm_deallocate64(struct call *call)
 {
 	return mach_vm_deallocate(arg64(call, 0), arg64(call, 2));
@@ -632,14 +696,21 @@ static const struct service services[] = {
 	{ 3414,	MACH_PORT_TASK,		NO_RIGHT,	1, .handler = task_get_exception_ports },
 	{ 3418,	MACH_PORT_TASK,		NO_RIGHT,	2, .handler = semaphore_create },
 	{ 3419,	MACH_PORT_TASK,		ONE_RIGHT,	0, .handler = semaphore_destroy },
+	{ 3600,	MACH_PORT_THREAD,	NO_RIGHT,	0, .handler = thread_terminate },
 	{ 3616,	MACH_PORT_THREAD,	NO_RIGHT,	3, 1, 5, thread_policy },
 	{ 3801,	MACH_PORT_TASK,		NO_RIGHT,	3, .handler = vm_allocate },
 	{ 3802,	MACH_PORT_TASK,		NO_RIGHT,	2, .handler = vm_deallocate },
 	{ 3803,	MACH_PORT_TASK,		NO_RIGHT,	4, .handler = vm_protect },
+	{ 3804,	MACH_PORT_TASK,		NO_RIGHT,	3, .handler = vm_inherit },
+	{ 3808,	MACH_PORT_TASK,		NO_RIGHT,	3, .handler = vm_copy },
+	{ 3809,	MACH_PORT_TASK,		NO_RIGHT,	3, .handler = vm_read_overwrite },
 	{ 3812,	MACH_PORT_TASK,		ONE_RIGHT,	9, .handler = vm_map },
 	{ 4800,	MACH_PORT_TASK,		NO_RIGHT,	5, .handler = vm_allocate64 },
 	{ 4801,	MACH_PORT_TASK,		NO_RIGHT,	4, .handler = vm_deallocate64 },
 	{ 4802,	MACH_PORT_TASK,		NO_RIGHT,	6, .handler = vm_protect64 },
+	{ 4803,	MACH_PORT_TASK,		NO_RIGHT,	5, .handler = vm_inherit64 },
+	{ 4807,	MACH_PORT_TASK,		NO_RIGHT,	6, .handler = vm_copy64 },
+	{ 4808,	MACH_PORT_TASK,		NO_RIGHT,	6, .handler = vm_read_overwrite64 },
 	{ 4811,	MACH_PORT_TASK,		ONE_RIGHT,	13, .handler = vm_map64 },
 };
 
