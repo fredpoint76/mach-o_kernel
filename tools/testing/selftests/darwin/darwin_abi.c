@@ -298,6 +298,8 @@ static void test_fcntl(void)
 	SYS(10, P("/lock"));
 }
 
+long vfork_store(int status, int *p);
+
 static void test_processes(void)
 {
 	long rfd = SYS(42), wfd = trap_rval2;
@@ -310,6 +312,17 @@ static void test_processes(void)
 	OK("wait4", pid, 7, CARG(pid), P(&status), 0L, 0L);
 	check("exit status", status, 12 << 8);
 	FAIL("wait4 ECHILD", 10, 7, -1L, 0L, 0L, 0L);
+
+	/* The parent waits, and sees what the child wrote in its memory */
+	{
+		int shared = 0;
+
+		pid = vfork_store(9, &shared);
+		check("vfork", pid > 0, 1);
+		check("vfork, same memory", shared, 1);
+		OK("wait4 after vfork", pid, 7, CARG(pid), P(&status), 0L, 0L);
+		check("exit status after vfork", status, 9 << 8);
+	}
 
 	/* Blocked in a system call, stopped, continued, then killed */
 	pid = do_fork();
@@ -890,9 +903,6 @@ static void test_directories(void)
 		tv[0].usec = 1000000;
 		FAIL("utimes EINVAL", 22, 138, P("/tmp/d/file"), P(tv));
 	}
-
-	/* Libc then uses lstat() */
-	FAIL("getattrlist", 45, 220, P("/tmp"), P(buf), P(buf), 512L, 0L);
 
 	r = SYS(5, P("/tmp/d/file"), 0L, 0L);
 	FAIL("getdirentries file", 22, 196, r, P(buf), 512L, P(&base));
@@ -3004,6 +3014,159 @@ static void test_mounts(void)
 	check("root", same((char *)list + (sizeof(long) == 4 ? 75 : 119), "/"), 1);
 }
 
+struct attrlist {
+	u16 count, reserved;
+	u32 common, volume, directory, file, fork;
+};
+
+static u32 attrs[600];
+
+/* Returns the error */
+static long get_attrs(const char *path, struct attrlist list, long options)
+{
+	long r;
+
+	for (int i = 0; i < 600; i++)
+		attrs[i] = 0xeeeeeeee;
+	list.count = 5;
+	r = SYS(220, P(path), P(&list), P(attrs), CARG(sizeof(attrs)), options);
+	return trap_cf ? r : 0;
+}
+
+/* What a reference in the attributes points to */
+static char *attr_string(int i)
+{
+	return (char *)(attrs + i) + (int)attrs[i];
+}
+
+static void test_attributes(void)
+{
+	const int t = sizeof(long) == 4 ? 2 : 4;	/* size of a time */
+	static u8 st[160] __attribute__((aligned(8)));
+	struct attrlist list = { .common = 0x1 };
+	u32 ino;
+	long fd;
+
+	SYS(136, P("/tmp/at"), 0755L);
+	fd = SYS(5, P("/tmp/at/file"), 0xa02L, 0640L);
+	SYS(4, fd, P("12345"), 5L);
+	SYS(57, P("file"), P("/tmp/at/link"));
+	OK("stat64", 0, 338, P("/tmp/at/file"), P(st));
+	ino = *(u32 *)(st + 8);
+
+	/* What the fonts of Mac OS X 10.7 ask about /System */
+	check("directory", get_attrs("/tmp/at", (struct attrlist){
+	      .common = 0x6040a, .directory = 0x4 }, 0), 0);
+	check("size", attrs[0], (6 + t) * 4);
+	check("device", attrs[1], *(u32 *)st);
+	check("type", attrs[2], 2);
+	check("mode", attrs[3 + t], 040755);
+	check("flags", attrs[4 + t], 0);
+	check("not a mount point", attrs[5 + t], 0);
+	check("end", attrs[6 + t], 0xeeeeeeee);
+	check("flags only", get_attrs("/tmp/at", (struct attrlist){ .common = 0x40000 }, 0), 0);
+	check("size", attrs[0], 8);
+	check("mount point", get_attrs("/tmp", (struct attrlist){ .directory = 4 }, 0), 0);
+	check("it is one", attrs[1], 1);
+
+	/* realpath(): name, device, type, number */
+	check("link", get_attrs("/tmp/at/link", (struct attrlist){ .common = 0x2b }, 1), 0);
+	check("size", attrs[0], 28 + 8);
+	check("name", same(attr_string(1), "link"), 1);
+	check("name length", attrs[2], 5);
+	check("type", attrs[4], 5);
+	check("followed", get_attrs("/tmp/at/link", (struct attrlist){ .common = 0x2b }, 0), 0);
+	check("name", same(attr_string(1), "file"), 1);
+	check("type", attrs[4], 1);
+	check("number", attrs[5], ino);
+
+	check("sizes", get_attrs("/tmp/at/file", (struct attrlist){
+	      .common = 0x0e200000, .directory = 1, .file = 0x3203 }, 0), 0);
+	check("access", attrs[1], 6);
+	check("number", attrs[2], ino);
+	check("path", same(attr_string(6), "/tmp/at/file"), 1);
+	check("links", attrs[8], 1);
+	check("size", attrs[9], 5);
+	check("data", attrs[11], 5);
+	check("resource fork", attrs[13] | attrs[14] | attrs[15] | attrs[16], 0);
+	check("parent", get_attrs("/tmp/at", (struct attrlist){ .common = 0x20 }, 0), 0);
+	ino = attrs[1];
+	check("parent", get_attrs("/tmp/at/file", (struct attrlist){ .common = 0x80 }, 0), 0);
+	check("same", attrs[1], ino);
+
+	/* Missing: a failure, nothing, or zeroes */
+	check("added time", get_attrs("/tmp/at", (struct attrlist){ .common = 0x10000008 }, 0), 22);
+	check("told", get_attrs("/tmp/at", (struct attrlist){ .common = 0x90000008 }, 0), 0);
+	check("size", attrs[0], 28);
+	check("those", attrs[1], 0x80000008);
+	check("type", attrs[6], 2);
+	check("zeroes", get_attrs("/tmp/at", (struct attrlist){ .common = 0x90000008 }, 8), 0);
+	check("size", attrs[0], (7 + t) * 4);
+	check("those", attrs[1], 0x80000008);
+	check("time", attrs[7], 0);
+	check("zeroes, not told", get_attrs("/tmp/at", (struct attrlist){ .common = 8 }, 8), 22);
+	check("unknown", get_attrs("/tmp/at", (struct attrlist){ .common = 0x20000000 }, 0), 22);
+	check("both", get_attrs("/tmp", (struct attrlist){ .volume = 4, .file = 1 }, 0), 22);
+	check("no file", get_attrs("/tmp/none", (struct attrlist){ .common = 8 }, 0), 2);
+
+	/* Volumes */
+	check("not a volume", get_attrs("/tmp/at", (struct attrlist){ .volume = 4 }, 0), 22);
+	check("volume", get_attrs("/tmp", (struct attrlist){
+	      .common = 0x9, .volume = 0x2302c }, 0), 0);
+	check("name", same(attr_string(1), "tmp"), 1);
+	check("type", attrs[3], 0);
+	check("blocks", attrs[4] % 4096 == 0 && (attrs[4] || attrs[5]), 1);
+	check("free", attrs[6] % 4096, 0);
+	check("block size", attrs[8], 4096);
+	check("mount point", same(attr_string(10), "/tmp"), 1);
+	check("name", same(attr_string(12), "tmp"), 1);
+	check("formats", attrs[14], 0x306);
+	check("getattrlist", attrs[15] & 2, 2);
+	check("known", attrs[18] & ~attrs[14], 0x4001);
+	check("root", get_attrs("/", (struct attrlist){ .common = 0x81, .volume = 0x80000000 }, 0), 0);
+	check("name", same(attr_string(1), "/"), 1);
+	check("what is valid", get_attrs("/tmp", (struct attrlist){ .volume = 0x40000000 }, 0), 0);
+	check("size", attrs[0], 44);
+	check("all of them", get_attrs("/tmp", (struct attrlist){
+	      .common = attrs[1] & ~0x0e000000, .volume = attrs[2] }, 0), 0);
+	check("count of files", get_attrs("/tmp", (struct attrlist){ .volume = 0x200 }, 0), 22);
+
+	/* A buffer that is too small */
+	list.count = 5;
+	attrs[2] = 0;
+	OK("cut", 0, 220, P("/tmp/at/file"), P(&list), P(attrs), 8L, 0L);
+	check("size", attrs[0], 8);
+	check("not written", attrs[2], 0);
+	OK("cut, told", 0, 220, P("/tmp/at/file"), P(&list), P(attrs), 8L, 4L);
+	check("whole size", attrs[0], 20);
+	OK("fgetattrlist", 0, 228, fd, P(&list), P(attrs), 64L, 0L);
+	check("name", same(attr_string(1), "file"), 1);
+	FAIL("bad address", 14, 220, P("/tmp"), P(&list), 1L, 64L, 0L);
+	FAIL("bad list", 14, 220, P("/tmp"), 1L, P(attrs), 64L, 0L);
+	list.count = 4;
+	FAIL("bad count", 22, 220, P("/tmp"), P(&list), P(attrs), 64L, 0L);
+	list.count = 5;
+	SYS(10, P("/tmp/at/file"));
+	FAIL("no more name", 2, 228, fd, P(&list), P(attrs), 64L, 0L);
+	SYS(6, fd);
+	FAIL("fgetattrlist, closed", 9, 228, fd, P(&list), P(attrs), 64L, 0L);
+	fd = SYS(42);
+	SYS(6, CARG(trap_rval2));
+	FAIL("fgetattrlist, pipe", 22, 228, fd, P(&list), P(attrs), 64L, 0L);
+	SYS(6, fd);
+	SYS(10, P("/tmp/at/link"));
+	OK("rmdir", 0, 137, P("/tmp/at"));
+}
+
+static void test_mac(void)
+{
+	OK("sandbox", 0, 381, P("Sandbox"), 0L, P("(version 1)"));
+	FAIL("sandbox, no profile", 14, 381, P("Sandbox"), 0L, 0L);
+	FAIL("sandbox, another call", 78, 381, P("Sandbox"), 2L, P(""));
+	FAIL("another policy", 78, 381, P("Quarantine"), 0L, P(""));
+	FAIL("bad address", 14, 381, 1L, 0L, 0L);
+}
+
 static void test_open_flags(void)
 {
 	char buf[4] = {};
@@ -3274,6 +3437,10 @@ static void run(const char *name, long (*fn)(long nr, ...))
 	test_shm();
 	section("mounts");
 	test_mounts();
+	section("attributes");
+	test_attributes();
+	section("security modules");
+	test_mac();
 	section("open flags");
 	test_open_flags();
 	section("login");

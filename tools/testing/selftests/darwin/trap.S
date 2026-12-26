@@ -76,6 +76,38 @@ trap_syscall:
 #endif
 
 	/*
+	 * long vfork_store(int status, int *p): the child sets *p to 1 and exits
+	 * with a status. It must leave the stack alone, as this is the one of its
+	 * parent.
+	 */
+	.globl vfork_store
+vfork_store:
+#ifdef __i386__
+	movl	8(%esp), %ecx
+	movl	$66, %eax
+	int	$0x80
+	jc	1f
+	testl	%edx, %edx
+	jz	2f
+	movl	$1, (%ecx)
+	movl	$1, %eax
+	int	$0x80
+1:	negl	%eax
+2:	ret
+#else
+	movl	$0x2000042, %eax
+	syscall
+	jc	1f
+	testl	%edx, %edx
+	jz	2f
+	movl	$1, (%rsi)
+	movl	$0x2000001, %eax
+	syscall
+1:	negq	%rax
+2:	ret
+#endif
+
+	/*
 	 * long thread_trap(long nr, ...): for threads, as the others use global
 	 * variables. Returns the negative of the error.
 	 */
