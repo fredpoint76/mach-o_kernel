@@ -2580,6 +2580,223 @@ static void test_sockets(void)
 	test_unix();
 }
 
+static void test_sendfile(void)
+{
+	struct { void *base; unsigned long len; } head = { "HE", 2 }, tail = { "TAIL", 4 };
+	struct { void *headers; int hdr_cnt; void *trailers; int trl_cnt; } hdtr = {
+		&head, 1, &tail, 1 };
+	long file = SYS(5, P("/tmp/s"), 0xa02L, 0600L), udp = SYS(97, 2L, 2L, 0L);
+	long tcp = SYS(97, 2L, 1L, 0L), out, r;
+	char buf[32] = {};
+	int fds[2];
+	s64 len = 0;
+
+	SYS(10, P("/tmp/s"));
+	SYS(4, file, P("0123456789"), 10L);
+	OK("socketpair", 0, 135, 1L, 1L, 0L, P(fds));
+	out = fds[0];
+
+	FAIL("bad file", 9, 337, 99L, out, Q(0), P(&len), 0L, 0L);
+	FAIL("not a file", 45, 337, (long)fds[1], out, Q(0), P(&len), 0L, 0L);
+	FAIL("not a socket", 38, 337, file, file, Q(0), P(&len), 0L, 0L);
+	FAIL("datagrams", 22, 337, file, udp, Q(0), P(&len), 0L, 0L);
+	FAIL("not connected", 57, 337, file, tcp, Q(0), P(&len), 0L, 0L);
+	FAIL("no length", 22, 337, file, out, Q(0), 0L, 0L, 0L);
+	FAIL("flags", 22, 337, file, out, Q(0), P(&len), 0L, 1L);
+	FAIL("negative offset", 22, 337, file, out, Q(-1), P(&len), 0L, 0L);
+
+	OK("whole file", 0, 337, file, out, Q(0), P(&len), 0L, 0L);
+	check("length", len, 10);
+	OK("read", 10, 3, (long)fds[1], P(buf), 32L);
+	check("last byte", buf[9], '9');
+	len = 3;
+	OK("part", 0, 337, file, out, Q(4), P(&len), 0L, 0L);
+	check("length", len, 3);
+	OK("read", 3, 3, (long)fds[1], P(buf), 32L);
+	check("first byte", buf[0], '4');
+	len = 100;
+	OK("after the end", 0, 337, file, out, Q(50), P(&len), 0L, 0L);
+	check("length", len, 0);
+	/* The length counts the headers, but not the trailers */
+	len = 5;
+	OK("headers and trailers", 0, 337, file, out, Q(1), P(&len), P(&hdtr), 0L);
+	check("length", len, 9);
+	OK("read", 9, 3, (long)fds[1], P(buf), 32L);
+	check("header", buf[1], 'E');
+	check("file", buf[2], '1');
+	check("end of the file", buf[4], '3');
+	check("trailer", buf[5], 'T');
+	check("position of the file", SYS(199, file, Q(0), 1L), 10);
+
+	/* What was sent before an error */
+	SYS(92, out, 4L, 4L);
+	do {
+		len = 0;
+		r = SYS(337, file, out, Q(0), P(&len), 0L, 0L);
+	} while (!trap_cf);
+	check("full", r, 35);
+	check("less than the file", len < 10, 1);
+
+	check("no signal", sock_option(out, SOL, 0x1022, 1), 0);
+	SYS(6, (long)fds[1]);
+	len = 0;
+	FAIL("closed", 32, 337, file, out, Q(0), P(&len), 0L, 0L);
+	SYS(6, out);
+	SYS(6, udp);
+	SYS(6, tcp);
+	SYS(6, file);
+}
+
+struct ifreq {
+	char name[16];
+	union { struct sockaddr addr; short flags; int value; };
+};
+
+static void test_interfaces(void)
+{
+	int name[6] = { 4, 17, 0, 0, 3, 0 }, links = 0, inet = 0, inet6 = 0, index = 0;
+	struct { int len; void *buf; } __attribute__((packed)) conf;
+	static u8 buf[8192] __attribute__((aligned(8)));
+	long size = 0, full, fd = SYS(97, 2L, 2L, 0L);
+	struct ifreq req = { .name = "lo" };
+
+	OK("size of the list", 0, 202, P(name), 6L, 0L, P(&size), 0L, 0L);
+	check("not empty", size > 112, 1);
+	full = size;
+	size = sizeof(buf);
+	OK("list", 0, 202, P(name), 6L, P(buf), P(&size), 0L, 0L);
+	check("same size", size, full);
+	for (long i = 0; i < size;) {
+		u8 *msg = buf + i, *sa;
+		u16 msglen = *(u16 *)msg;
+
+		check("version", msg[2], 5);
+		if (msglen < 20 || i + msglen > size) {
+			check("message length", msglen, 0);
+			break;
+		}
+		i += msglen;
+		if (msg[3] == 0xe) {
+			sa = msg + 112;
+			check("addresses of a link", *(int *)(msg + 4), 0x10);
+			check("length of a link", msglen, 112 + sa[0]);
+			check("family of a link", sa[1], 18);
+			check("index of a link", *(u16 *)(sa + 2), *(u16 *)(msg + 12));
+			links++;
+			if (sa[5] != 2 || sa[8] != 'l' || sa[9] != 'o')
+				continue;
+			index = *(u16 *)(msg + 12);
+			check("flags", *(int *)(msg + 8), 0x49);
+			check("type", msg[16], 24);
+			check("type of a link", sa[4], 24);
+			check("mtu", *(u32 *)(msg + 24), 65536);
+			continue;
+		}
+		check("type of a message", msg[3], 0xc);
+		if (!index || *(u16 *)(msg + 12) != index)
+			continue;
+		sa = msg + 20;
+		check("addresses", *(int *)(msg + 4) & 0x24, 0x24);
+		check("same family", sa[1], sa[sa[0] + 1]);
+		if (sa[1] == 2) {
+			check("mask", *(u32 *)(sa + 4), 0xff);
+			check("address", *(u32 *)(sa + 16 + 4), LOOPBACK);
+			inet++;
+		} else {
+			check("IPv6 family", sa[1], 30);
+			check("IPv6 mask", *(u32 *)(sa + 20), ~0U);
+			check("IPv6 address", *(u32 *)(sa + 28 + 20), 0x01000000);
+			inet6++;
+		}
+	}
+	check("has links", links > 0, 1);
+	check("IPv4 addresses of lo", inet, 1);
+	check("IPv6 addresses of lo", inet6, 1);
+
+	name[3] = 2;
+	name[5] = index;
+	size = sizeof(buf);
+	OK("list, IPv4 and lo", 0, 202, P(name), 6L, P(buf), P(&size), 0L, 0L);
+	check("size", size, 112 + 20 + 20 + 3 * 16);
+	size = 100;
+	FAIL("list, too small", 12, 202, P(name), 6L, P(buf), P(&size), 0L, 0L);
+
+	OK("SIOCGIFFLAGS", 0, 54, fd, 0xc0206911L, P(&req));
+	check("flags", req.flags, 0x49);
+	OK("SIOCGIFMTU", 0, 54, fd, 0xc0206933L, P(&req));
+	check("mtu", req.value, 65536);
+	OK("SIOCGIFADDR", 0, 54, fd, 0xc0206921L, P(&req));
+	check("length", req.addr.len, 16);
+	check("family", req.addr.family, 2);
+	check("address", req.addr.in.addr, LOOPBACK);
+	OK("SIOCGIFNETMASK", 0, 54, fd, 0xc0206925L, P(&req));
+	check("mask", req.addr.in.addr, 0xff);
+	FAIL("SIOCGIFBRDADDR", 22, 54, fd, 0xc0206923L, P(&req));
+	req.name[0] = 'x';
+	FAIL("no such interface", 6, 54, fd, 0xc0206911L, P(&req));
+	FAIL("not a socket", 25, 54, 1L, 0xc0206911L, P(&req));
+
+	conf.len = sizeof(buf);
+	conf.buf = buf;
+	OK("SIOCGIFCONF", 0, 54, fd, 0xc0006924L | sizeof(conf) << 16, P(&conf));
+	inet = 0;
+	for (int i = 0; i < conf.len; i += 16 + buf[i + 16])
+		if (buf[i] == 'l' && buf[i + 17] == 2)
+			inet += *(u32 *)(buf + i + 20) == LOOPBACK;
+	check("lo", inet, 1);
+	conf.len = 40;
+	OK("SIOCGIFCONF, cut", 0, 54, fd, 0xc0006924L | sizeof(conf) << 16, P(&conf));
+	check("one entry", conf.len, 16 + buf[16]);
+	SYS(6, fd);
+}
+
+/* With something else than 0 in the padding, as programs do not clear it */
+static void test_itimer(void)
+{
+#ifdef __i386__
+	struct { struct { int sec, usec; } interval, value; } timer = { { 5, 7 }, { 1000, 9 } }, old;
+#else
+	struct { struct { s64 sec; int usec, pad; } interval, value; } timer = {
+		{ 5, 7, -1 }, { 1000, 9, 0x5555 } }, old;
+#endif
+
+	for (long which = 0; which < 3; which++) {
+		OK("setitimer", 0, 83, which, P(&timer), 0L);
+		OK("getitimer", 0, 86, which, P(&old));
+		check("interval", old.interval.sec, 5);
+		/* The timers of the processor count in ticks */
+		check("interval, microseconds", old.interval.usec >= 7 &&
+		      old.interval.usec <= 10000, 1);
+		check("value", old.value.sec == 1000 || old.value.sec == 999, 1);
+		check("microseconds", (u32)old.value.usec < 1000000, 1);
+	}
+	for (long which = 0; which < 3; which++) {
+		timer.interval.sec = timer.value.sec = 0;
+		timer.interval.usec = timer.value.usec = 0;
+		OK("stop", 0, 83, which, P(&timer), P(&old));
+		check("old interval", old.interval.sec, 5);
+	}
+	OK("getitimer", 0, 86, 0L, P(&old));
+	check("stopped", old.value.sec | old.value.usec, 0);
+	OK("no new value", 0, 83, 0L, 0L, P(&old));
+	timer.value.usec = 1000000;
+	FAIL("too many microseconds", 22, 83, 0L, P(&timer), 0L);
+	timer.value.usec = -1;
+	FAIL("negative microseconds", 22, 83, 0L, P(&timer), 0L);
+	FAIL("unknown timer", 22, 83, 3L, P(&timer), 0L);
+	FAIL("unknown timer, read", 22, 86, 3L, P(&old));
+}
+
+static void test_csops(void)
+{
+	u32 status = 9;
+
+	OK("csops, status", 0, 169, 0L, 0L, P(&status), 4L);
+	check("status", status, 0);
+	FAIL("csops, no such process", 3, 169, 99999L, 0L, P(&status), 4L);
+	FAIL("csops, hash", 22, 169, 0L, 5L, P(&status), 4L);
+}
+
 static void run(const char *name, long (*fn)(long nr, ...))
 {
 	int before = failures, before_checks = checks;
@@ -2623,6 +2840,13 @@ static void run(const char *name, long (*fn)(long nr, ...))
 	test_commpage_time();
 	test_events_and_threads();
 	test_sockets();
+	section("sendfile");
+	test_sendfile();
+	section("interfaces");
+	test_interfaces();
+	section("timers");
+	test_itimer();
+	test_csops();
 	if (failures == before) {
 		put("ok ");
 		put(name);
