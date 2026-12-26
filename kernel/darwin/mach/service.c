@@ -20,7 +20,7 @@
 
 #include "internal.h"
 
-#define MAX_RESULTS	16
+#define MAX_RESULTS	(1 + DARWIN_THREAD_STATE_MAX)
 
 #define VM_MAP_64	3826	/* The offset has 64 bits */
 
@@ -472,8 +472,81 @@ static int task_get_exception_ports(struct call *call)
 /* The reply is sent, even if it is about the current thread */
 static int thread_terminate(struct call *call)
 {
-	return darwin_thread_terminate(call->port->thread) ? KERN_RESOURCE_SHORTAGE :
-							     KERN_SUCCESS;
+	int ret = darwin_thread_terminate(call->port->thread);
+
+	mach_lock();
+	mach_thread_release(call->port);
+	mach_unlock();
+	return ret ? KERN_RESOURCE_SHORTAGE : KERN_SUCCESS;
+}
+
+/* The current thread stops too, once it has sent the reply and received it */
+static int thread_suspend(struct call *call)
+{
+	struct mach_port *port = call->port;
+	struct darwin_stop *stop;
+	int ret = KERN_SUCCESS;
+
+	mach_lock();
+	if (port->dead) {
+		ret = KERN_TERMINATED;
+	} else if (port->suspended == INT_MAX) {
+		ret = KERN_FAILURE;
+	} else if (!port->suspended) {
+		stop = darwin_thread_stop(port->thread);
+		if (IS_ERR(stop))
+			ret = KERN_RESOURCE_SHORTAGE;
+		else if (!stop)
+			ret = KERN_TERMINATED;
+		else
+			port->stop = stop;
+	}
+	if (!ret)
+		port->suspended++;
+	mach_unlock();
+	if (!ret && port->thread != task_pid(current))
+		darwin_thread_wait_stop(port->thread);
+	return ret;
+}
+
+static int thread_resume(struct call *call)
+{
+	struct mach_port *port = call->port;
+	int ret = KERN_SUCCESS;
+
+	mach_lock();
+	if (!port->suspended)
+		ret = port->dead ? KERN_TERMINATED : KERN_FAILURE;
+	else if (!--port->suspended)
+		mach_thread_release(port);
+	mach_unlock();
+	return ret;
+}
+
+static int thread_get_state(struct call *call)
+{
+	struct pid *thread = call->port->thread;
+	struct darwin_stop *stop = NULL;
+	u32 count = min_t(u32, call->args[1], DARWIN_THREAD_STATE_MAX);
+	int ret;
+
+	/* It may not be suspended, or be resumed by another thread meanwhile */
+	if (thread != task_pid(current)) {
+		stop = darwin_thread_stop(thread);
+		if (IS_ERR(stop))
+			return KERN_RESOURCE_SHORTAGE;
+		if (!stop)
+			return KERN_TERMINATED;
+		darwin_thread_wait_stop(thread);
+	}
+	ret = darwin_thread_state(thread, call->args[0], call->results + 1, &count);
+	if (stop)
+		darwin_thread_continue(stop);
+	if (ret)
+		return ret == -ESRCH ? KERN_TERMINATED : KERN_INVALID_ARGUMENT;
+	call->results[0] = count;
+	call->nr_results = 1 + count;
+	return KERN_SUCCESS;
 }
 
 /*
@@ -798,6 +871,9 @@ static const struct service services[] = {
 	{ 3418,	MACH_PORT_TASK,		NO_RIGHT,	2, .handler = semaphore_create },
 	{ 3419,	MACH_PORT_TASK,		ONE_RIGHT,	0, .handler = semaphore_destroy },
 	{ 3600,	MACH_PORT_THREAD,	NO_RIGHT,	0, .handler = thread_terminate },
+	{ 3603,	MACH_PORT_THREAD,	NO_RIGHT,	2, .handler = thread_get_state },
+	{ 3605,	MACH_PORT_THREAD,	NO_RIGHT,	0, .handler = thread_suspend },
+	{ 3606,	MACH_PORT_THREAD,	NO_RIGHT,	0, .handler = thread_resume },
 	{ 3616,	MACH_PORT_THREAD,	NO_RIGHT,	3, 1, 5, thread_policy },
 	{ 3801,	MACH_PORT_TASK,		NO_RIGHT,	3, .handler = vm_allocate },
 	{ 3802,	MACH_PORT_TASK,		NO_RIGHT,	2, .handler = vm_deallocate },

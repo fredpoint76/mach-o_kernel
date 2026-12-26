@@ -1510,6 +1510,7 @@ static volatile u32 thread_go, thread_done, thread_name, thread_wait, thread_res
 static u32 thread_stack[4096] __attribute__((aligned(16)));
 
 static u32 *volatile counter;
+static void test_suspend(void);
 
 /* Returns how many times what was written is not there */
 static u32 count_in_memory(void)
@@ -1642,10 +1643,12 @@ static void test_thread(void)
 	check("task_threads, two", rpc_port(task, 3402, 0, 0, 0, 0), 0);
 	check("task_threads, two, count", OOL_SIZE(&reply.body[1]), 2);
 	test_share_while_writing();
+	test_suspend();
 
 	/* The thread is not there any more to take the message */
 	port = new_port();
 	start_waiting(port, 0);
+	check("suspend, to terminate", RPC(thread_self, 3605), 0);
 	check("terminate a thread", RPC(thread_self, 3600), 0);
 	msleep(50);
 	send_simple(port, MAKE_SEND, 1, 0, 0);
@@ -1653,6 +1656,7 @@ static void test_thread(void)
 	check("thread is gone", thread_result, (u32)-1);
 	check("message is left", receive(port, RCV_TIMEOUT, sizeof(in), 0), 0);
 	check("terminate it again", RPC(thread_self, 3600), 0);
+	check("suspend it", RPC(thread_self, 3605), 37);
 	check("terminate a task", RPC(task, 3600), 4);
 	RPC(task, 3205, port);
 	if (!do_fork()) {
@@ -1908,6 +1912,101 @@ static void test_share_while_writing(void)
 		RPC(task, 3205, entry);
 		RPC(task, VM_DEALLOCATE, ADDR(p), ADDR(size));
 	}
+}
+
+#ifdef __i386__
+enum { STATE = 1, STATE_COUNT = 16, STATE_SP = 7, STATE_IP = 10 };
+#else
+enum { STATE = 4, STATE_COUNT = 42, STATE_SP = 14, STATE_IP = 32 };
+#endif
+
+static int on_thread_stack(u32 *state)
+{
+	unsigned long sp = GET_ADDR(&state[STATE_SP]);
+
+	return sp > P(thread_stack) && sp <= P(thread_stack) + sizeof(thread_stack);
+}
+
+/* What the garbage collector of Objective-C does to other threads */
+static void test_suspend(void)
+{
+	static u32 memory;
+	u32 i, before, moved = 0, bad = 0, sem = new_semaphore(0);
+
+	/* One that computes */
+	counter = &memory;
+	thread_wait = 2;
+	thread_result = -1;
+	MACH(33, (long)thread_go);
+	while (!*(volatile u32 *)&memory)
+		asm volatile("pause");
+	for (i = 0; i < 200; i++) {
+		if (RPC(thread_self, 3605))
+			bad++;
+		before = *(volatile u32 *)&memory;
+		if (RPC(thread_self, 3603, STATE, 144) || RESULT(0) != STATE_COUNT ||
+		    !on_thread_stack(&RESULT(1)))
+			bad++;
+		if (i % 20 == 0)
+			MACH(61, 0L, 2L, 2L);
+		moved += *(volatile u32 *)&memory != before;
+		if (RPC(thread_self, 3606))
+			bad++;
+	}
+	check("suspend a thread that runs", bad, 0);
+	check("suspended thread is stopped", moved, 0);
+	check("suspend twice", RPC(thread_self, 3605) | RPC(thread_self, 3605), 0);
+	check("resume once", RPC(thread_self, 3606), 0);
+	before = *(volatile u32 *)&memory;
+	msleep(20);
+	check("still stopped", *(volatile u32 *)&memory, before);
+	check("resume twice", RPC(thread_self, 3606), 0);
+	msleep(50);
+	check("runs again", *(volatile u32 *)&memory != before, 1);
+	check("resume too much", RPC(thread_self, 3606), 5);
+	check("state of a thread that runs", RPC(thread_self, 3603, STATE, STATE_COUNT), 0);
+	check("state, stack", on_thread_stack(&RESULT(1)), 1);
+	check("state, any kind", RPC(thread_self, 3603, 7, 144), 0);
+	check("state, count", RESULT(0), 44);
+	check("state, kind", RESULT(1), STATE);
+	check("state, count of the kind", RESULT(2), STATE_COUNT);
+	check("state, stack", on_thread_stack(&RESULT(3)), 1);
+	check("state, too short", RPC(thread_self, 3603, STATE, STATE_COUNT - 1), 4);
+	check("state, wrong kind", RPC(thread_self, 3603, 5 - STATE, 144), 4);
+	check("state of a task", RPC(task, 3603, STATE, 144), 4);
+	check("state of the current thread", RPC(MACH(27), 3603, STATE, 144), 0);
+	check("not on the other stack", on_thread_stack(&RESULT(1)), 0);
+	counter = 0;
+	MACH(36, (long)thread_done);
+
+	/* One that waits, and goes on waiting */
+	start_waiting(sem, 1);
+	bad = 0;
+	for (i = 0; i < 200; i++)
+		bad += RPC(thread_self, 3605) || RPC(thread_self, 3603, STATE, 144) ||
+		       !on_thread_stack(&RESULT(1)) || RPC(thread_self, 3606);
+	check("suspend a thread that waits", bad, 0);
+	check("wait goes on", thread_result, -1U);
+	RPC(thread_self, 3605);
+	MACH(33, (long)sem);
+	msleep(30);
+	check("wait is over, but stopped", thread_result, -1U);
+	RPC(thread_self, 3606);
+	MACH(36, (long)thread_done);
+	check("wait returns", thread_result, 0);
+
+	/* The current thread: only the end of the process gets it out */
+	i = do_fork();
+	if (!i) {
+		start_task();
+		RPC(MACH(27), 3605);
+		do_exit(9);
+	}
+	msleep(200);
+	UNIX(37, (long)i, 9L, 1L);
+	check("kill a suspended thread", wait_for(i), 9);
+
+	RPC(task, 3205, sem);
 }
 
 static void test_shared_memory(void)

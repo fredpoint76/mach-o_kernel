@@ -18,6 +18,7 @@
 
 #include "abi.h"
 
+struct darwin_stop;
 struct file;
 struct mach_timer;
 struct pid;
@@ -104,7 +105,11 @@ struct mach_port {
 					u64		size;
 					u32		prot;	/* The most it gives */
 				} memory;
-				struct pid	*thread;
+				struct {
+					struct pid		*thread;
+					unsigned int		suspended;
+					struct darwin_stop	*stop;	/* If it is */
+				};
 				unsigned int	clock;
 				s32		session;
 				struct {
@@ -258,6 +263,7 @@ void mach_space_free(struct mach_space *space);
 struct mach_port *mach_object_create(struct mach_space *space, enum mach_port_kind kind);
 void mach_object_destroy(struct mach_port *port);
 struct mach_port *mach_session_port(s32 session);
+void mach_thread_release(struct mach_port *port);
 struct mach_port *mach_thread_port(struct mach_space *space, struct pid *pid);
 
 struct mach_entry *mach_entry_find(struct mach_space *space, u32 name);

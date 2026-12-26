@@ -202,6 +202,7 @@ struct darwin_thread_regs {
 };
 
 void darwin_arch_start_thread(const struct darwin_thread_regs *start, bool abi32);
+int darwin_arch_thread_state(struct task_struct *task, u32 flavor, u32 *state, u32 *count);
 void darwin_arch_start_workq(struct task_struct *task, bool abi32);
 
 /* Results of Mach traps and machine dependent calls */

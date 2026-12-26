@@ -153,6 +153,113 @@ void darwin_arch_start_workq(struct task_struct *task, bool abi32)
 			 DARWIN_COMMPAGE_WORKQ_START, regs->sp, abi32);
 }
 
+/* Layouts of the registers. The last one is either of them, after its header. */
+#define X86_THREAD_STATE32		1
+#define X86_THREAD_STATE64		4
+#define X86_THREAD_STATE		7
+#define X86_THREAD_STATE32_COUNT	16
+#define X86_THREAD_STATE64_COUNT	42
+#define X86_THREAD_STATE_COUNT		44
+
+static_assert(X86_THREAD_STATE_COUNT <= DARWIN_THREAD_STATE_MAX);
+
+static void get_state32(struct task_struct *task, const struct pt_regs *regs, u32 *state)
+{
+	u16 ds, es, fs, gs;
+
+#ifdef CONFIG_X86_64
+	if (task == current) {
+		savesegment(ds, ds);
+		savesegment(es, es);
+		savesegment(fs, fs);
+		savesegment(gs, gs);
+	} else {
+		ds = task->thread.ds;
+		es = task->thread.es;
+		fs = task->thread.fsindex;
+		gs = task->thread.gsindex;
+	}
+#else
+	ds = regs->ds;
+	es = regs->es;
+	fs = regs->fs;
+	if (task == current)
+		savesegment(gs, gs);
+	else
+		gs = task->thread.gs;
+#endif
+	*state++ = regs->ax;
+	*state++ = regs->bx;
+	*state++ = regs->cx;
+	*state++ = regs->dx;
+	*state++ = regs->di;
+	*state++ = regs->si;
+	*state++ = regs->bp;
+	*state++ = regs->sp;
+	*state++ = (u16)regs->ss;
+	*state++ = regs->flags;
+	*state++ = regs->ip;
+	*state++ = (u16)regs->cs;
+	*state++ = ds;
+	*state++ = es;
+	*state++ = fs;
+	*state = gs;
+}
+
+#ifdef CONFIG_X86_64
+static void get_state64(struct task_struct *task, const struct pt_regs *regs, u32 *state)
+{
+	u64 regs64[21] = {
+		regs->ax, regs->bx, regs->cx, regs->dx, regs->di, regs->si, regs->bp, regs->sp,
+		regs->r8, regs->r9, regs->r10, regs->r11, regs->r12, regs->r13, regs->r14,
+		regs->r15, regs->ip, regs->flags,
+	};
+	u16 fs, gs;
+
+	static_assert(sizeof(regs64) == X86_THREAD_STATE64_COUNT * sizeof(u32));
+
+	if (task == current) {
+		savesegment(fs, fs);
+		savesegment(gs, gs);
+	} else {
+		fs = task->thread.fsindex;
+		gs = task->thread.gsindex;
+	}
+	regs64[18] = (u16)regs->cs;
+	regs64[19] = fs;
+	regs64[20] = gs;
+	memcpy(state, regs64, sizeof(regs64));
+}
+#endif
+
+int darwin_arch_thread_state(struct task_struct *task, u32 flavor, u32 *state, u32 *count)
+{
+	const struct pt_regs *regs = task_pt_regs(task);
+	bool is_64bit = any_64bit_mode(task_pt_regs(task));
+	u32 size = is_64bit ? X86_THREAD_STATE64_COUNT : X86_THREAD_STATE32_COUNT;
+
+	if (flavor == X86_THREAD_STATE) {
+		if (*count < X86_THREAD_STATE_COUNT)
+			return -EINVAL;
+		*count = X86_THREAD_STATE_COUNT;
+		memset(state, 0, X86_THREAD_STATE_COUNT * sizeof(u32));
+		*state++ = is_64bit ? X86_THREAD_STATE64 : X86_THREAD_STATE32;
+		*state++ = size;
+	} else {
+		if (flavor != (is_64bit ? X86_THREAD_STATE64 : X86_THREAD_STATE32) || *count < size)
+			return -EINVAL;
+		*count = size;
+	}
+#ifdef CONFIG_X86_64
+	if (is_64bit) {
+		get_state64(task, regs, state);
+		return 0;
+	}
+#endif
+	get_state32(task, regs, state);
+	return 0;
+}
+
 static int fetch_args32(struct pt_regs *regs, const char *types, u64 *args,
 			bool indirect)
 {
