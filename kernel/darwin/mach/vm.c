@@ -45,7 +45,12 @@ static bool page_range(u64 address, u64 size, unsigned long *start, unsigned lon
 
 int mach_vm_map(u64 *address, u64 size, u64 mask, u32 flags, u32 prot, u32 inherit)
 {
-	unsigned long map = MAP_ANONYMOUS, start, len, extra = 0, ret, aligned, total;
+	/*
+	 * Memory is only counted once it is used, as in XNU: programs reserve
+	 * much more than there is.
+	 */
+	unsigned long map = MAP_ANONYMOUS | MAP_NORESERVE;
+	unsigned long start, len, extra = 0, ret, aligned, total;
 
 	if (prot & ~VM_PROT_ALL || inherit > VM_INHERIT_NONE || mask & (mask + 1))
 		return KERN_INVALID_ARGUMENT;
