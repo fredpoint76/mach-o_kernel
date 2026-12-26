@@ -1308,6 +1308,7 @@ void __darwin_fork(struct task_struct *child)
 {
 	const struct darwin_mach_ops *ops = darwin_mach_ops_get();
 
+	darwin_kqueue_note(DARWIN_NOTE_FORK);
 	if (!ops)
 		return;
 	if (ops->fork)
@@ -1328,6 +1329,12 @@ void __darwin_release(void)
 	if (ops->release)
 		ops->release();
 	module_put(ops->owner);
+}
+
+void __darwin_exec(void)
+{
+	__darwin_release();
+	darwin_kqueue_note(DARWIN_NOTE_EXEC);
 }
 
 int darwin_mprotect(unsigned long start, size_t len, unsigned long prot)

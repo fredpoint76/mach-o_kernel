@@ -12,6 +12,7 @@
  */
 
 #include <linux/slab.h>
+#include <linux/darwin.h>
 #include <linux/export.h>
 #include <linux/init.h>
 #include <linux/sched/mm.h>
@@ -1071,6 +1072,7 @@ static int __send_signal_locked(int sig, struct kernel_siginfo *info,
 	lockdep_assert_held(&t->sighand->siglock);
 
 	result = TRACE_SIGNAL_IGNORED;
+	darwin_signal(t, sig);
 
 	if (!task_can_queue_signal(t, type))
 		goto ret;
@@ -2323,8 +2325,10 @@ bool do_notify_parent(struct task_struct *tsk, int sig)
 		 * it, just use SIG_IGN instead).
 		 */
 		autoreap = true;
-		if (psig->action[SIGCHLD-1].sa.sa_handler == SIG_IGN)
+		if (psig->action[SIGCHLD-1].sa.sa_handler == SIG_IGN) {
+			darwin_signal(tsk->parent, sig);
 			sig = 0;
+		}
 	}
 	if (!tsk->ptrace && tsk->signal->autoreap) {
 		autoreap = true;

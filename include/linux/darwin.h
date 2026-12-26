@@ -94,6 +94,8 @@ int darwin_mprotect(unsigned long start, size_t len, unsigned long prot);
 void darwin_syscall_enter(struct pt_regs *regs);
 void __darwin_fork(struct task_struct *child);
 void __darwin_release(void);
+void __darwin_exec(void);
+void __darwin_signal(struct task_struct *task, int sig);
 
 static inline bool darwin_abi_enabled(void)
 {
@@ -111,7 +113,7 @@ static inline void darwin_fork(struct task_struct *child)
 static inline void darwin_exec(void)
 {
 	if (darwin_abi_enabled()) {
-		__darwin_release();
+		__darwin_exec();
 		clear_syscall_work(DARWIN_ABI);
 	}
 }
@@ -121,6 +123,13 @@ static inline void darwin_exit(void)
 {
 	if (darwin_abi_enabled())
 		__darwin_release();
+}
+
+/* @task is about to get a signal, or to ignore it. Its siglock is held. */
+static inline void darwin_signal(struct task_struct *task, int sig)
+{
+	if (test_task_syscall_work(task, DARWIN_ABI))
+		__darwin_signal(task, sig);
 }
 
 #else /* !CONFIG_DARWIN_SYSCALLS */
@@ -140,6 +149,7 @@ static inline bool darwin_abi_enabled(void)
 static inline void darwin_fork(struct task_struct *child) { }
 static inline void darwin_exec(void) { }
 static inline void darwin_exit(void) { }
+static inline void darwin_signal(struct task_struct *task, int sig) { }
 
 #endif /* CONFIG_DARWIN_SYSCALLS */
 #endif /* _LINUX_DARWIN_H */

@@ -166,6 +166,7 @@ s64 darwin_shm_open(struct darwin_call *call);
 s64 darwin_shm_unlink(struct darwin_call *call);
 
 /* kqueue.c */
+void darwin_kqueue_note(u32 note);
 s64 darwin_kqueue(struct darwin_call *call);
 s64 darwin_kevent(struct darwin_call *call);
 void darwin_kqueue_fd_closed(int fd);
@@ -607,6 +608,7 @@ struct darwin_sigaltstack64 {
 #define DARWIN_EVFILT_READ	(-1)
 #define DARWIN_EVFILT_WRITE	(-2)
 #define DARWIN_EVFILT_PROC	(-5)
+#define DARWIN_EVFILT_SIGNAL	(-6)
 #define DARWIN_EVFILT_TIMER	(-7)
 #define DARWIN_EVFILT_MACHPORT	(-8)
 #define DARWIN_EVFILT_USER	(-10)
@@ -628,6 +630,8 @@ struct darwin_sigaltstack64 {
 #define DARWIN_NOTE_LOWAT	0x00000001
 /* EVFILT_PROC */
 #define DARWIN_NOTE_EXIT	0x80000000
+#define DARWIN_NOTE_FORK	0x40000000
+#define DARWIN_NOTE_EXEC	0x20000000
 #define DARWIN_NOTE_EXITSTATUS	0x04000000
 /* EVFILT_TIMER */
 #define DARWIN_NOTE_SECONDS	0x00000001
