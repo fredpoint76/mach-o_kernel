@@ -7,6 +7,8 @@
 #include <linux/sched.h>
 #include <linux/types.h>
 
+struct file;
+struct mm_struct;
 struct module;
 struct signal_struct;
 struct pid;
@@ -116,6 +118,24 @@ int darwin_thread_terminate(struct pid *thread);
  * called with the exec_update_lock of @task, as exec can change the answer.
  */
 bool darwin_may_control(struct task_struct *task);
+
+/*
+ * Get the file behind memory of the current process, given in whole pages, and
+ * make it shared if it was not. Others who map that file, from *@offset on, see
+ * the same memory. *@len is lowered if not all of it can be shared as one, and
+ * @prot is what the process has to be allowed to do with it.
+ */
+struct file *darwin_share_memory(unsigned long start, unsigned long *len, unsigned long prot,
+				 loff_t *offset);
+
+/*
+ * Map a file at a free address in the memory of another process. The caller has
+ * checked that this is allowed, and has a reference on @mm. @mask has the bits
+ * that have to be 0 in the address. Returns the address or -errno.
+ */
+unsigned long darwin_mmap_remote(struct mm_struct *mm, struct file *file, unsigned long len,
+				 unsigned long mask, unsigned long prot, bool shared,
+				 loff_t offset);
 
 void darwin_syscall_enter(struct pt_regs *regs);
 void __darwin_fork(struct task_struct *child);

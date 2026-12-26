@@ -19,7 +19,7 @@
 /* How much is copied at a time */
 #define COPY_SIZE	SZ_64K
 
-static int vm_error(long err)
+int mach_vm_error(long err)
 {
 	switch (err) {
 	case 0:
@@ -39,7 +39,7 @@ static int vm_error(long err)
 }
 
 /* Extend a range to whole pages. What the process can use is checked by Linux. */
-static bool page_range(u64 address, u64 size, unsigned long *start, unsigned long *len)
+bool mach_page_range(u64 address, u64 size, unsigned long *start, unsigned long *len)
 {
 	u64 end;
 
@@ -50,22 +50,30 @@ static bool page_range(u64 address, u64 size, unsigned long *start, unsigned lon
 	return true;
 }
 
-int mach_vm_map(u64 *address, u64 size, u64 mask, u32 flags, u32 prot, u32 inherit)
+int mach_vm_map(u64 *address, u64 size, u64 mask, u32 flags, u32 prot, u32 inherit,
+		struct file *file, u64 offset, bool copy)
 {
 	/*
 	 * Memory is only counted once it is used, as in XNU: programs reserve
 	 * much more than there is.
 	 */
-	unsigned long map = MAP_ANONYMOUS | MAP_NORESERVE;
+	unsigned long map = MAP_NORESERVE | (file ? 0 : MAP_ANONYMOUS);
 	unsigned long start, len, extra = 0, ret, aligned, total;
 
 	if (prot & ~VM_PROT_ALL || inherit > VM_INHERIT_NONE || mask & (mask + 1))
 		return KERN_INVALID_ARGUMENT;
-	if (!page_range(flags & VM_FLAGS_ANYWHERE ? 0 : *address, size, &start, &len))
+	if (!mach_page_range(flags & VM_FLAGS_ANYWHERE ? 0 : *address, size, &start, &len))
 		return KERN_NO_SPACE;
 	if (!len)
 		return KERN_INVALID_ARGUMENT;
-	map |= inherit == VM_INHERIT_SHARE ? MAP_SHARED : MAP_PRIVATE;
+	/*
+	 * A copy of a file sees changes made to the file, until it is written to.
+	 * In XNU it never does.
+	 */
+	if (file ? !copy : inherit == VM_INHERIT_SHARE)
+		map |= MAP_SHARED;
+	else
+		map |= MAP_PRIVATE;
 
 	if (!(flags & VM_FLAGS_ANYWHERE)) {
 		if (start & mask)
@@ -77,9 +85,9 @@ int mach_vm_map(u64 *address, u64 size, u64 mask, u32 flags, u32 prot, u32 inher
 	if (check_add_overflow(len, extra, &total))
 		return KERN_NO_SPACE;
 
-	ret = vm_mmap(NULL, start, total, prot, map, 0);
+	ret = vm_mmap(file, start, total, prot, map, offset);
 	if (IS_ERR_VALUE(ret))
-		return vm_error(ret);
+		return mach_vm_error(ret);
 	if (extra) {
 		aligned = (ret + mask) & ~mask;
 		if (aligned > ret)
@@ -99,7 +107,7 @@ int mach_vm_allocate(u64 *address, u64 size, u32 flags)
 		return KERN_SUCCESS;
 	}
 	return mach_vm_map(address, size, 0, flags, PROT_READ | PROT_WRITE,
-			   VM_INHERIT_COPY);
+			   VM_INHERIT_COPY, NULL, 0, false);
 }
 
 int mach_vm_deallocate(u64 address, u64 size)
@@ -108,9 +116,9 @@ int mach_vm_deallocate(u64 address, u64 size)
 
 	if (!size)
 		return KERN_SUCCESS;
-	if (!page_range(address, size, &start, &len))
+	if (!mach_page_range(address, size, &start, &len))
 		return KERN_INVALID_ARGUMENT;
-	return vm_error(vm_munmap(start, len));
+	return mach_vm_error(vm_munmap(start, len));
 }
 
 int mach_vm_protect(u64 address, u64 size, u32 prot)
@@ -120,13 +128,13 @@ int mach_vm_protect(u64 address, u64 size, u32 prot)
 
 	/* Private mappings are always copied on write */
 	prot &= ~VM_PROT_COPY;
-	if (prot & ~VM_PROT_ALL || !page_range(address, size, &start, &len))
+	if (prot & ~VM_PROT_ALL || !mach_page_range(address, size, &start, &len))
 		return KERN_INVALID_ARGUMENT;
 	if (!size)
 		return KERN_SUCCESS;
 	ret = darwin_mprotect(start, len, prot);
 	/* Here this is about pages that are not mapped */
-	return ret == -ENOMEM ? KERN_INVALID_ADDRESS : vm_error(ret);
+	return ret == -ENOMEM ? KERN_INVALID_ADDRESS : mach_vm_error(ret);
 }
 
 /*
@@ -137,7 +145,7 @@ int mach_vm_inherit(u64 address, u64 size, u32 inherit)
 {
 	unsigned long start, len;
 
-	if (inherit > VM_INHERIT_NONE || !page_range(address, size, &start, &len))
+	if (inherit > VM_INHERIT_NONE || !mach_page_range(address, size, &start, &len))
 		return KERN_INVALID_ARGUMENT;
 	return size && inherit == VM_INHERIT_SHARE ? KERN_NOT_SUPPORTED : KERN_SUCCESS;
 }
@@ -177,5 +185,32 @@ int mach_vm_copy(u64 from, u64 size, u64 to)
 		cond_resched();
 	}
 	kvfree(buf);
+	return ret;
+}
+
+/*
+ * Whether memory may be thrown away when there is not enough. It never is, so
+ * its state remains the same. XNU has an error if the memory was not allocated
+ * for this.
+ */
+int mach_vm_purgable(u64 address, u32 control, u32 *state)
+{
+	struct mm_struct *mm = current->mm;
+	struct vm_area_struct *vma;
+	int ret = KERN_SUCCESS;
+
+	if (control > VM_PURGABLE_PURGE_ALL)
+		return KERN_INVALID_ARGUMENT;
+	if (control == VM_PURGABLE_PURGE_ALL)
+		return KERN_SUCCESS;
+	if (mmap_read_lock_killable(mm))
+		return KERN_ABORTED;
+	vma = address <= ULONG_MAX ? vma_lookup(mm, address) : NULL;
+	if (!vma)
+		ret = KERN_INVALID_ADDRESS;
+	else if (!(vma->vm_flags & VM_WRITE))
+		ret = KERN_PROTECTION_FAILURE;
+	mmap_read_unlock(mm);
+	*state = VM_PURGABLE_NONVOLATILE;
 	return ret;
 }

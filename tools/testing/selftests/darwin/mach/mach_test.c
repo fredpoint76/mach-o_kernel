@@ -36,7 +36,7 @@ long trap_sysenter(long nr, ...);
 #define ADDR(x)		(u32)(x)
 #define GET_ADDR(p)	((p)[0])
 enum { VM_ALLOCATE = 3801, VM_DEALLOCATE, VM_PROTECT, VM_INHERIT, VM_COPY = 3808, VM_OVERWRITE,
-       VM_MAP = 3812 };
+       VM_MAP = 3812, ENTRY = 3825, PURGABLE = 3830 };
 /* The other ways into the kernel have global variables */
 #define THREAD_TRAP	trap_int81
 #else
@@ -52,7 +52,7 @@ long trap_syscall(long nr, ...);
 #define ADDR(x)		L64((unsigned long)(x))
 #define GET_ADDR(p)	GET64(p)
 enum { VM_ALLOCATE = 4800, VM_DEALLOCATE, VM_PROTECT, VM_INHERIT, VM_COPY = 4807, VM_OVERWRITE,
-       VM_MAP = 4811 };
+       VM_MAP = 4811, ENTRY = 4817, PURGABLE };
 #define THREAD_TRAP	trap_simple
 #endif
 #define MACH(nr, ...)	trap(MACH_NR(nr), ##__VA_ARGS__, 0L, 0L, 0L, 0L)
@@ -666,7 +666,7 @@ static void test_memory(void)
 	check("vm_map, free", RPC(task, VM_DEALLOCATE, ADDR(address), ADDR(4096)), 0);
 	check("vm_map, with an object",
 	      RPC_RIGHT(task, VM_MAP, COPY_SEND, task, ADDR(0), ADDR(4096), ADDR(0), 1,
-			ADDR(0), 0, 3, 7, 1), 4);
+			ADDR(0), 0, 3, 7, 1), 29);
 }
 
 /* The requests with 64-bit addresses are for all programs */
@@ -1509,6 +1509,24 @@ static void test_overwrite(void)
 static volatile u32 thread_go, thread_done, thread_name, thread_wait, thread_result, thread_self;
 static u32 thread_stack[4096] __attribute__((aligned(16)));
 
+static u32 *volatile counter;
+
+/* Returns how many times what was written is not there */
+static u32 count_in_memory(void)
+{
+	volatile u32 *p = counter;
+	u32 n = 0, lost = 0;
+
+	while (counter) {
+		lost += *p != n;
+		*p = ++n;
+	}
+	return lost + !n;
+}
+
+/* Sharing memory must not lose what another thread writes to it */
+static void test_share_while_writing(void);
+
 __attribute__((used)) static void thread_main(void)
 {
 	static struct msg msg;
@@ -1518,7 +1536,9 @@ __attribute__((used)) static void thread_main(void)
 	thread_self = THREAD_TRAP(MACH_NR(27));
 	for (;;) {
 		THREAD_TRAP(MACH_NR(36), (long)thread_go);
-		if (thread_wait)
+		if (thread_wait == 2)
+			thread_result = count_in_memory();
+		else if (thread_wait)
 			thread_result = THREAD_TRAP(MACH_NR(36), (long)thread_name);
 		else
 			thread_result = THREAD_TRAP(MACH_NR(31), P(&msg), (long)RCV_MSG, 0L,
@@ -1618,6 +1638,10 @@ static void test_thread(void)
 	check("destroy the semaphore", RPC_RIGHT(task, 3419, COPY_SEND, sem), 0);
 	MACH(36, (long)thread_done);
 	check("semaphore destroyed while waiting", thread_result, 37);
+
+	check("task_threads, two", rpc_port(task, 3402, 0, 0, 0, 0), 0);
+	check("task_threads, two, count", OOL_SIZE(&reply.body[1]), 2);
+	test_share_while_writing();
 
 	/* The thread is not there any more to take the message */
 	port = new_port();
@@ -1842,6 +1866,183 @@ static void test_task_for_pid(void)
 	UNIX(6, (long)end[1]);
 }
 
+/* Objects made from memory, which other processes can map */
+static u32 memory_entry(void *address, u32 size, u32 permission, u32 parent, u32 want)
+{
+	check("make_memory_entry", RPC_RIGHT(task, ENTRY, COPY_SEND, parent, L64(size),
+					     L64((unsigned long)address), permission), want);
+	return want ? 0 : reply.body[1];
+}
+
+/* After the descriptor and what tells the byte order */
+#define ENTRY_SIZE	(reply.body[6])
+
+static u32 *map_entry(u32 to, u32 entry, u32 size, u32 offset, u32 copy, u32 prot, u32 max,
+		      u32 want)
+{
+	check("map entry", RPC_RIGHT(to, VM_MAP, COPY_SEND, entry, ADDR(0), ADDR(size), ADDR(0), 1,
+				     ADDR(offset), copy, prot, max, 1), want);
+	return want ? 0 : (u32 *)RESULT_ADDR;
+}
+
+static void test_share_while_writing(void)
+{
+	const u32 size = 0x200000;
+	u32 entry, *p, i, k;
+
+	for (i = 0; i < 10; i++) {
+		RPC(task, VM_ALLOCATE, ADDR(0), ADDR(size), 1);
+		p = (u32 *)RESULT_ADDR;
+		for (k = 1024; k < size / 4; k += 1024)
+			p[k] = k;
+		counter = p;
+		thread_wait = 2;
+		MACH(33, (long)thread_go);
+		while (!*(volatile u32 *)p)
+			asm volatile("pause");
+		entry = memory_entry(p, size, 3, 0, 0);
+		MACH(61, 0L, 2L, 5L);
+		counter = 0;
+		MACH(36, (long)thread_done);
+		check("writes while sharing", thread_result, 0);
+		RPC(task, 3205, entry);
+		RPC(task, VM_DEALLOCATE, ADDR(p), ADDR(size));
+	}
+}
+
+static void test_shared_memory(void)
+{
+	u32 entry, part, port, name = 0, reader, *p, *q, *r, i, bad = 0;
+	int child, down[2], up[2];
+
+	RPC(task, VM_ALLOCATE, ADDR(0), ADDR(0x40000), 1);
+	p = (u32 *)RESULT_ADDR;
+	for (i = 0; i < 0x8000; i++)
+		p[i] = i;
+	/* The size is extended to a page */
+	entry = memory_entry(p, 0x40, 3, 0, 0);
+	check("entry type", port_type(entry), TYPE(SEND));
+	check("entry size", ENTRY_SIZE, 4096);
+	RPC(task, 3205, entry);
+	entry = memory_entry(p + 0x400, 0x3f000, 3, 0, 0);
+	check("entry size", ENTRY_SIZE, 0x3f000);
+	for (i = 0; i < 0x10000; i++)
+		bad += p[i] != (i < 0x8000 ? i : 0);
+	check("same data after sharing", bad, 0);
+	q = map_entry(task, entry, 0x3f000, 0, 0, 3, 3, 0);
+	for (i = 0; i < 0x3f000 / 4; i++)
+		bad += q[i] != p[i + 0x400];
+	check("shared data", bad, 0);
+	q[5] = 1234;
+	p[0x406] = 5678;
+	check("write to the map", p[0x405], 1234);
+	check("write to the origin", q[6], 5678);
+	r = map_entry(task, entry, 4096, 4096, 0, 1, 1, 0);
+	check("map with an offset", r[3], 0x803);
+	check("read only for good", RPC(task, VM_PROTECT, ADDR(r), ADDR(4096), 0, 3), 2);
+	RPC(task, VM_DEALLOCATE, ADDR(r), ADDR(4096));
+	r = map_entry(task, entry, 4096, 0, 1, 3, 3, 0);
+	r[5] = 1;
+	check("map of a copy", q[5], 1234);
+	RPC(task, VM_DEALLOCATE, ADDR(r), ADDR(4096));
+	map_entry(task, entry, 4096, 0x3f000, 0, 3, 3, 4);
+	map_entry(task, entry, 0x40000, 0, 0, 3, 3, 4);
+	map_entry(task, entry, 4096, 0, 0, 7, 7, 17);
+
+	/* Again on shared memory, and from another object */
+	reader = memory_entry(q, 4096, 1, 0, 0);
+	r = map_entry(task, reader, 4096, 0, 0, 1, 1, 0);
+	check("entry of a map", r[5], 1234);
+	map_entry(task, reader, 4096, 0, 0, 3, 3, 17);
+	RPC(task, VM_DEALLOCATE, ADDR(r), ADDR(4096));
+	part = memory_entry((void *)4096, 8192, 3, entry, 0);
+	r = map_entry(task, part, 4096, 4096, 0, 3, 3, 0);
+	check("entry of an entry", r[1], 0xc01);
+	RPC(task, VM_DEALLOCATE, ADDR(r), ADDR(4096));
+	memory_entry(0, 4096, 3, reader, 2);
+	memory_entry((void *)0x3f000, 4096, 3, entry, 4);
+	check("same entry", memory_entry(p + 0x400, 0x3f000, 0x80003, entry, 0), entry);
+	RPC(task, 3206, entry);
+	RPC(task, 3205, part);
+	part = memory_entry(0, 8192, 0x20003, 0, 0);
+	r = map_entry(task, part, 8192, 0, 0, 3, 3, 0);
+	check("new memory", r[2047], 0);
+	RPC(task, VM_DEALLOCATE, ADDR(r), ADDR(8192));
+	RPC(task, 3205, part);
+	memory_entry((void *)4096, 4096, 3, 0, 1);
+	memory_entry(p, 0, 3, 0, 4);
+	memory_entry(p, 4096, 0x800003, 0, 18);
+	RPC(task, VM_PROTECT, ADDR(p), ADDR(4096), 0, 1);
+	memory_entry(p, 4096, 3, 0, 17);
+	check("purgable, get", RPC(task, PURGABLE, ADDR(q), 1, 7), 0);
+	check("purgable, state", RESULT(0), 0);
+	check("purgable, set", RPC(task, PURGABLE, ADDR(q), 0, 1), 0);
+	check("purgable, read only", RPC(task, PURGABLE, ADDR(p), 0, 0), 2);
+	check("purgable, nothing", RPC(task, PURGABLE, ADDR(4096), 0, 0), 1);
+	check("purgable, unknown", RPC(task, PURGABLE, ADDR(q), 3, 0), 4);
+
+	/* In another process, that waits for its address */
+	down[0] = UNIX(42);
+	down[1] = trap_rval2;
+	up[0] = UNIX(42);
+	up[1] = trap_rval2;
+	child = do_fork();
+	if (!child) {
+		UNIX(3, (long)down[0], P(&r), (long)sizeof(r));
+		if (r[5] != 1234)
+			do_exit(1);
+		r[7] = 4321;
+		UNIX(4, (long)up[1], P(&r), 1L);
+		UNIX(3, (long)down[0], P(&r), (long)sizeof(r));
+		if (r[7] != 4321)
+			do_exit(2);
+		/* Can't write to it: this returns an error */
+		do_exit(UNIX(116, P(r), 0L) == 14 ? 0 : 3);
+	}
+	port = task_for_pid(child, 0);
+	r = map_entry(port, entry, 0x3f000, 0, 0, 3, 3, 0);
+	UNIX(4, (long)down[1], P(&r), (long)sizeof(r));
+	UNIX(3, (long)up[0], P(&name), 1L);
+	check("write of the child", q[7], 4321);
+	map_entry(port, 0, 4096, 0, 0, 3, 3, 5);
+	check("not at an address in use",
+	      RPC_RIGHT(port, VM_MAP, COPY_SEND, entry, ADDR(r), ADDR(4096), ADDR(0), 0x4000,
+			ADDR(0), 0, 3, 3, 1), 5);
+	check("no other request", RPC(port, VM_ALLOCATE, ADDR(0), ADDR(4096), 1), 5);
+	check("aligned in the child",
+	      RPC_RIGHT(port, VM_MAP, COPY_SEND, entry, ADDR(0), ADDR(4096), ADDR(0xfffff), 1,
+			ADDR(0), 0, 1, 1, 1), 0);
+	check("alignment", RESULT_ADDR & 0xfffff, 0);
+	r = (u32 *)RESULT_ADDR;
+	UNIX(4, (long)down[1], P(&r), (long)sizeof(r));
+	check("memory in the child", wait_for(child), 0);
+	check("map in a dead task", RPC_RIGHT(port, VM_MAP, COPY_SEND, entry, ADDR(0), ADDR(4096),
+					      ADDR(0), 1, ADDR(0), 0, 3, 3, 1) != 0, 1);
+	RPC(task, 3205, port);
+
+	/* The memory stays when the object goes */
+	RPC(task, 3205, entry);
+	RPC(task, 3205, reader);
+	check("memory without the object", q[5], 1234);
+	RPC(task, VM_DEALLOCATE, ADDR(q), ADDR(0x3f000));
+	RPC(task, VM_DEALLOCATE, ADDR(p), ADDR(0x40000));
+	for (i = 0; i < 2; i++) {
+		UNIX(6, (long)down[i]);
+		UNIX(6, (long)up[i]);
+	}
+}
+
+static void test_threads_list(void)
+{
+	u32 thread = MACH(27), *names;
+
+	check("task_threads", rpc_port(task, 3402, 0, 0, 0, 0), 0);
+	check("task_threads, count", OOL_SIZE(&reply.body[1]), reply.body[3 + OOL_WORDS]);
+	names = (u32 *)OOL_ADDRESS(&reply.body[1]);
+	check("task_threads, first", names[0], thread);
+	RPC(task, VM_DEALLOCATE, ADDR(names), ADDR(4));
+}
+
 static u32 rand_state = 1;
 
 static u32 rand(u32 n)
@@ -1937,6 +2138,8 @@ static void run(const char *name, long (*how)(long nr, ...))
 	test_kevent();
 	test_sessions();
 	test_task_for_pid();
+	test_shared_memory();
+	test_threads_list();
 	test_processes();
 	test_load();
 	test_random();

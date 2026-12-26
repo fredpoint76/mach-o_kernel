@@ -18,6 +18,7 @@
 
 #include "abi.h"
 
+struct file;
 struct mach_timer;
 struct pid;
 struct signal_struct;
@@ -48,6 +49,7 @@ enum mach_port_kind {
 	MACH_PORT_CLOCK,
 	MACH_PORT_SEMAPHORE,
 	MACH_PORT_SESSION,	/* Of audit: only something to show */
+	MACH_PORT_MEMORY,	/* A memory object, which never changes */
 };
 
 /* A right outside of any space. It owns a reference on the port. */
@@ -96,6 +98,12 @@ struct mach_port {
 		struct {
 			struct list_head	object;	/* In the space, or all sessions */
 			union {
+				struct {
+					struct file	*file;
+					u64		offset;
+					u64		size;
+					u32		prot;	/* The most it gives */
+				} memory;
 				struct pid	*thread;
 				unsigned int	clock;
 				s32		session;
@@ -250,7 +258,7 @@ void mach_space_free(struct mach_space *space);
 struct mach_port *mach_object_create(struct mach_space *space, enum mach_port_kind kind);
 void mach_object_destroy(struct mach_port *port);
 struct mach_port *mach_session_port(s32 session);
-struct mach_port *mach_thread_port(struct mach_space *space);
+struct mach_port *mach_thread_port(struct mach_space *space, struct pid *pid);
 
 struct mach_entry *mach_entry_find(struct mach_space *space, u32 name);
 bool mach_right_can_take(const struct mach_entry *entry, unsigned int disposition);
@@ -294,13 +302,30 @@ void mach_message_queue(struct mach_message *msg);	/* Lock held */
 /* service.c: consumes the request */
 void mach_service(struct mach_space *space, struct mach_message *request);
 
+/* main.c: hold off exec in @task, if the current process can control it */
+bool mach_control_begin(struct task_struct *task);
+void mach_control_end(struct task_struct *task);
+
+/* memory.c */
+int mach_memory_create(u64 *size, u64 offset, u32 permission, struct mach_right *parent,
+		       struct mach_right *result);
+/* @task can be another process. Without @memory, this gives zeroes. */
+int mach_memory_map(struct mach_space *space, struct mach_port *task, struct mach_port *memory,
+		    u64 *address, u64 size, u64 mask, u32 flags, u64 offset, bool copy,
+		    u32 prot, u32 max_prot, u32 inherit);
+
 /* vm.c: on the current process */
+int mach_vm_error(long err);
+bool mach_page_range(u64 address, u64 size, unsigned long *start, unsigned long *len);
+int mach_vm_purgable(u64 address, u32 control, u32 *state);
 int mach_vm_allocate(u64 *address, u64 size, u32 flags);
 int mach_vm_deallocate(u64 address, u64 size);
 int mach_vm_copy(u64 from, u64 size, u64 to);
 int mach_vm_inherit(u64 address, u64 size, u32 inherit);
 int mach_vm_protect(u64 address, u64 size, u32 prot);
-int mach_vm_map(u64 *address, u64 size, u64 mask, u32 flags, u32 prot, u32 inherit);
+/* Zeroes if @file is NULL */
+int mach_vm_map(u64 *address, u64 size, u64 mask, u32 flags, u32 prot, u32 inherit,
+		struct file *file, u64 offset, bool copy);
 
 /* timer.c */
 int __init mach_timer_init(void);
