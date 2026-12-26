@@ -1159,6 +1159,8 @@ static const struct darwin_sysent darwin_sysent[] = {
 	[204]	= LINUX("pp", munlock),
 	[220]	= HANDLER("ppppp", darwin_getattrlist),
 	[230]	= LINUX("pii", poll),
+	[266]	= HANDLER("pii", darwin_shm_open),
+	[267]	= HANDLER("p", darwin_shm_unlink),
 	[301]	= HANDLER("piiqi", darwin_psynch_mutexwait),
 	[302]	= HANDLER("piiqi", darwin_psynch_mutexdrop),
 	/* These two have more arguments, about a mutex, which are not used */

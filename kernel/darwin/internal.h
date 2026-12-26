@@ -158,6 +158,10 @@ static inline s64 darwin_netif_sysctl(struct darwin_call *call)
 }
 #endif
 
+/* shm.c */
+s64 darwin_shm_open(struct darwin_call *call);
+s64 darwin_shm_unlink(struct darwin_call *call);
+
 /* kqueue.c */
 s64 darwin_kqueue(struct darwin_call *call);
 s64 darwin_kevent(struct darwin_call *call);
