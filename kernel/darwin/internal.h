@@ -10,6 +10,7 @@
 
 #include <linux/build_bug.h>
 #include <linux/compiler.h>
+#include <linux/errno.h>
 #include <linux/hashtable.h>
 #include <linux/ktime.h>
 #include <linux/limits.h>
@@ -141,6 +142,22 @@ s64 darwin_setsockopt(struct darwin_call *call);
 s64 darwin_getsockopt(struct darwin_call *call);
 s64 darwin_sendfile(struct darwin_call *call);
 
+/* netif.c */
+#ifdef CONFIG_INET
+s64 darwin_netif_ioctl(struct darwin_call *call);
+s64 darwin_netif_sysctl(struct darwin_call *call);
+#else
+static inline s64 darwin_netif_ioctl(struct darwin_call *call)
+{
+	return -ENOIOCTLCMD;
+}
+
+static inline s64 darwin_netif_sysctl(struct darwin_call *call)
+{
+	return -ENOENT;
+}
+#endif
+
 /* kqueue.c */
 s64 darwin_kqueue(struct darwin_call *call);
 s64 darwin_kevent(struct darwin_call *call);
@@ -173,6 +190,7 @@ void darwin_arch_start_workq(struct task_struct *task, bool abi32);
 
 /* sysctl.c, ioctl.c and files.c */
 s64 darwin_sysctl(struct darwin_call *call);
+int darwin_sysctl_result(struct darwin_call *call, const void *data, size_t size);
 s64 darwin_ioctl(struct darwin_call *call);
 s64 darwin_getdirentries(struct darwin_call *call);
 s64 darwin_getdirentries64(struct darwin_call *call);
@@ -409,6 +427,13 @@ union darwin_stat_buf {
 	struct darwin_stat_ino64_i386	ino64_i386;
 	struct darwin_stat_ino64_x86_64	ino64_x86_64;
 };
+
+/* Numbers of ioctl(): they hold the size of the argument */
+#define D_IOC(dir, group, nr, size)	((dir) | (size) << 16 | (group) << 8 | (nr))
+#define D_IO(group, nr)			D_IOC(0x20000000U, group, nr, 0U)
+#define D_IOR(group, nr, size)		D_IOC(0x40000000U, group, nr, (u32)(size))
+#define D_IOW(group, nr, size)		D_IOC(0x80000000U, group, nr, (u32)(size))
+#define D_IOWR(group, nr, size)		D_IOC(0xc0000000U, group, nr, (u32)(size))
 
 /* Same layout for both ABIs */
 struct darwin_flock {

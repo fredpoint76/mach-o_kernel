@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * Darwin ioctl(): terminals and the calls that work on any descriptor.
+ * Darwin ioctl(): terminals and the calls that work on any descriptor. The ones
+ * about network interfaces are in netif.c.
  *
  * As on the BSDs, the number holds the size of the argument, so that it is not
  * the same for i386 and x86_64 when the structure is not.
@@ -21,11 +22,6 @@
 
 #include "../../drivers/tty/tty.h"
 #include "internal.h"
-
-#define D_IOC(dir, group, nr, size)	((dir) | (size) << 16 | (group) << 8 | (nr))
-#define D_IO(group, nr)			D_IOC(0x20000000U, group, nr, 0U)
-#define D_IOR(group, nr, size)		D_IOC(0x40000000U, group, nr, (u32)(size))
-#define D_IOW(group, nr, size)		D_IOC(0x80000000U, group, nr, (u32)(size))
 
 /* What does not depend on the ABI. The arguments have the same layout. */
 static const struct {
@@ -218,6 +214,13 @@ s64 darwin_ioctl(struct darwin_call *call)
 	for (int nr = D_TIOCSETA; nr <= D_TIOCSETAF; nr++)
 		if (cmd == D_IOW('t', nr, termios_size))
 			return termios_ioctl(call, nr);
+
+	if ((cmd >> 8 & 0xff) == 'i') {
+		s64 ret = darwin_netif_ioctl(call);
+
+		if (ret != -ENOIOCTLCMD)
+			return ret;
+	}
 
 	/* A descriptor that is not open comes before an unknown number */
 	CLASS(fd_raw, f)(call->args[0]);

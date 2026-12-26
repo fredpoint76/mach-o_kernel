@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0
 obj-y += syscalls.o convert.o files.o ioctl.o sysctl.o kqueue.o psynch.o threads.o
 obj-$(CONFIG_NET) += socket.o
+obj-$(CONFIG_INET) += netif.o
 obj-$(CONFIG_DARWIN_SYSCALLS_KUNIT_TEST) += convert_test.o
 obj-$(CONFIG_DARWIN_MACH) += mach/

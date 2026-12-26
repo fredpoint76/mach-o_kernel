@@ -44,6 +44,7 @@
 #define D_CTL_SYSCTL	0
 #define D_CTL_KERN	1
 #define D_CTL_VM		2
+#define D_CTL_NET	4
 #define D_CTL_HW		6
 
 #define SYSCTL_NAME2OID	3
@@ -353,7 +354,7 @@ static size_t get_struct(u32 id, bool abi32, union sysctl_buf *buf)
 }
 
 /* The caller has given a size and wants the real one */
-static int put_result(struct darwin_call *call, const void *data, size_t size)
+int darwin_sysctl_result(struct darwin_call *call, const void *data, size_t size)
 {
 	void __user *uold = (void __user *)(unsigned long)call->args[2];
 	void __user *ulen = (void __user *)(unsigned long)call->args[3];
@@ -420,7 +421,7 @@ static int name_to_id(struct darwin_call *call)
 			continue;
 		id[0] = sysctls[i].id >> 16;
 		id[1] = sysctls[i].id & 0xffff;
-		return put_result(call, id, sizeof(id));
+		return darwin_sysctl_result(call, id, sizeof(id));
 	}
 	pr_debug_ratelimited("%s[%d]: Darwin sysctl %s is missing\n",
 			     current->comm, task_pid_nr(current), name);
@@ -457,6 +458,8 @@ s64 darwin_sysctl(struct darwin_call *call)
 
 	if (name[0] == D_CTL_SYSCTL && name[1] == SYSCTL_NAME2OID)
 		return name_to_id(call);
+	if (name[0] == D_CTL_NET)
+		return darwin_netif_sysctl(call);
 
 	for (int i = 0; i < ARRAY_SIZE(sysctls); i++) {
 		if (name[0] == sysctls[i].id >> 16 &&
@@ -499,7 +502,7 @@ s64 darwin_sysctl(struct darwin_call *call)
 
 	/* A caller that only sets the value gives no place for the old one */
 	if (call->args[2] || call->args[3]) {
-		ret = put_result(call, &buf, size);
+		ret = darwin_sysctl_result(call, &buf, size);
 		if (ret)
 			return ret;
 	}
