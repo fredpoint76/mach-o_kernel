@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 /* Darwin calls about directories, mounted file systems and file times. */
+#include <linux/capability.h>
+#include <linux/cred.h>
 #include <linux/dcache.h>
 #include <linux/err.h>
 #include <linux/fcntl.h>
@@ -17,6 +19,7 @@
 #include <linux/string.h>
 #include <linux/time.h>
 #include <linux/uaccess.h>
+#include <linux/uidgid.h>
 
 #include <asm/darwin.h>
 
@@ -538,4 +541,87 @@ s64 darwin_futimes(struct darwin_call *call)
 		return do_utimes(call->args[0], NULL, NULL, 0);
 	ret = get_times(call, times);
 	return ret ?: do_utimes(call->args[0], NULL, times, 0);
+}
+
+/* unlink(path) */
+s64 darwin_unlink(struct darwin_call *call)
+{
+	int nr = call->abi32 ? DARWIN_NR32(unlink) : DARWIN_NR64(unlink);
+	s64 ret = darwin_linux_syscall(call->abi32, nr, call->args);
+
+	/* This is what POSIX wants for a directory */
+	return ret == -EISDIR ? -EPERM : ret;
+}
+
+/*
+ * delete(path): unlink() for Carbon, which does not remove a file in use.
+ *
+ * Linux knows if a file is open for writing or runs, not if it is only read.
+ */
+s64 darwin_delete(struct darwin_call *call)
+{
+	struct inode *inode;
+	struct path path;
+	bool busy;
+	int ret;
+
+	ret = user_path_at(AT_FDCWD, user_ptr(call->args[0]), 0, &path);
+	if (ret)
+		return ret;
+	inode = d_inode(path.dentry);
+	busy = S_ISREG(inode->i_mode) && atomic_read(&inode->i_writecount);
+	path_put(&path);
+	return busy ? -EBUSY : darwin_unlink(call);
+}
+
+/* The command of quotactl() is in the high bits, above the kind of quota */
+#define QUOTA_KIND(cmd)		((cmd) & 0xff)
+#define QUOTA_KINDS		2
+#define DARWIN_Q_QUOTAON	0x0100
+#define DARWIN_Q_QUOTAOFF	0x0200
+#define DARWIN_Q_GETQUOTA	0x0300
+#define DARWIN_Q_SETQUOTA	0x0400
+#define DARWIN_Q_SETUSE		0x0500
+#define DARWIN_Q_SYNC		0x0600
+#define DARWIN_Q_QUOTASTAT	0x0700
+
+/*
+ * quotactl(path, cmd, uid, arg)
+ *
+ * The answers of an HFS+ volume without quotas. Those of Linux are not shown.
+ */
+s64 darwin_quotactl(struct darwin_call *call)
+{
+	int cmd = (int)call->args[1] >> 8;
+	uid_t uid = call->args[2], euid = from_kuid(current_user_ns(), current_euid());
+	struct path path;
+	int ret;
+
+	ret = user_path_at(AT_FDCWD, user_ptr(call->args[0]), LOOKUP_FOLLOW, &path);
+	if (ret)
+		return ret;
+	path_put(&path);
+
+	/* Users can only ask about themselves */
+	if (cmd != DARWIN_Q_SYNC && cmd != DARWIN_Q_QUOTASTAT &&
+	    !(cmd == DARWIN_Q_GETQUOTA && (uid == (uid_t)-1 || uid == euid)) &&
+	    !capable(CAP_SYS_ADMIN))
+		return -EPERM;
+	if (QUOTA_KIND(call->args[1]) >= QUOTA_KINDS)
+		return -EINVAL;
+
+	switch (cmd) {
+	case DARWIN_Q_SYNC:
+		return 0;
+	case DARWIN_Q_QUOTASTAT:
+		return put_user(0, (int __user *)user_ptr(call->args[3]));
+	case DARWIN_Q_QUOTAON:
+	case DARWIN_Q_QUOTAOFF:
+	case DARWIN_Q_SETQUOTA:
+	case DARWIN_Q_SETUSE:
+		return -EOPNOTSUPP;
+	default:
+		/* DARWIN_Q_GETQUOTA too: quotas are off */
+		return -EINVAL;
+	}
 }
