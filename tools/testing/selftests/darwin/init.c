@@ -121,8 +121,11 @@ int main(int argc, char **argv)
 	mknod("/dev/ptmx", S_IFCHR | 0666, makedev(5, 2));
 	mknod("/dev/tty", S_IFCHR | 0666, makedev(5, 0));
 	fd = open("/darwin_test.ko", O_RDONLY);
-	if (fd >= 0 && syscall(SYS_finit_module, fd, "", 0))
-		perror("darwin_test.ko");
+	if (fd < 0 || syscall(SYS_finit_module, fd, "", 0)) {
+		printf("not ok darwin_test.ko: %s%s\n", strerror(errno),
+		       errno == EBUSY ? ", something else has the Mach traps" : "");
+		goto out;
+	}
 
 	loopback_up();
 	run("/abi32");
@@ -139,6 +142,7 @@ int main(int argc, char **argv)
 		snprintf(path, sizeof(path), "/macho/%s", entry->d_name);
 		run(path);
 	}
+out:
 	printf("tests done\n");
 	fflush(stdout);
 	reboot(RB_POWER_OFF);
