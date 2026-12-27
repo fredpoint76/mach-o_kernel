@@ -96,6 +96,12 @@ static void el0_svc_common(struct pt_regs *regs, int scno, int sc_nr,
 	}
 
 	if (has_syscall_work(flags)) {
+		/* Darwin has the number in another register, or none in x8 */
+		if (flags & _TIF_DARWIN_ABI) {
+			scno = regs->regs[16];
+			regs->syscallno = scno;
+		}
+
 		/*
 		 * The de-facto standard way to skip a system call using ptrace
 		 * is to set the system call to -1 (NO_SYSCALL) and set x0 to a

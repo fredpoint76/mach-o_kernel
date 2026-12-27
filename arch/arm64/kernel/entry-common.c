@@ -19,6 +19,7 @@
 
 #include <asm/cpufeature.h>
 #include <asm/daifflags.h>
+#include <asm/darwin.h>
 #include <asm/esr.h>
 #include <asm/exception.h>
 #include <asm/fpsimd.h>
@@ -148,6 +149,7 @@ static __always_inline void arm64_syscall_exit_to_user_mode(struct pt_regs *regs
 	local_daif_mask();
 	sme_exit_to_user_mode();
 	mte_check_tfsr_exit();
+	darwin_exit_to_user_mode();
 	exit_to_user_mode();
 }
 
@@ -163,6 +165,7 @@ static __always_inline void arm64_exit_to_user_mode(struct pt_regs *regs)
 	local_daif_mask();
 	sme_exit_to_user_mode();
 	mte_check_tfsr_exit();
+	darwin_exit_to_user_mode();
 	exit_to_user_mode();
 }
 

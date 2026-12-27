@@ -7,6 +7,7 @@
  * Copyright (C) 2012 ARM Ltd.
  */
 #include <linux/compat.h>
+#include <linux/darwin.h>
 #include <linux/efi.h>
 #include <linux/elf.h>
 #include <linux/export.h>
@@ -264,6 +265,13 @@ static void tls_thread_flush(void)
 		 * hardware state, so that we don't corrupt the hardware state
 		 * with a stale shadow state during context switch.
 		 */
+		barrier();
+		write_sysreg(0, tpidrro_el0);
+	}
+
+	/* The previous program was for Darwin, whatever the new one is */
+	if (darwin_abi_enabled()) {
+		current->thread.uw.tp2_value = 0;
 		barrier();
 		write_sysreg(0, tpidrro_el0);
 	}

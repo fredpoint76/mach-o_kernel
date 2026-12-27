@@ -9,6 +9,7 @@
  */
 
 #include <linux/audit.h>
+#include <linux/darwin.h>
 #include <linux/compat.h>
 #include <linux/kernel.h>
 #include <linux/sched/signal.h>
@@ -2471,6 +2472,12 @@ int syscall_trace_enter(struct pt_regs *regs)
 		ret = report_syscall_entry(regs);
 		if (ret || (flags & _TIF_SYSCALL_EMU))
 			return NO_SYSCALL;
+	}
+
+	/* There is no filter, which would be for the numbers of Linux */
+	if (flags & _TIF_DARWIN_ABI) {
+		darwin_syscall_enter(regs);
+		return NO_SYSCALL;
 	}
 
 	/* Do the secure computing after ptrace; failures should be fast. */

@@ -2672,6 +2672,8 @@ endmenu # "CPU Power Management"
 
 source "drivers/acpi/Kconfig"
 
+source "kernel/darwin/Kconfig"
+
 source "arch/arm64/kvm/Kconfig"
 
 source "kernel/livepatch/Kconfig"
