@@ -3375,6 +3375,55 @@ static void test_initgroups(void)
 	do_exit(failures != pid);
 }
 
+static int io_policy(int scope)
+{
+	int param[3] = { scope, 0, -1 };
+
+	return SYS(322, 1L, P(param)) || trap_cf ? -1 : param[2];
+}
+
+static void set_io_policy(int scope, int policy)
+{
+	int param[3] = { scope, 0, policy };
+
+	OK("iopolicysys, set", 0, 322, 2L, P(param));
+	check("iopolicysys, get", io_policy(scope), policy);
+}
+
+static void test_io_policy(void)
+{
+	int param[3] = { 0, 0, 3 };
+	int pid;
+
+	check("process, at first", io_policy(0), 1);
+	check("thread, at first", io_policy(1), 1);
+	for (int i = 0; i < 4; i++) {
+		set_io_policy(0, i);
+		set_io_policy(1, 3 - i);
+		check("process, still", io_policy(0), i);
+	}
+	set_io_policy(1, 2);
+
+	pid = do_fork();
+	if (!pid)
+		do_exit(io_policy(0) << 4 | io_policy(1));
+	check("a child has that of the process", exit_status(pid), 0x31 << 8);
+
+	FAIL("iopolicysys, command", 22, 322, 0L, P(param));
+	FAIL("iopolicysys, bad address", 14, 322, 1L, 1L);
+	param[2] = 4;
+	FAIL("iopolicysys, policy", 22, 322, 2L, P(param));
+	param[2] = -1;
+	FAIL("iopolicysys, policy", 22, 322, 2L, P(param));
+	param[0] = 2;
+	FAIL("iopolicysys, scope", 22, 322, 1L, P(param));
+	param[0] = 0;
+	param[1] = 1;
+	FAIL("iopolicysys, type", 22, 322, 1L, P(param));
+	set_io_policy(0, 1);
+	set_io_policy(1, 1);
+}
+
 static void test_xattrs(void)
 {
 	static char big[65537];
@@ -3830,6 +3879,8 @@ static void run(const char *name, long (*fn)(long nr, ...))
 	section("attributes");
 	test_attributes();
 	test_xattrs();
+	section("I/O policy");
+	test_io_policy();
 	section("removal and quotas");
 	test_removal();
 	section("SIGPIPE");
