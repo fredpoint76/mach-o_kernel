@@ -2270,6 +2270,37 @@ static void wait_restarts(u32 count)
 		msleep(5);
 }
 
+#ifndef __i386__
+static volatile u32 signals;
+
+/* Where a signal handler starts. It returns to what the signal interrupted. */
+static void restart_signal(long handler, long style, long sig, long info, long context, long token)
+{
+	signals++;
+	thread_trap(UNIX_NR(184), context, style, token);
+}
+
+/* A handler can be entered in a range, which has to start over when it is left */
+static void test_restart_signal(void)
+{
+	struct { long handler, tramp; u32 mask; int flags; } act = {
+		1000, P(restart_signal), 0, 0x40,	/* SA_SIGINFO */
+	};
+	u32 mask = 1 << 29;
+	long pid = UNIX(20);
+
+	check("sigaction", UNIX(46, 30L, P(&act), 0L), 0);
+	/* The other thread is the only one that takes it */
+	check("sigmask", UNIX(329, 1L, P(&mask), 0L), 0);
+	for (u32 i = 1; i <= 10; i++) {
+		UNIX(37, pid, 30L, 1L);
+		wait_restarts(50 + i);
+	}
+	check("signals", signals, 10);
+	check("restarts after a signal", restarts, 60);
+}
+#endif
+
 /* What Objective-C does before it frees a cache */
 static void test_restartable(void)
 {
@@ -2317,6 +2348,9 @@ static void test_restartable(void)
 	check("restarts", bad, 0);
 	msleep(20);
 	check("no other restart", restarts, 50);
+#ifndef __i386__
+	test_restart_signal();
+#endif
 	do_exit(failures);
 }
 
