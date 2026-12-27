@@ -141,7 +141,7 @@ void darwin_thread_wait_stop(struct pid *thread);
  * 32-bit words, and then how many are set. Returns -EINVAL if it is too small or
  * for an unknown layout, and -ESRCH if the thread has ended.
  */
-#define DARWIN_THREAD_STATE_MAX	44
+#define DARWIN_THREAD_STATE_MAX	70
 int darwin_thread_state(struct pid *thread, u32 flavor, u32 *state, u32 *count);
 
 /*
@@ -201,15 +201,48 @@ void __darwin_exec(bool darwin);
 void __darwin_signal(struct task_struct *task, int sig);
 void darwin_login_free(struct signal_struct *sig);
 
+/*
+ * What says that a task is from a Darwin program: the entry code tests it with
+ * the other reasons to leave the fast path of system calls. A new task inherits
+ * it.
+ */
+#ifdef CONFIG_GENERIC_ENTRY
+static inline bool darwin_task_abi_enabled(struct task_struct *task)
+{
+	return test_task_syscall_work(task, DARWIN_ABI);
+}
+
+static inline void darwin_set_abi(bool enable)
+{
+	if (enable)
+		set_syscall_work(DARWIN_ABI);
+	else
+		clear_syscall_work(DARWIN_ABI);
+}
+#else
+static inline bool darwin_task_abi_enabled(struct task_struct *task)
+{
+	return test_tsk_thread_flag(task, TIF_DARWIN_ABI);
+}
+
+static inline void darwin_set_abi(bool enable)
+{
+	if (enable)
+		set_thread_flag(TIF_DARWIN_ABI);
+	else
+		clear_thread_flag(TIF_DARWIN_ABI);
+}
+#endif
+
 static inline bool darwin_abi_enabled(void)
 {
-	return test_syscall_work(DARWIN_ABI);
+	return darwin_task_abi_enabled(current);
 }
 
 /* In the parent, for a new process that has not run yet */
 static inline void darwin_fork(struct task_struct *child)
 {
-	if (test_task_syscall_work(child, DARWIN_ABI))
+	if (darwin_task_abi_enabled(child))
 		__darwin_fork(child);
 }
 
@@ -221,7 +254,7 @@ static inline void darwin_exec(bool darwin)
 	__darwin_exec(darwin);
 	/* If the new one is for Darwin too, exit still has to call us */
 	if (!darwin)
-		clear_syscall_work(DARWIN_ABI);
+		darwin_set_abi(false);
 }
 
 /* The last thread of the current process exits */
@@ -234,7 +267,7 @@ static inline void darwin_exit(void)
 /* @task is about to get a signal, or to ignore it. Its siglock is held. */
 static inline void darwin_signal(struct task_struct *task, int sig)
 {
-	if (test_task_syscall_work(task, DARWIN_ABI))
+	if (darwin_task_abi_enabled(task))
 		__darwin_signal(task, sig);
 }
 
