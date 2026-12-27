@@ -7,7 +7,8 @@
 #
 # BUILD_DIR is the O= directory of a kernel with DARWIN_SYSCALLS, IA32_EMULATION,
 # MODULES, TMPFS_XATTR, UNIX98_PTYS, PROC_FS, BLK_DEV_INITRD and a serial
-# console. The extra programs need BINFMT_MACHO; each one is run and its exit
+# console. DARWIN_MACH has to be off or a module: the test module takes its place.
+# The extra programs need BINFMT_MACHO; each one is run and its exit
 # status shown.
 # The CPU variable selects the QEMU model. With ARCH=arm64, CROSS_COMPILE is the
 # prefix of the tools, and what is about IA32_EMULATION does not matter.
@@ -20,6 +21,11 @@ shift
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 mkdir "$tmp/root" "$tmp/root/macho"
+
+if grep -qs '^CONFIG_DARWIN_MACH=y' "$build/.config"; then
+	echo "not ok: these tests need CONFIG_DARWIN_MACH=m, or not set" >&2
+	exit 1
+fi
 
 if [ "$ARCH" = arm64 ]; then
 	export ARCH CROSS_COMPILE="${CROSS_COMPILE-aarch64-linux-gnu-}"

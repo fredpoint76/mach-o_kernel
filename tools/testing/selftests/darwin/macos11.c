@@ -961,6 +961,276 @@ static void test_workloops(void)
 	check_upcall("thread runs");
 }
 
+/*
+ * The shared region: a small file in the format of the shared cache of dyld, with
+ * code, two parts with pointers, and what tells where they are.
+ */
+
+#define REGION		0x180000000UL
+#define MAX_SLIDE	0x10000000UL
+#define NO_POINTER	0xffff
+
+struct cache_map {
+	u64 address, size, offset, info_size, info;
+	int max_prot, prot;
+};
+
+struct cache_info {
+	u32 version, page_size, count, pad;
+	u64 base;
+	u16 first[8];
+};
+
+static const char *cache_path;
+
+static struct cache {
+	char text[0x8000];
+	u64 data[0x1000];		/* 8 pages of 4 KB, 2 of 16 KB */
+	u64 auth[0x800];
+	char link[0x100];
+	struct cache_info info[2];
+	char rest[0x4000 - 0x100 - 2 * sizeof(struct cache_info)];
+} cache __attribute__((aligned(16)));
+
+#define CACHE_AT(field)	(REGION + __builtin_offsetof(struct cache, field))
+#define PLAIN(value, next)	((value) | (u64)(next) << 51)
+#define SIGNED(value, next)	((value) | 0x5a5aUL << 32 | (u64)(next) << 51 | 1UL << 63)
+
+static const struct cache_map cache_maps[4] = {
+	{ CACHE_AT(text), 0x8000, 0, 0, 0, 5, 5 },
+	{ CACHE_AT(data), 0x8000, 0x8000, sizeof(struct cache_info), CACHE_AT(info[0]),
+	  0x63, 0x63 },
+	/* Without NOAUTH, and read only from the start */
+	{ CACHE_AT(auth), 0x4000, 0x10000, sizeof(struct cache_info), CACHE_AT(info[1]),
+	  0x23, 0x21 },
+	{ CACHE_AT(link), 0x4000, 0x14000, 0, 0, 1, 1 },
+};
+
+static void make_cache(void)
+{
+	*(u64 *)cache.text = 0x3176646c7964;	/* "dyldv1" */
+	/* The first page has a chain with a tag in the top byte, the last one is broken */
+	cache.data[1] = 5;
+	cache.data[2] = PLAIN(REGION + 0x40, 3);
+	cache.data[5] = PLAIN(REGION + 0x50 + (0x80UL << 43), 506);
+	cache.data[511] = PLAIN(REGION + 0x60, 0);
+	cache.data[512] = PLAIN(1, 1);
+	cache.data[1024] = PLAIN(REGION, 0);
+	cache.data[7 * 512 + 511] = PLAIN(REGION, 1);
+	cache.info[0] = (struct cache_info){
+		3, 4096, 8, 0, REGION, { 16, NO_POINTER, 0, NO_POINTER, NO_POINTER, NO_POINTER,
+				     NO_POINTER, 511 * 8 },
+	};
+	cache.auth[0] = SIGNED(0x1234, 1);
+	cache.auth[1] = PLAIN(REGION + 0x70, 0);
+	cache.info[1] = (struct cache_info){
+		3, 4096, 4, 0, REGION, { 0, NO_POINTER, NO_POINTER, NO_POINTER },
+	};
+}
+
+static u64 region_start(void)
+{
+	u64 start = 0;
+
+	SYS(294, P(&start));
+	return trap_cf ? 0 : start;
+}
+
+/* The error, or 0 */
+static long map_cache_as(const struct cache_map *maps, u32 max_slide, long files)
+{
+	struct { int fd; u32 nr, slide; } file;
+	long ret;
+
+	file.fd = SYS(5, P(cache_path), 0L, 0L);
+	check("open", trap_cf, 0);
+	file.nr = 4;
+	file.slide = max_slide;
+	ret = SYS(536, files, P(&file), 4L, P(maps));
+	if (!trap_cf)
+		ret = 0;
+	SYS(6, CARG(file.fd));
+	return ret;
+}
+
+static long map_cache(u32 max_slide)
+{
+	return map_cache_as(cache_maps, max_slide, 1);
+}
+
+static void check_cache(u64 start)
+{
+	const struct cache *c = (const void *)start;
+	u64 slide = start - REGION;
+
+	check("code", *(u64 *)c->text, *(u64 *)cache.text);
+	check("not a pointer", c->data[1], 5);
+	check("pointer", c->data[2], start + 0x40);
+	check("pointer with a tag", c->data[5], (0x80UL << 56) + start + 0x50);
+	check("last pointer", c->data[511], start + 0x60);
+	check("page without pointers", c->data[512], cache.data[512]);
+	check("third page", c->data[1024], REGION + slide);
+	check("signed pointer", c->auth[0], start + 0x1234);
+	check("next one", c->auth[1], start + 0x70);
+	check("the rest", *(u32 *)c->info, 3);
+}
+
+static void test_region_errors(void)
+{
+	struct cache_map maps[4];
+	u64 start;
+
+	OK("no files", 0, 536, 0L, 0L, 4L, 0L);
+	OK("no mappings", 0, 536, 1L, 0L, 0L, 0L);
+	FAIL("bad address", 14, 536, 1L, 8L, 4L, 8L);
+	check("two files", map_cache_as(cache_maps, 0, 2), 5);
+
+	__builtin_memcpy(maps, cache_maps, sizeof(maps));
+	maps[3].address = 0x100000000;
+	check("before the region", map_cache_as(maps, 0, 1), 14);
+	maps[3].address = REGION + 0x100000000;
+	check("after the region", map_cache_as(maps, 0, 1), 14);
+	maps[3].address = CACHE_AT(link) + 0x1000;
+	maps[1].info += 0x1000;
+	maps[2].info += 0x1000;
+	check("not aligned", map_cache_as(maps, 0, 1), 22);
+	__builtin_memcpy(maps, cache_maps, sizeof(maps));
+	maps[1].info = REGION + 0x40000;
+	check("no slide info", map_cache_as(maps, 0, 1), 14);
+	maps[1].info = CACHE_AT(text);
+	check("not slide info", map_cache_as(maps, 0, 1), 22);
+	maps[1].info = CACHE_AT(info[0]);
+	maps[1].info_size -= 2;
+	check("short slide info", map_cache_as(maps, 0, 1), 22);
+	maps[1].info_size = 1UL << 40;
+	check("huge slide info", map_cache_as(maps, 0, 1), 22);
+	/* Nothing stays from the ones that failed */
+	FAIL("nothing is mapped", 12, 294, P(&start));
+	check("map it again", map_cache(0), 0);
+	check("no slide", region_start(), REGION);
+}
+
+/* Processes that come and go, while the last user of the pages may be another one */
+static void test_region_races(void)
+{
+	int pids[4];
+
+	for (int i = 0; i < 4; i++) {
+		pids[i] = do_fork();
+		if (pids[i])
+			continue;
+		for (int n = 0; n < 50; n++) {
+			u64 start = map_cache(MAX_SLIDE) ? 0 : region_start();
+
+			if (!start || ((struct cache *)start)->data[2] != start + 0x40)
+				do_exit(1);
+			for (int j = 0; j < 4; j++)
+				SYS(73, start - REGION + cache_maps[j].address, cache_maps[j].size);
+			if (region_start())
+				do_exit(2);
+		}
+		do_exit(0);
+	}
+	for (int i = 0; i < 4; i++)
+		check("map and unmap", wait_child(pids[i]), 0);
+}
+
+static void test_region(const char *path)
+{
+	struct { u64 start, blob, size; } sigs = { 0, 0x14000, 0x100 };
+	volatile u64 *shared;
+	u64 start = 0, *data;
+	int pid, other;
+	long fd;
+
+	cache_path = path;
+	make_cache();
+	fd = SYS(5, P(cache_path), 0x602L, 0600L);
+	OK("write", sizeof(cache), 4, fd, P(&cache), (long)sizeof(cache));
+	OK("F_ADDFILESIGS_RETURN", 0, 92, fd, 97L, P(&sigs));
+	check("what is signed", sigs.start, 0x14000);
+	OK("F_CHECK_LV", 0, 92, fd, 98L, P(&sigs));
+	FAIL("bad descriptor", 9, 92, 99L, 98L, P(&sigs));
+	OK("close", 0, 6, fd);
+	shared = (u64 *)SYS(197, 0L, 0x4000L, 3L, 0x1001L, -1L, 0L);
+	check("mmap", trap_cf, 0);
+
+	FAIL("shared_region_check_np", 12, 294, P(&start));
+	pid = do_fork();
+	if (!pid) {
+		test_region_errors();
+		do_exit(failures != 0);
+	}
+	check("errors", wait_child(pid), 0);
+
+	/* Another process has it, which does not use it yet */
+	other = do_fork();
+	if (!other) {
+		int before = failures;
+
+		shared[0] = map_cache(MAX_SLIDE) ? 1 : region_start();
+		while (!shared[1])
+			msleep(1);
+		check_cache(region_start());
+		do_exit(failures != before);
+	}
+	while (!shared[0])
+		msleep(1);
+
+	pid = do_fork();
+	if (!pid) {
+		int before = failures;
+
+		check("shared_region_map_and_slide_2_np", map_cache(MAX_SLIDE), 0);
+		start = region_start();
+		check("same slide", start, shared[0]);
+		check("slide", start >= REGION && start < REGION + MAX_SLIDE, 1);
+		check("aligned", start & 0x3fff, 0);
+		check_cache(start);
+		check("only once", map_cache(MAX_SLIDE), 12);
+		check("still there", region_start(), start);
+		data = ((struct cache *)start)->data;
+		data[2] = 7;
+		/* As dyld does for the constant data */
+		OK("mprotect", 0, 74, start + 0x10000, 0x4000L, 3L);
+		data[0x1000] = 8;
+		OK("mprotect", 0, 74, start + 0x10000, 0x4000L, 1L);
+
+		pid = do_fork();
+		if (!pid) {
+			check("after fork", region_start(), start);
+			check("own data", data[2], 7);
+			data[2] = 9;
+			/* The chain goes out of the page */
+			check("broken page", data[6 * 512], 0);
+			do_exit(0);
+		}
+		check("ended by SIGBUS", wait_child(pid) & 0x7f, 10);
+		check("data of the parent", data[2] + data[0x1000], 15);
+		do_exit(failures != before);
+	}
+	check("shared region", wait_child(pid), 0);
+
+	/* One without a slide does not get the same pages */
+	pid = do_fork();
+	if (!pid) {
+		int before = failures;
+
+		check("map without a slide", map_cache(0), 0);
+		check("start", region_start(), REGION);
+		check_cache(REGION);
+		do_exit(failures != before);
+	}
+	check("no slide", wait_child(pid), 0);
+
+	shared[1] = 1;
+	check("other process", wait_child(other), 0);
+	test_region_races();
+	FAIL("not for this process", 12, 294, P(&start));
+	OK("munmap", 0, 73, P(shared), 0x4000L);
+	OK("unlink", 0, 10, P(cache_path));
+}
+
 static void test_macos11(void)
 {
 	int pid;
@@ -970,6 +1240,9 @@ static void test_macos11(void)
 	test_guards();
 	test_macos11_calls();
 	test_kevent_qos();
+	section("shared region");
+	test_region("/tmp/cache");
+	test_region("/ram/cache");
 	section("threads of macOS 11");
 	test_ulock_shared();
 	/* This process has registered in the other way */

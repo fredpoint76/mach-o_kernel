@@ -28,6 +28,52 @@
 			     (const u64 [DARWIN_MAX_ARGS]) { __VA_ARGS__ })
 
 /*
+ * Commands of fcntl()
+ */
+
+#define DARWIN_F_BARRIERFSYNC		85
+#define DARWIN_F_ADDFILESIGS_RETURN	97
+#define DARWIN_F_CHECK_LV		98
+#define DARWIN_F_SPECULATIVE_READ	101
+#define DARWIN_F_GETPATH_NOFIRMLINK	102
+
+struct darwin_signatures {
+	s64	file_start;		/* then, the end of what is signed */
+	u64	blob_start;		/* offset in the file */
+	u64	blob_size;
+};
+
+s64 darwin_macos11_fcntl(struct darwin_call *call)
+{
+	struct darwin_signatures __user *usigs = u64_to_user_ptr(call->args[2]);
+	int fd = call->args[0];
+	u64 end;
+	s64 ret;
+
+	switch ((int)call->args[1]) {
+	case DARWIN_F_BARRIERFSYNC:
+		return LINUX_CALL(fsync, fd);
+	case DARWIN_F_GETPATH_NOFIRMLINK:
+		return darwin_get_path(fd, call->args[2]);
+	case DARWIN_F_ADDFILESIGS_RETURN:
+	case DARWIN_F_CHECK_LV:
+	case DARWIN_F_SPECULATIVE_READ:
+		/* No signature is checked, and any library can be loaded */
+		ret = LINUX_CALL(fcntl, fd, F_GETFD);
+		if (ret < 0)
+			return ret;
+		break;
+	default:
+		return -EINVAL;
+	}
+	/* The signature is after what it signs: dyld checks that this is all of it */
+	if (call->args[1] == DARWIN_F_ADDFILESIGS_RETURN &&
+	    (get_user(end, &usigs->blob_start) || put_user(end, &usigs->file_start)))
+		return -EFAULT;
+	return 0;
+}
+
+/*
  * Files next to a directory
  */
 
@@ -446,6 +492,7 @@ static const struct darwin_sysent sysent[] = {
 	[180]	= HANDLER("", darwin_kdebug_trace),
 	[216]	= HANDLER("piiii", darwin_open_dprotected),
 	[274]	= HANDLER("pppppp", darwin_sysctlbyname),
+	[294]	= HANDLER("p", darwin_shared_region_check),
 	[369]	= HANDLER("ipipiip", darwin_kevent64),
 	[374]	= HANDLER("ipipippi", darwin_kevent_qos),
 	[375]	= HANDLER("qpipippi", darwin_kevent_id),
@@ -485,6 +532,7 @@ static const struct darwin_sysent sysent[] = {
 	[520]	= HANDLER("iiqpipq", darwin_terminate_with_payload),
 	[521]	= HANDLER("iqpipq", darwin_abort_with_payload),
 	[529]	= HANDLER("iqpipq", darwin_os_fault_with_payload),
+	[536]	= HANDLER("ipip", darwin_shared_region_map),
 	[540]	= LINUX("ipiq", preadv),
 	[541]	= LINUX("ipiq", pwritev),
 	[542]	= LINUX("ipiq", preadv),

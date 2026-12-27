@@ -67,6 +67,10 @@ struct darwin_sysent {
 const struct darwin_sysent *darwin_sysent_lookup(unsigned int nr);
 /* macos11.c: the ones that Mac OS X 10.7 does not have, or not in the same way */
 const struct darwin_sysent *darwin_macos11_lookup(unsigned int nr);
+s64 darwin_macos11_fcntl(struct darwin_call *call);
+/* region.c: also only for macOS 11 */
+s64 darwin_shared_region_check(struct darwin_call *call);
+s64 darwin_shared_region_map(struct darwin_call *call);
 long darwin_mach_trap(unsigned int nr, struct pt_regs *regs);
 int darwin_mach_semwait(u32 wait, u32 signal, const ktime_t *timeout);
 void darwin_mach_thread_exit(u32 port, u32 sem);
