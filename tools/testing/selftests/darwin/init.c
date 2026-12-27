@@ -16,6 +16,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/sysmacros.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -109,6 +110,11 @@ int main(int argc, char **argv)
 	mkdir("/dir", 0755);
 	mkdir("/dir/sub", 0755);
 	mount("proc", "/proc", "proc", 0, NULL);
+	mkdir("/dev", 0755);
+	mkdir("/dev/pts", 0755);
+	mount("devpts", "/dev/pts", "devpts", 0, "mode=620,ptmxmode=666");
+	mknod("/dev/ptmx", S_IFCHR | 0666, makedev(5, 2));
+	mknod("/dev/tty", S_IFCHR | 0666, makedev(5, 0));
 	fd = open("/darwin_test.ko", O_RDONLY);
 	if (fd >= 0 && syscall(SYS_finit_module, fd, "", 0))
 		perror("darwin_test.ko");

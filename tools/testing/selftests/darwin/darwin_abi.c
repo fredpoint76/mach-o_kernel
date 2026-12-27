@@ -3375,6 +3375,82 @@ static void test_initgroups(void)
 	do_exit(failures != pid);
 }
 
+/* openpty(), login_tty() and forkpty() of Libc */
+static void test_pty(void)
+{
+	static unsigned long tio[18];
+	unsigned short win[4] = { 30, 100 }, got[4] = {};
+	struct { void *base; unsigned long len; } iov;
+	char name[128], buf[16] = {};
+	long master, slave;
+	int pid, group = 0;
+
+	master = SYS(5, P("/dev/ptmx"), 0x20002L, 0L);
+	check("open /dev/ptmx", trap_cf, 0);
+	OK("TIOCPTYGRANT", 0, 54, master, 0x20007454L);
+	OK("TIOCPTYGNAME", 0, 54, master, 0x40807453L, P(name));
+	name[9] = 0;
+	check("name", same(name, "/dev/pts/"), 1);
+	FAIL("TIOCPTYGNAME, bad address", 14, 54, master, 0x40807453L, 1L);
+	OK("TIOCPTYGNAME", 0, 54, master, 0x40807453L, P(name));
+	SYS(5, P(name), 0x20002L, 0L);
+	check("open the slave, locked", trap_cf, 1);
+	OK("TIOCPTYUNLK", 0, 54, master, 0x20007452L);
+	slave = SYS(5, P(name), 0x20002L, 0L);
+	check("open the slave", trap_cf, 0);
+	FAIL("TIOCPTYGRANT, slave", 25, 54, slave, 0x20007454L);
+	FAIL("TIOCPTYUNLK, slave", 25, 54, slave, 0x20007452L);
+	FAIL("TIOCPTYGNAME, slave", 25, 54, slave, 0x40807453L, P(name));
+	FAIL("TIOCPTYGRANT, bad file", 9, 54, 99L, 0x20007454L);
+
+	OK("TIOCGETA", 0, 54, slave, (long)TIOCGETA, P(tio));
+	tio[3] &= ~8UL;	/* ECHO */
+	OK("TIOCSETAF", 0, 54, slave, (long)(u32)(TIOCSETAW + 1), P(tio));
+	OK("TIOCGETA, master", 0, 54, master, (long)TIOCGETA, P(tio));
+	check("no echo", tio[3] & 8, 0);
+	OK("TIOCSWINSZ", 0, 54, slave, (long)(u32)0x80087467, P(win));
+	OK("TIOCGWINSZ, master", 0, 54, master, 0x40087468L, P(got));
+	check("columns", got[1], 100);
+
+	pid = do_fork();
+	if (!pid) {
+		int before = failures;
+		long tty;
+
+		SYS(6, master);
+		FAIL("TIOCSCTTY, not a leader", 1, 54, slave, 0x20007461L);
+		pid = SYS(147);
+		OK("TIOCSCTTY", 0, 54, slave, 0x20007461L);
+		OK("TIOCGPGRP", 0, 54, slave, 0x40047477L, P(&group));
+		check("group", group, pid);
+		tty = SYS(5, P("/dev/tty"), 2L, 0L);
+		check("open /dev/tty", trap_cf, 0);
+		FAIL("TIOCNOTTY, leader", 22, 54, tty, 0x20007471L);
+		pid = do_fork();
+		if (!pid) {
+			OK("TIOCNOTTY", 0, 54, tty, 0x20007471L);
+			FAIL("open /dev/tty, none", 6, 5, P("/dev/tty"), 2L, 0L);
+			do_exit(failures != before);
+		}
+		check("the child of a leader", exit_status(pid), 0);
+		OK("read", 3, 3, slave, P(buf), 16L);
+		check("line", buf[0] == 'a' && buf[1] == 'b' && buf[2] == '\n', 1);
+		OK("write", 3, 4, slave, P("hi\n"), 3L);
+		do_exit(failures != before);
+	}
+	SYS(6, slave);
+	OK("write to the master", 3, 4, master, P("ab\n"), 3L);
+	OK("read the master", 4, 3, master, P(buf), 16L);
+	check("output", buf[0] == 'h' && buf[1] == 'i' && buf[2] == '\r' && buf[3] == '\n', 1);
+	check("the session", exit_status(pid), 0);
+	OK("read the master, slave closed", 0, 3, master, P(buf), 16L);
+	OK("again", 0, 396, master, P(buf), 16L);
+	iov.base = buf;
+	iov.len = sizeof(buf);
+	OK("readv the master", 0, 120, master, P(&iov), 1L);
+	SYS(6, master);
+}
+
 static int io_policy(int scope)
 {
 	int param[3] = { scope, 0, -1 };
@@ -3879,6 +3955,8 @@ static void run(const char *name, long (*fn)(long nr, ...))
 	section("attributes");
 	test_attributes();
 	test_xattrs();
+	section("pseudo-terminals");
+	test_pty();
 	section("I/O policy");
 	test_io_policy();
 	section("removal and quotas");

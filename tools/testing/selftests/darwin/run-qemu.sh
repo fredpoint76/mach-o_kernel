@@ -6,8 +6,9 @@
 # usage: run-qemu.sh BUILD_DIR [MACH-O PROGRAM...]
 #
 # BUILD_DIR is the O= directory of a kernel with DARWIN_SYSCALLS, IA32_EMULATION,
-# MODULES, TMPFS_XATTR, PROC_FS, BLK_DEV_INITRD and a serial console. The extra
-# programs need BINFMT_MACHO; each one is run and its exit status shown.
+# MODULES, TMPFS_XATTR, UNIX98_PTYS, PROC_FS, BLK_DEV_INITRD and a serial
+# console. The extra programs need BINFMT_MACHO; each one is run and its exit
+# status shown.
 # The CPU variable selects the QEMU model.
 set -e
 
