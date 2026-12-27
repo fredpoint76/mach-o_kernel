@@ -106,6 +106,8 @@ int main(int argc, char **argv)
 	mkdir("/proc", 0755);
 	/* For a file system with holes */
 	mkdir("/tmp", 0755);
+	/* Only the second one is visible */
+	mount("tmpfs", "/tmp", "tmpfs", 0, NULL);
 	mount("tmpfs", "/tmp", "tmpfs", 0, NULL);
 	mkdir("/dir", 0755);
 	mkdir("/dir/sub", 0755);

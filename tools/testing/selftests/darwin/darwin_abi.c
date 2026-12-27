@@ -3382,8 +3382,8 @@ static void test_pty(void)
 	unsigned short win[4] = { 30, 100 }, got[4] = {};
 	struct { void *base; unsigned long len; } iov;
 	char name[128], buf[16] = {};
-	long master, slave;
-	int pid, group = 0;
+	long master, slave, r;
+	int pid, group = 0, len = 0;
 
 	master = SYS(5, P("/dev/ptmx"), 0x20002L, 0L);
 	check("open /dev/ptmx", trap_cf, 0);
@@ -3440,7 +3440,14 @@ static void test_pty(void)
 	}
 	SYS(6, slave);
 	OK("write to the master", 3, 4, master, P("ab\n"), 3L);
-	OK("read the master", 4, 3, master, P(buf), 16L);
+	/* The end of the line can come later */
+	while (len < 4) {
+		r = SYS(3, master, P(buf + len), 16L - len);
+		if (trap_cf || r <= 0)
+			break;
+		len += r;
+	}
+	check("read the master", len, 4);
 	check("output", buf[0] == 'h' && buf[1] == 'i' && buf[2] == '\r' && buf[3] == '\n', 1);
 	check("the session", exit_status(pid), 0);
 	OK("read the master, slave closed", 0, 3, master, P(buf), 16L);
