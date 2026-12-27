@@ -296,6 +296,13 @@ struct mig_ndr_record {
 #define TASK_VM_INFO_REV4_COUNT		86	/* Before the limit is reached */
 #define TASK_VM_INFO_REV5_COUNT		87	/* Pages that were decompressed */
 
+/* host_request_notification() */
+#define HOST_NOTIFY_TYPE_MAX		1
+
+/* task_restartable_ranges_register() */
+#define TASK_RESTARTABLE_MAX		64
+#define TASK_RESTARTABLE_OFFSET_MAX	4096
+
 /* host_statistics() */
 #define HOST_LOAD_INFO			1
 #define HOST_LOAD_INFO_COUNT		6
@@ -323,6 +330,8 @@ struct mig_ndr_record {
 #define MAP_MEM_NAMED_CREATE		0x00020000	/* New memory */
 #define MAP_MEM_PURGABLE		0x00040000
 #define MAP_MEM_NAMED_REUSE		0x00080000	/* Give the parent, if it is the same */
+#define MAP_MEM_VM_COPY			0x00200000	/* What is there now */
+#define MAP_MEM_VM_SHARE		0x00400000	/* Share it, whatever it is */
 /* vm_region(): flavor, size in words, how memory is shared */
 #define VM_REGION_BASIC_INFO_64		9
 #define VM_REGION_BASIC_INFO_COUNT_64	9

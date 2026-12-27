@@ -15,6 +15,7 @@
 #include <linux/mm.h>
 #include <linux/param.h>
 #include <linux/slab.h>
+#include <linux/sort.h>
 #include <linux/string.h>
 #include <linux/timekeeping.h>
 #include <linux/topology.h>
@@ -89,6 +90,36 @@ static int set_info(struct call *call, u32 count, int ret)
 }
 
 /* Host and clock */
+
+/* This is for the port that only the superuser has, which there is none of */
+static int host_get_host_port(struct call *call)
+{
+	return KERN_INVALID_ARGUMENT;
+}
+
+/*
+ * kind of notification. Linux does not tell when the time is set, so the message
+ * never comes: what waits for a date is only late or early then.
+ */
+static int host_request_notification(struct call *call)
+{
+	if (!mach_right_valid(call->right))
+		return KERN_INVALID_CAPABILITY;
+	if (call->args[0] > HOST_NOTIFY_TYPE_MAX)
+		return KERN_INVALID_ARGUMENT;
+	if (call->right->type != MACH_MSG_TYPE_MOVE_SEND_ONCE)
+		return MIG_BAD_ARGUMENTS;
+	if (call->right->port->kind != MACH_PORT_QUEUE)
+		return KERN_FAILURE;
+	mach_lock();
+	if (mach_right_valid(&call->space->calendar[call->args[0]])) {
+		mach_unlock();
+		return KERN_FAILURE;
+	}
+	swap(call->space->calendar[call->args[0]], *call->right);
+	mach_unlock();
+	return KERN_SUCCESS;
+}
 
 static int host_info(struct call *call)
 {
@@ -409,6 +440,21 @@ static int port_set_mscount(struct call *call)
 	return ret;
 }
 
+/* name, how to take the right */
+static int port_extract_right(struct call *call)
+{
+	u32 type = call->args[1];
+	int ret;
+
+	if (type < MACH_MSG_TYPE_MOVE_RECEIVE || type > MACH_MSG_TYPE_MAKE_SEND_ONCE)
+		return KERN_INVALID_VALUE;
+	mach_lock();
+	ret = mach_right_copy_in(call->space, call->args[0], type, &call->result);
+	mach_unlock();
+	call->reply = REPLY_RIGHT;
+	return ret;
+}
+
 static int port_insert_right(struct call *call)
 {
 	int ret;
@@ -436,6 +482,48 @@ static int port_request_notification(struct call *call)
 }
 
 /* Task and thread */
+
+static int compare_ranges(const void *a, const void *b)
+{
+	const struct darwin_restart_range *one = a, *two = b;
+
+	if (one->start != two->start)
+		return one->start < two->start ? -1 : 1;
+	return (int)one->length - two->length;
+}
+
+/* The number of ranges, then each one: where, length and recovery, flags */
+static int restartable_ranges_register(struct call *call)
+{
+	struct darwin_restart_range *ranges __free(kfree) = NULL;
+	u32 count = call->args[0], i;
+	int ret;
+
+	if (count > TASK_RESTARTABLE_MAX || call->nr_args != 1 + count * 4)
+		return MIG_BAD_ARGUMENTS;
+	static_assert(sizeof(*ranges) == 16);
+	ranges = kmemdup(call->args + 1, count * sizeof(*ranges), GFP_KERNEL);
+	if (!ranges)
+		return KERN_RESOURCE_SHORTAGE;
+	sort(ranges, count, sizeof(*ranges), compare_ranges, NULL);
+	for (i = 0; i < count; i++) {
+		if (ranges[i].length > TASK_RESTARTABLE_OFFSET_MAX ||
+		    ranges[i].recovery > TASK_RESTARTABLE_OFFSET_MAX || ranges[i].flags ||
+		    ranges[i].start >= TASK_SIZE)
+			return KERN_INVALID_ARGUMENT;
+		if (i && ranges[i - 1].start + ranges[i - 1].length > ranges[i].start)
+			return KERN_INVALID_ARGUMENT;
+	}
+	ret = darwin_set_restart_ranges(ranges, count);
+	if (ret)
+		return ret == -EOPNOTSUPP ? KERN_NOT_SUPPORTED : KERN_RESOURCE_SHORTAGE;
+	return KERN_SUCCESS;
+}
+
+static int restartable_ranges_synchronize(struct call *call)
+{
+	return darwin_restart_threads() ? KERN_RESOURCE_SHORTAGE : KERN_SUCCESS;
+}
 
 /* Send rights that a task keeps for its children */
 static int ports_register(struct call *call)
@@ -1255,7 +1343,9 @@ static const struct service services[] = {
 	{ 205,	MACH_PORT_HOST,		NO_RIGHT,	0, .handler = host_get_io_master },
 	{ 206,	MACH_PORT_HOST,		NO_RIGHT,	1, .handler = host_get_clock_service },
 	{ 216,	MACH_PORT_HOST,		NO_RIGHT,	2, .handler = host_statistics },
+	{ 217,	MACH_PORT_HOST,		ONE_RIGHT,	1, .handler = host_request_notification },
 	{ HOST_STATISTICS_64, MACH_PORT_HOST, NO_RIGHT,	2, .handler = host_statistics },
+	{ 400,	MACH_PORT_HOST,		NO_RIGHT,	0, .handler = host_get_host_port },
 	{ 1000,	MACH_PORT_CLOCK,	NO_RIGHT,	0, .handler = clock_get_time },
 	{ 2802,	MACH_PORT_IO_ITERATOR,	NO_RIGHT,	0, .handler = io_iterator_next },
 	{ 2803,	MACH_PORT_IO_ITERATOR,	NO_RIGHT,	0, .handler = io_iterator_reset },
@@ -1295,6 +1385,7 @@ static const struct service services[] = {
 	{ 3212,	MACH_PORT_TASK,		NO_RIGHT,	2, .handler = set_move_member },
 	{ 3213,	MACH_PORT_TASK,		ONE_RIGHT,	3, .handler = port_request_notification },
 	{ 3214,	MACH_PORT_TASK,		ONE_RIGHT,	1, .handler = port_insert_right },
+	{ 3215,	MACH_PORT_TASK,		NO_RIGHT,	2, .handler = port_extract_right },
 	{ 3217,	MACH_PORT_TASK,		NO_RIGHT,	3, .handler = port_get_attributes },
 	{ 3218,	MACH_PORT_TASK,		NO_RIGHT,	3, 2, 10, port_set_attributes },
 	{ 3226,	MACH_PORT_TASK,		NO_RIGHT,	2, .handler = set_insert_member },
@@ -1351,6 +1442,10 @@ static const struct service services[] = {
 	{ 4816,	MACH_PORT_TASK,		NO_RIGHT,	4, .handler = vm_region64 },
 	{ 4817,	MACH_PORT_TASK,		ONE_RIGHT,	5, .handler = make_memory_entry64, .remote = true },
 	{ 4818,	MACH_PORT_TASK,		NO_RIGHT,	4, .handler = vm_purgable64 },
+	{ 8000,	MACH_PORT_TASK,		NO_RIGHT,	1, .variable = true,
+	  .handler = restartable_ranges_register },
+	{ 8001,	MACH_PORT_TASK,		NO_RIGHT,	0,
+	  .handler = restartable_ranges_synchronize },
 };
 
 #define NDR_WORDS	(sizeof(struct mig_ndr_record) / sizeof(u32))

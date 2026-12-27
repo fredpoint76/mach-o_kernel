@@ -173,6 +173,28 @@ void darwin_thread_wait_stop(struct pid *thread);
 int darwin_thread_state(struct pid *thread, u32 flavor, u32 *state, u32 *count);
 
 /*
+ * Code that a thread has to start over, at start + recovery, if it was inside when
+ * the program calls darwin_restart_threads(). It is not once it is at the end.
+ */
+struct darwin_restart_range {
+	u64	start;
+	u16	length;
+	u16	recovery;
+	u32	flags;		/* 0 */
+};
+
+/*
+ * Give the ranges of the current process, sorted and apart from each other. This
+ * can only be done once, before there are other threads: -EOPNOTSUPP otherwise.
+ */
+int darwin_set_restart_ranges(const struct darwin_restart_range *ranges, unsigned int count);
+/*
+ * After this, no other thread runs in one of the ranges with what it had read in
+ * memory before. Returns -ENOMEM if it could not be done.
+ */
+int darwin_restart_threads(void);
+
+/*
  * For a thread of the current process: the address of its data, which it gave to
  * the kernel, and where it has the address of its current dispatch queue.
  */

@@ -417,6 +417,7 @@ s64 darwin_sys_sigreturn(struct darwin_call *call)
 		ret = sigreturn32(regs, call->args[0], &mask);
 	if (ret)
 		return ret;
+	darwin_restart_range(regs);
 
 	darwin_to_linux_sigset(&set, mask);
 	set_current_blocked(&set);

@@ -2040,11 +2040,54 @@ void workq_entry(void);
 
 static volatile u32 event_port, event_name;
 
+/*
+ * Counts how many times the kernel has moved it out of the loop between the first
+ * two labels, to the third one.
+ */
+extern const char restart_start[], restart_end[], restart_recovery[];
+void restart_loop(volatile u32 *count);
+static volatile u32 restarts;
+
+asm(".globl restart_loop\n"
+    "restart_loop:\n"
+#ifdef __i386__
+    "	mov 4(%esp), %ecx\n"
+#endif
+    "restart_start:\n"
+    "	nop\n"
+    "1:	nop\n"
+#ifdef __aarch64__
+    "	b 1b\n"
+#else
+    "	jmp 1b\n"
+#endif
+    "restart_end:\n"
+    "	nop\n"
+    "restart_recovery:\n"
+#ifdef __i386__
+    "	incl (%ecx)\n"
+    "	jmp restart_start\n"
+#elif defined(__aarch64__)
+    "	ldr w1, [x0]\n"
+    "	add w1, w1, #1\n"
+    "	str w1, [x0]\n"
+    "	b restart_start\n"
+#else
+    "	incl (%rdi)\n"
+    "	jmp restart_start\n"
+#endif
+    );
+
 __attribute__((used))
 void thread_c(long self, long port, long func, long arg, long stack, long flags, long sp)
 {
 	static struct msg msg;
 
+	if (func == 2) {
+		/* Never returns: the process ends */
+		thread_trap(MACH_NR(36), arg);
+		restart_loop(&restarts);
+	}
 	event_name = port;
 	if (func) {
 		/* Let the first thread wait */
@@ -2214,6 +2257,67 @@ static void test_kevent(void)
 	RPC(task, 3205, a);
 	RPC(task, 3205, b);
 	RPC(task, 3205, done);
+}
+
+#define RANGE(start, length, recovery, flags) \
+	L64(P(start)), (u32)((length) | (recovery) << 16), flags
+#define RESTART_RANGE	RANGE(restart_start, restart_end - restart_start, \
+			      restart_recovery - restart_start, 0)
+
+static void wait_restarts(u32 count)
+{
+	for (u32 i = 0; i < 200 && restarts != count; i++)
+		msleep(5);
+}
+
+/* What Objective-C does before it frees a cache */
+static void test_restartable(void)
+{
+	const u32 far = restart_end - restart_start;
+	u32 wait, i, bad = 0;
+	int child;
+
+	check("synchronize, no ranges", rpc_port(task, 8001, 0, 0, 0, 0), 0);
+	check("ranges, other threads", RPC(task, 8000, 1, RESTART_RANGE), 46);
+	check("ranges, no such size", RPC(task, 8000, 2, RESTART_RANGE), -304);
+	child = do_fork();
+	if (child) {
+		check("restartable ranges", wait_for(child), 0);
+		return;
+	}
+
+	failures = 0;
+	start_task();
+	check("ranges, flags", RPC(task, 8000, 1, RANGE(restart_start, 4, 0, 1)), 4);
+	check("ranges, too long", RPC(task, 8000, 1, RANGE(restart_start, 4097, 0, 0)), 4);
+	check("ranges, recovery too far", RPC(task, 8000, 1, RANGE(restart_start, 4, 4097, 0)), 4);
+	check("ranges, one in another", RPC(task, 8000, 2, RESTART_RANGE,
+					    RANGE(restart_start + 1, far, 0, 0)), 4);
+	/* Not in order */
+	check("ranges", RPC(task, 8000, 3, RANGE(restart_recovery + 64, 4, 0, 0), RESTART_RANGE,
+			    RANGE(restart_start - 64, 4, 0, 0)), 0);
+	check("ranges, again", RPC(task, 8000, 1, RESTART_RANGE), 46);
+	check("synchronize, one thread", rpc_port(task, 8001, 0, 0, 0, 0), 0);
+
+	wait = new_semaphore(0);
+	UNIX(366, P(thread_entry), P(workq_entry), (long)PAGE, 0L, 0L, 0L);
+	check("thread to restart", UNIX(360, 2L, (long)wait, 0x10000L, 0L, 0L) != 0, 1);
+	msleep(50);
+	for (i = 0; i < 50; i++)
+		bad += rpc_port(task, 8001, 0, 0, 0, 0) != 0;
+	MACH(33, (long)wait);
+	msleep(50);
+	check("synchronize while it sleeps", bad, 0);
+	check("not in a range then", restarts, 0);
+	for (i = 1; i <= 50 && !bad; i++) {
+		bad = rpc_port(task, 8001, 0, 0, 0, 0);
+		wait_restarts(i);
+		bad |= restarts != i;
+	}
+	check("restarts", bad, 0);
+	msleep(20);
+	check("no other restart", restarts, 50);
+	do_exit(failures);
 }
 
 /* Audit sessions, which are given as ports */
@@ -3076,6 +3180,56 @@ static void test_random(void)
 	do_exit(0);
 }
 
+/* Requests that libdispatch, Libinfo and the log make */
+static void test_startup(void)
+{
+	u32 host = MACH(29), port = new_port(), right, copy, share, *p, *q;
+
+	check("extract send-once", RPC(task, 3215, port, MAKE_SEND_ONCE), 0);
+	right = RESULT_PORT;
+	check("extract send-once, type", port_type(right), TYPE(SEND_ONCE));
+	check("extract send-once, use", send_simple(right, MOVE_SEND_ONCE, 7, 0, 0), 0);
+	check("extract send-once, message", receive(port, RCV_TIMEOUT, sizeof(in), 0), 0);
+	check("extract send, none", RPC(task, 3215, port, COPY_SEND), 17);
+	check("extract send", RPC(task, 3215, port, MAKE_SEND), 0);
+	check("extract send, same name", RESULT_PORT, port);
+	check("extract send, type", port_type(port), TYPE(SEND) | TYPE(RECEIVE));
+	check("extract, no port", RPC(task, 3215, 0x7777, MAKE_SEND), 15);
+	check("extract, bad type", RPC(task, 3215, port, 15), 18);
+
+	check("host port of the host port", rpc_port(host, 400, 0, 0, 0, 0), 4);
+	check("calendar", RPC_RIGHT(host, 217, MAKE_SEND_ONCE, port, 1), 0);
+	check("calendar, unknown", RPC_RIGHT(host, 217, MAKE_SEND_ONCE, port, 2), 4);
+	check("calendar, no port", RPC_RIGHT(host, 217, MAKE_SEND_ONCE, 0, 1), 20);
+	/* The right that was refused */
+	check("calendar, not used", receive(port, RCV_TIMEOUT, sizeof(in), 0), 0);
+	check("calendar, not used, id", in.id, 71);
+	check("calendar, no message", receive(port, RCV_TIMEOUT, sizeof(in), 0), 0x10004003);
+	RPC(task, 3205, port);
+
+	RPC(task, VM_ALLOCATE, ADDR(0), ADDR(2 * PAGE), 1);
+	p = (u32 *)RESULT_ADDR;
+	p[0] = 1;
+	share = memory_entry(p, 2 * PAGE, 0x400001, 0, 0);
+	copy = memory_entry(p, 2 * PAGE, 0x200043, 0, 0);
+	p[0] = 2;
+	q = map_entry(task, share, 2 * PAGE, 0, 0, 1, 1, 0);
+	check("shared entry", q[0], 2);
+	RPC(task, VM_DEALLOCATE, ADDR(q), ADDR(2 * PAGE));
+	q = map_entry(task, copy, 2 * PAGE, 0, 0, 3, 3, 0);
+	check("copied entry", q[0], 1);
+	q[0] = 3;
+	check("copied entry, write", p[0], 2);
+	RPC(task, VM_DEALLOCATE, ADDR(q), ADDR(2 * PAGE));
+	RPC(task, 3205, copy);
+	/* A copy only needs what it is from to be readable */
+	RPC(task, VM_PROTECT, ADDR(p), ADDR(2 * PAGE), 0, 1);
+	copy = memory_entry(p, 2 * PAGE, 0x200043, 0, 0);
+	RPC(task, 3205, copy);
+	RPC(task, 3205, share);
+	RPC(task, VM_DEALLOCATE, ADDR(p), ADDR(2 * PAGE));
+}
+
 /* What the libraries of OS X 10.8 and later expect. Older programs do not see it. */
 #ifdef __i386__
 static void test_fast(void)
@@ -3466,6 +3620,7 @@ static void run(const char *name, long (*how)(long nr, ...))
 	test_semwait();
 	test_thread();
 	test_kevent();
+	test_restartable();
 	test_sessions();
 	test_task_for_pid();
 	test_shared_memory();
@@ -3475,6 +3630,7 @@ static void run(const char *name, long (*how)(long nr, ...))
 	test_fileports();
 	test_policies();
 	test_fast();
+	test_startup();
 	test_processes();
 	test_load();
 	test_random();
