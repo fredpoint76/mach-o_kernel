@@ -303,6 +303,8 @@ struct mig_ndr_record {
 #define HOST_BASIC_INFO_OLD_COUNT	5
 #define CPU_TYPE_I386			7
 #define CPU_SUBTYPE_X86_ARCH1		4
+#define CPU_TYPE_ARM64			0x0100000c
+#define CPU_SUBTYPE_ARM64_ALL		0
 #define CPU_THREADTYPE_NONE		0
 #define CPU_THREADTYPE_INTEL_HTT	1
 

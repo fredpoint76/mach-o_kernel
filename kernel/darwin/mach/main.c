@@ -8,7 +8,6 @@
  */
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
 
-#include <linux/compat.h>
 #include <linux/cred.h>
 #include <linux/darwin.h>
 #include <linux/file.h>
@@ -48,8 +47,6 @@ enum {
 	TRAP_MK_TIMER_ARM		= 93,
 	TRAP_MK_TIMER_CANCEL		= 94,
 };
-
-#define MAX_ARGS	8
 
 static const u8 trap_nr_args[] = {
 	[TRAP_MACH_MSG]				= 7,
@@ -286,35 +283,14 @@ static int thread_switch(u32 option, u32 ms)
 	return KERN_INVALID_ARGUMENT;
 }
 
-/* Those on the stack follow a return address */
-static bool fetch_args(struct pt_regs *regs, unsigned long *args, unsigned int count)
-{
-	const unsigned long in[] = { regs->di, regs->si, regs->dx, regs->r10, regs->r8, regs->r9 };
-	unsigned int i;
-	u32 args32[MAX_ARGS];
-
-	if (!mach_is_64bit()) {
-		if (copy_from_user(args32, compat_ptr((u32)regs->sp + 4), count * sizeof(u32)))
-			return false;
-		for (i = 0; i < count; i++)
-			args[i] = args32[i];
-		return true;
-	}
-	for (i = 0; i < min(count, ARRAY_SIZE(in)); i++)
-		args[i] = in[i];
-	return count <= ARRAY_SIZE(in) ||
-	       !copy_from_user(args + ARRAY_SIZE(in), (void __user *)regs->sp + 8,
-			       (count - ARRAY_SIZE(in)) * sizeof(*args));
-}
-
 static long mach_trap(unsigned int nr, struct pt_regs *regs)
 {
 	unsigned int nr_args = nr < ARRAY_SIZE(trap_nr_args) ? trap_nr_args[nr] : 0;
-	unsigned long args[MAX_ARGS] = {};
+	unsigned long args[MACH_TRAP_ARGS_MAX] = {};
 	struct mach_space *space;
 	u32 name, signal;
 
-	if (!fetch_args(regs, args, nr_args))
+	if (!mach_trap_args(regs, args, nr_args))
 		return KERN_INVALID_ARGUMENT;
 
 	/* It stays: only the last thread of the process can free it */

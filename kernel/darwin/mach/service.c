@@ -89,6 +89,7 @@ static int host_info(struct call *call)
 	static const u32 priorities[] = { 80, 80, 64, 31, 0, 0, 0, 79 };
 	unsigned int cpu, cores = 0, cpus = num_online_cpus(), i, max = call->args[1];
 	u64 memory = (u64)totalram_pages() << PAGE_SHIFT;
+	u32 type, subtype;
 
 	set_result(call, 0);
 	switch (call->args[0]) {
@@ -103,8 +104,9 @@ static int host_info(struct call *call)
 		set_result(call, cpus);
 		/* The field has 32 bits: XNU stops at 2 GB */
 		set_result(call, min_t(u64, memory, SZ_2G));
-		set_result(call, CPU_TYPE_I386);
-		set_result(call, CPU_SUBTYPE_X86_ARCH1);
+		mach_cpu_type(&type, &subtype);
+		set_result(call, type);
+		set_result(call, subtype);
 		if (max < 12)
 			break;
 		set_result(call, cpus > cores ? CPU_THREADTYPE_INTEL_HTT : CPU_THREADTYPE_NONE);

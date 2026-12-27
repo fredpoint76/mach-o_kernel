@@ -14,7 +14,9 @@
 #include <linux/wait.h>
 #include <linux/xarray.h>
 
+#ifdef CONFIG_X86
 #include <asm/syscall.h>
+#endif
 
 #include "abi.h"
 
@@ -22,6 +24,7 @@ struct darwin_stop;
 struct file;
 struct mach_timer;
 struct pid;
+struct pt_regs;
 struct signal_struct;
 
 /* Names in a space, and kernel objects a space owns: a limit on each */
@@ -35,8 +38,17 @@ struct signal_struct;
 /* Is the current process a 64-bit program, going by how it made the trap? */
 static inline bool mach_is_64bit(void)
 {
+#ifdef CONFIG_X86
 	return !in_ia32_syscall();
+#else
+	return true;
+#endif
 }
+
+/* arch-*.c */
+#define MACH_TRAP_ARGS_MAX	8
+bool mach_trap_args(struct pt_regs *regs, unsigned long *args, unsigned int count);
+void mach_cpu_type(u32 *type, u32 *subtype);
 
 #define MACH_WAIT_STATE		(TASK_INTERRUPTIBLE | TASK_FREEZABLE)
 

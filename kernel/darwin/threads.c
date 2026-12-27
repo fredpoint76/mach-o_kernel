@@ -28,7 +28,7 @@
 
 #include "internal.h"
 
-#define GUARD_SIZE		0x1000
+#define GUARD_SIZE		PAGE_SIZE
 #define PTHREAD_SIZE_MAX	0x10000
 /* Where Mac OS X puts the first stacks of i386 processes */
 #define STACK_HINT32		0xb0000000
