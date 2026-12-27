@@ -6,7 +6,7 @@ SECTIONS
 	.image : {
 		*(.macho)
 		*(.text* .rodata* .data* .bss* COMMON)
-		. = ALIGN(4096);
+		. = ALIGN(16384);
 	}
 	image_size = . - BASE;
 	/DISCARD/ : { *(*) }

@@ -20,6 +20,17 @@ asm(".section .macho, \"a\"\n"
     /* The state of the thread has only a program counter */
     "	.long 5, 80, 1, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, _start, 0, 0, 0, 0, 0\n"
     ".previous");
+#elif defined(__aarch64__)
+#define PATH "/exec64"
+asm(".section .macho, \"a\"\n"
+    "	.long 0xfeedfacf, 0x0100000c, 0, 2, 2, 72 + 288, 1, 0\n"
+    "	.long 0x19, 72, 0x45545f5f, 0x5458, 0, 0\n"
+    "	.quad " STR(BASE) ", image_size, 0, image_size\n"
+    "	.long 7, 7, 0, 0\n"
+    "	.long 5, 288, 6, 68\n"
+    "	.fill 32, 8, 0\n"
+    "	.quad _start, 0\n"
+    ".previous");
 #else
 #define PATH "/exec64"
 asm(".section .macho, \"a\"\n"
@@ -62,7 +73,7 @@ void start_c(void)
 #ifdef __i386__
 	trap = trap_int81;
 #else
-	trap = trap_syscall;
+	trap = UNIX_TRAP;
 #endif
 	start_task();
 	port = bootstrap();

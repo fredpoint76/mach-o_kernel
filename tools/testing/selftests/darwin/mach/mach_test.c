@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * Exercise the Mach traps as an i386 or x86_64 program for Mac OS X does.
+ * Exercise the Mach traps as an i386, x86_64 or arm64 program for Mac OS X does.
  *
  * No libc and no kernel headers: every number here is Darwin's.
  */
@@ -17,6 +17,16 @@ static long (*trap)(long nr, ...);
 /* A 64-bit value in a message */
 #define L64(x)		(u32)(x), (u32)((unsigned long long)(x) >> 32)
 #define GET64(p)	((p)[0] | (unsigned long long)(p)[1] << 32)
+
+#ifdef __aarch64__
+#define PAGE		16384
+#define CPU_TYPE	0x100000c
+#define relax()		asm volatile("yield")
+#else
+#define PAGE		4096
+#define CPU_TYPE	7
+#define relax()		asm volatile("pause")
+#endif
 
 /*
  * OOL is a descriptor of out-of-line memory, and ADDR an address or a size in
@@ -44,10 +54,17 @@ enum { VM_ALLOCATE = 3801, VM_DEALLOCATE, VM_PROTECT, VM_INHERIT, VM_COPY = 3808
 /* The other ways into the kernel have global variables */
 #define THREAD_TRAP	trap_int81
 #else
+#ifdef __aarch64__
+long trap_svc(long nr, ...);
+#define UNIX_TRAP	trap_svc
+#define MACH_NR(nr)	(-(nr))
+#define UNIX_NR(nr)	(nr)
+#else
 long trap_syscall(long nr, ...);
 #define UNIX_TRAP	trap_syscall
 #define MACH_NR(nr)	(0x1000000 + (nr))
 #define UNIX_NR(nr)	(0x2000000 + (nr))
+#endif
 #define OOL(address, size, flags) L64(P(address)), flags, size
 #define OOL_ADDRESS(p)	GET64(p)
 #define OOL_SIZE(p)	((p)[3])
@@ -122,6 +139,7 @@ static void check(const char *name, unsigned long got, unsigned long want)
 	put("\n");
 }
 
+#ifndef __aarch64__
 /* gcc needs it for initializers */
 void *memset(void *p, int c, __SIZE_TYPE__ n)
 {
@@ -131,6 +149,7 @@ void *memset(void *p, int c, __SIZE_TYPE__ n)
 		*d++ = c;
 	return p;
 }
+#endif
 
 static int do_fork(void)
 {
@@ -282,12 +301,20 @@ static void test_self(void)
 
 static void set_thread_data(unsigned long address)
 {
+#ifdef __aarch64__
+	register long x0 asm("x0") = address;
+	register long x3 asm("x3") = 2;
+	register long x16 asm("x16") = 0x80000000L;
+
+	asm volatile("svc #0x80" : "+r" (x0) : "r" (x3), "r" (x16) : "x1", "memory", "cc");
+#elif defined(__i386__)
 	long ax;
 
-#ifdef __i386__
 	asm volatile("push %1; push $0; int $0x82; add $8, %%esp"
 		     : "=a" (ax) : "r" (address), "0" (3) : "edx", "ecx", "memory", "cc");
 #else
+	long ax;
+
 	asm volatile("syscall"
 		     : "=a" (ax) : "D" (address), "0" (0x3000003L)
 		     : "rdx", "rcx", "r11", "memory", "cc");
@@ -301,7 +328,7 @@ static u64 result64(unsigned int i)
 
 static void test_thread_identifier(unsigned long queue)
 {
-	static u32 data[4];
+	static u32 data[4] __attribute__((aligned(8)));
 	u32 thread = MACH(27);
 
 	set_thread_data(P(data));
@@ -323,24 +350,30 @@ static void test_thread_identifier(unsigned long queue)
 }
 
 /* Times, sizes and counts of the process */
+#ifdef __aarch64__
+enum { TASK_BASIC = 18 };
+#else
+enum { TASK_BASIC = 5 };
+#endif
+
 static void test_task_info(void)
 {
 	u64 user, system;
 
-	check("task_info", RPC(task, 3405, 5, 10), 0);
+	check("task_info", RPC(task, 3405, TASK_BASIC, 10), 0);
 	check("task_info, count", RESULT(0), 10);
 	check("task_info, not suspended", RESULT(1), 0);
-	check("task_info, resident", result64(4) > 4096 && result64(4) <= result64(2), 1);
-	check("task_info, size", result64(2) % 4096, 0);
+	check("task_info, resident", result64(4) > PAGE && result64(4) <= result64(2), 1);
+	check("task_info, size", result64(2) % PAGE, 0);
 	check("task_info, policy", RESULT(10), 1);
 	check("task_info, 32 bits", RPC(task, 3405, 4, 8), 0);
 	check("task_info, 32 bits, count", RESULT(0), 8);
-	check("task_info, 32 bits, resident", RESULT(3) > 4096 && RESULT(3) <= RESULT(2), 1);
+	check("task_info, 32 bits, resident", RESULT(3) > PAGE && RESULT(3) <= RESULT(2), 1);
 	check("task_info, 32 bits, policy", RESULT(8), 1);
 	check("task_info, most", RPC(task, 3405, 6, 8), 0);
-	check("task_info, too short", RPC(task, 3405, 5, 9), 4);
+	check("task_info, too short", RPC(task, 3405, TASK_BASIC, 9), 4);
 	check("task_info, unknown", RPC(task, 3405, 99, 32), 4);
-	check("task_info of a thread", RPC(MACH(27), 3405, 5, 10), 4);
+	check("task_info of a thread", RPC(MACH(27), 3405, TASK_BASIC, 10), 4);
 	check("task_info, times", RPC(task, 3405, 1, 8), 0);
 	user = result64(1);
 	system = result64(3);
@@ -365,7 +398,7 @@ static void test_task_info_new(void)
 	check("task_info 20", RPC(task, 3405, 20, 12), 0);
 	check("task_info 20, count", RESULT(0), 12);
 	resident = result64(3);
-	check("task_info 20, resident", resident > 4096 && resident <= result64(1), 1);
+	check("task_info 20, resident", resident > PAGE && resident <= result64(1), 1);
 	check("task_info 20, most", result64(5) >= resident, 1);
 	check("task_info 20, times", RESULT(8) < 1000000 && RESULT(10) < 1000000, 1);
 	check("task_info 20, policy", RESULT(11), 1);
@@ -378,7 +411,7 @@ static void test_task_info_new(void)
 	check("task_info 22, sizes", bad, 0);
 	check("task_info 22", RPC(task, 3405, 22, 87), 0);
 	check("task_info 22, regions", RESULT(3) > 1 && RESULT(3) < 1000, 1);
-	check("task_info 22, page", RESULT(4), 4096);
+	check("task_info 22, page", RESULT(4), PAGE);
 	check("task_info 22, resident", result64(5), result64(13) + result64(17));
 	check("task_info 22, internal", result64(13) > 0, 1);
 	check("task_info 22, most", result64(7) >= result64(5), 1);
@@ -388,7 +421,12 @@ static void test_task_info_new(void)
 
 	check("task_info 28", RPC(task, 3405, 28, 1), 0);
 	check("task_info 28, 64 bits", RESULT(1), sizeof(long) == 8 ? 3 : 0);
+#ifdef __aarch64__
+	check("task_info 5, for 32 bits", RPC(task, 3405, 5, 10), 0);
+	check("task_info 5, count", RESULT(0), 8);
+#else
 	check("task_info 18, only on arm64", RPC(task, 3405, 18, 10), 4);
+#endif
 	check("task_info 17, not known", RPC(task, 3405, 17, 5), 4);
 
 	check("task_info 13", RPC(task, 3405, 13, 2), 0);
@@ -424,7 +462,7 @@ static void test_host_statistics(void)
 	check("memory, second layout, count", RESULT(0), 14);
 	check("memory, 64 bits in the old request", RPC(host, 216, 4, 24), 4);
 	check("host_info, memory", RPC(host, 200, 1, 12), 0);
-	check("memory, all of it", pages, (RESULT(11) | (u64)RESULT(12) << 32) / 4096);
+	check("memory, all of it", pages, (RESULT(11) | (u64)RESULT(12) << 32) / PAGE);
 
 	check("processors", RPC(host, 216, 3, 4), 0);
 	check("processors, count", RESULT(0), 4);
@@ -822,33 +860,33 @@ static void test_memory(void)
 {
 	unsigned long address, fixed;
 
-	check("vm_allocate", RPC(task, VM_ALLOCATE, ADDR(0), ADDR(10000), 1), 0);
+	check("vm_allocate", RPC(task, VM_ALLOCATE, ADDR(0), ADDR(3 * PAGE - 100), 1), 0);
 	address = RESULT_ADDR;
-	check("vm_allocate, zero", *(u32 *)(address + 8192), 0);
+	check("vm_allocate, zero", *(u32 *)(address + 2 * PAGE), 0);
 #ifdef __i386__
 	check("vm_allocate, from the bottom", address >> 28 && address < 0x40000000, 1);
 #endif
-	*(u32 *)(address + 8192) = 5;
-	check("vm_protect", RPC(task, VM_PROTECT, ADDR(address), ADDR(4096), 0, 1), 0);
+	*(u32 *)(address + 2 * PAGE) = 5;
+	check("vm_protect", RPC(task, VM_PROTECT, ADDR(address), ADDR(PAGE), 0, 1), 0);
 	check("vm_protect, read only", UNIX(116, (long)address, 0L), 14);
-	check("vm_protect, bad", RPC(task, VM_PROTECT, ADDR(address), ADDR(4096), 0, 0x40), 4);
-	check("vm_protect, maximum", RPC(task, VM_PROTECT, ADDR(address), ADDR(4096), 1, 7), 0);
-	check("vm_deallocate", RPC(task, VM_DEALLOCATE, ADDR(address), ADDR(4096)), 0);
-	check("vm_protect, not mapped", RPC(task, VM_PROTECT, ADDR(address), ADDR(4096), 0, 1), 1);
-	fixed = address + 4096;
-	check("vm_allocate, in use", RPC(task, VM_ALLOCATE, ADDR(fixed), ADDR(4096), 0), 3);
-	check("vm_allocate, fixed", RPC(task, VM_ALLOCATE, ADDR(address), ADDR(4096), 0), 0);
+	check("vm_protect, bad", RPC(task, VM_PROTECT, ADDR(address), ADDR(PAGE), 0, 0x40), 4);
+	check("vm_protect, maximum", RPC(task, VM_PROTECT, ADDR(address), ADDR(PAGE), 1, 7), 0);
+	check("vm_deallocate", RPC(task, VM_DEALLOCATE, ADDR(address), ADDR(PAGE)), 0);
+	check("vm_protect, not mapped", RPC(task, VM_PROTECT, ADDR(address), ADDR(PAGE), 0, 1), 1);
+	fixed = address + PAGE;
+	check("vm_allocate, in use", RPC(task, VM_ALLOCATE, ADDR(fixed), ADDR(PAGE), 0), 3);
+	check("vm_allocate, fixed", RPC(task, VM_ALLOCATE, ADDR(address), ADDR(PAGE), 0), 0);
 	check("vm_allocate, fixed address", RESULT_ADDR, address);
 	check("vm_allocate, overwrite",
-	      RPC(task, VM_ALLOCATE, ADDR(address), ADDR(12288), 0x4000), 0);
-	check("vm_allocate, overwritten", *(u32 *)(address + 8192), 0);
-	check("vm_deallocate, all", RPC(task, VM_DEALLOCATE, ADDR(address), ADDR(12288)), 0);
+	      RPC(task, VM_ALLOCATE, ADDR(address), ADDR(3 * PAGE), 0x4000), 0);
+	check("vm_allocate, overwritten", *(u32 *)(address + 2 * PAGE), 0);
+	check("vm_deallocate, all", RPC(task, VM_DEALLOCATE, ADDR(address), ADDR(3 * PAGE)), 0);
 	check("vm_allocate, nothing", RPC(task, VM_ALLOCATE, ADDR(0), ADDR(0), 1), 0);
-	check("vm_allocate, too much", RPC(task, VM_ALLOCATE, ADDR(0), ADDR(-8192UL), 1), 3);
-	check("vm_deallocate, overflow", RPC(task, VM_DEALLOCATE, ADDR(-4096UL), ADDR(0x2000)), 4);
+	check("vm_allocate, too much", RPC(task, VM_ALLOCATE, ADDR(0), ADDR(-2L * PAGE), 1), 3);
+	check("vm_deallocate, overflow", RPC(task, VM_DEALLOCATE, ADDR(-(long)PAGE), ADDR(2 * PAGE)), 4);
 
 	/* Aligned on 1 MB, shared with a child */
-	check("vm_map", RPC_RIGHT(task, VM_MAP, COPY_SEND, 0, ADDR(0), ADDR(4096), ADDR(0xfffff), 1,
+	check("vm_map", RPC_RIGHT(task, VM_MAP, COPY_SEND, 0, ADDR(0), ADDR(PAGE), ADDR(0xfffff), 1,
 				  ADDR(0), 0, 3, 7, 0), 0);
 	address = RESULT_ADDR;
 	check("vm_map, aligned", address & 0xfffff, 0);
@@ -858,9 +896,9 @@ static void test_memory(void)
 	}
 	wait_for(-1);
 	check("vm_map, shared", *(u32 *)address, 99);
-	check("vm_map, free", RPC(task, VM_DEALLOCATE, ADDR(address), ADDR(4096)), 0);
+	check("vm_map, free", RPC(task, VM_DEALLOCATE, ADDR(address), ADDR(PAGE)), 0);
 	check("vm_map, with an object",
-	      RPC_RIGHT(task, VM_MAP, COPY_SEND, task, ADDR(0), ADDR(4096), ADDR(0), 1,
+	      RPC_RIGHT(task, VM_MAP, COPY_SEND, task, ADDR(0), ADDR(PAGE), ADDR(0), 1,
 			ADDR(0), 0, 3, 7, 1), 29);
 }
 
@@ -889,7 +927,7 @@ static void test_read(void)
 	RPC(task, VM_DEALLOCATE, ADDR(copy), ADDR(8999));
 	check("vm_read, nothing", RPC(task, VM_READ, ADDR(data), ADDR(0)), 0);
 	check("vm_read, nothing, address", OOL_ADDRESS(&reply.body[1]), 0);
-	check("vm_read, not there", RPC(task, VM_READ, ADDR(4096), ADDR(8)), 1);
+	check("vm_read, not there", RPC(task, VM_READ, ADDR(PAGE), ADDR(8)), 1);
 	check("vm_read, too large", RPC(task, VM_READ, ADDR(data), ADDR(0x7f000000)), 6);
 
 	check("vm_msync", RPC(task, VM_MSYNC, ADDR(data), ADDR(sizeof(data)), 2), 0);
@@ -898,12 +936,12 @@ static void test_read(void)
 	check("vm_msync, hole, contiguous", RPC(task, VM_MSYNC, ADDR(FREE), ADDR(8192), 0x22), 1);
 	check("vm_msync, both", RPC(task, VM_MSYNC, ADDR(data), ADDR(8192), 3), 4);
 	/* A file, which memory that is shared has */
-	RPC(task, VM_ALLOCATE, ADDR(0), ADDR(8192), 1);
+	RPC(task, VM_ALLOCATE, ADDR(0), ADDR(2 * PAGE), 1);
 	copy = (u8 *)RESULT_ADDR;
-	RPC_RIGHT(task, ENTRY, COPY_SEND, 0, L64(8192), L64(P(copy)), 3);
+	RPC_RIGHT(task, ENTRY, COPY_SEND, 0, L64(2 * PAGE), L64(P(copy)), 3);
 	RPC(task, 3205, RESULT_PORT);
-	check("vm_msync, file", RPC(task, VM_MSYNC, ADDR(copy), ADDR(8192), 0x22), 0);
-	RPC(task, VM_DEALLOCATE, ADDR(copy), ADDR(8192));
+	check("vm_msync, file", RPC(task, VM_MSYNC, ADDR(copy), ADDR(2 * PAGE), 0x22), 0);
+	RPC(task, VM_DEALLOCATE, ADDR(copy), ADDR(2 * PAGE));
 }
 
 static void test_region(void)
@@ -912,22 +950,22 @@ static void test_region(void)
 	const u32 *info = &reply.body[7 + 2 * ADDR_WORDS];
 	const u32 *address = &reply.body[6], *size = address + ADDR_WORDS;
 
-	RPC(task, VM_ALLOCATE, ADDR(FREE), ADDR(0x3000), 0);
-	RPC(task, VM_PROTECT, ADDR(FREE + 0x2000), ADDR(0x1000), 0, 1);
+	RPC(task, VM_ALLOCATE, ADDR(FREE), ADDR(3 * PAGE), 0);
+	RPC(task, VM_PROTECT, ADDR(FREE + 2 * PAGE), ADDR(PAGE), 0, 1);
 	check("region", RPC(task, VM_REGION, ADDR(FREE + 0x1234), 9, 9), 0);
 	check("region, object", reply.body[1], 0);
 	check("region, address", GET_ADDR(address), FREE);
-	check("region, size", GET_ADDR(size), 0x2000);
+	check("region, size", GET_ADDR(size), 2 * PAGE);
 	check("region, count", info[-1], 9);
 	check("region, protection", info[0] == 3 && info[1] == 7, 1);
 	check("region, private", info[2] == 1 && !info[3], 1);
 	check("region, other", info[4] | info[5] | info[6] | info[7] | info[8], 0);
-	check("region, old name", RPC(task, VM_REGION, ADDR(FREE + 0x2000), 10, 10), 0);
-	check("region, next", GET_ADDR(address), FREE + 0x2000);
-	check("region, next, size", GET_ADDR(size), 0x1000);
+	check("region, old name", RPC(task, VM_REGION, ADDR(FREE + 2 * PAGE), 10, 10), 0);
+	check("region, next", GET_ADDR(address), FREE + 2 * PAGE);
+	check("region, next, size", GET_ADDR(size), PAGE);
 	check("region, next, protection", info[0], 1);
 	check("region, old name, count", info[-1], 9);
-	check("region, free before", RPC(task, VM_REGION, ADDR(FREE - 0x3000), 9, 9), 0);
+	check("region, free before", RPC(task, VM_REGION, ADDR(FREE - 3 * PAGE), 9, 9), 0);
 	check("region, after", GET_ADDR(address), FREE);
 	check("region, extended", RPC(task, VM_REGION, ADDR(FREE), 11, 8), 0);
 	check("region, extended, count", info[-1], 8);
@@ -936,18 +974,18 @@ static void test_region(void)
 	check("region, top, private", info[4], 2);
 	check("region, too short", RPC(task, VM_REGION, ADDR(FREE), 9, 8), 4);
 	check("region, unknown", RPC(task, VM_REGION, ADDR(FREE), 8, 10), 4);
-	check("region, nothing", RPC(task, VM_REGION, ADDR(-8192UL), 9, 9), 1);
+	check("region, nothing", RPC(task, VM_REGION, ADDR(-2L * PAGE), 9, 9), 1);
 #ifdef __i386__
 	check("vm_region", RPC(task, 3800, FREE, 10, 8), 0);
 	check("vm_region, count", info[-1], 8);
 	check("vm_region, protection", info[0], 3);
 #endif
-	RPC_RIGHT(task, ENTRY, COPY_SEND, 0, L64(0x1000), L64(FREE), 3);
+	RPC_RIGHT(task, ENTRY, COPY_SEND, 0, L64(PAGE), L64(FREE), 3);
 	RPC(task, 3205, RESULT_PORT);
 	check("region, shared", RPC(task, VM_REGION, ADDR(FREE), 9, 9), 0);
-	check("region, shared, size", GET_ADDR(size), 0x1000);
+	check("region, shared, size", GET_ADDR(size), PAGE);
 	check("region, shared, flags", info[2] == 0 && info[3], 1);
-	RPC(task, VM_DEALLOCATE, ADDR(FREE), ADDR(0x3000));
+	RPC(task, VM_DEALLOCATE, ADDR(FREE), ADDR(3 * PAGE));
 }
 
 static void test_copy(void)
@@ -983,12 +1021,12 @@ static void test_copy(void)
 	check("vm_copy, bad source", RPC(task, VM_COPY, ADDR(1), ADDR(4), ADDR(address)), 1);
 	check("vm_copy, bad destination", RPC(task, VM_COPY, ADDR(address), ADDR(4), ADDR(1)), 1);
 	check("vm_copy, overflow", RPC(task, VM_COPY, ADDR(address), ADDR(-1L), ADDR(address)), 1);
-	RPC(task, VM_PROTECT, ADDR(address), ADDR(4096), 0, 1);
+	RPC(task, VM_PROTECT, ADDR(address), ADDR(PAGE), 0, 1);
 	check("vm_copy, read only", RPC(task, VM_COPY, ADDR(address + size), ADDR(4),
 					ADDR(address)), 1);
-	check("vm_inherit", RPC(task, VM_INHERIT, ADDR(address), ADDR(4096), 1), 0);
-	check("vm_inherit, shared", RPC(task, VM_INHERIT, ADDR(address), ADDR(4096), 0), 46);
-	check("vm_inherit, bad", RPC(task, VM_INHERIT, ADDR(address), ADDR(4096), 3), 4);
+	check("vm_inherit", RPC(task, VM_INHERIT, ADDR(address), ADDR(PAGE), 1), 0);
+	check("vm_inherit, shared", RPC(task, VM_INHERIT, ADDR(address), ADDR(PAGE), 0), 46);
+	check("vm_inherit, bad", RPC(task, VM_INHERIT, ADDR(address), ADDR(PAGE), 3), 4);
 	RPC(task, VM_DEALLOCATE, ADDR(address), ADDR(2 * size));
 }
 
@@ -996,33 +1034,33 @@ static void test_memory64(void)
 {
 	unsigned long address;
 
-	check("mach_vm_allocate", RPC(task, 4800, L64(0), L64(8192), 1), 0);
+	check("mach_vm_allocate", RPC(task, 4800, L64(0), L64(2 * PAGE), 1), 0);
 	address = GET64(&reply.body[3]);
-	*(u32 *)(address + 4096) = 7;
-	check("mach_vm_protect", RPC(task, 4802, L64(address), L64(8192), 0, 1), 0);
-	check("mach_vm_protect, data", *(u32 *)(address + 4096), 7);
-	check("mach_vm_deallocate", RPC(task, 4801, L64(address), L64(8192)), 0);
-	check("mach_vm_allocate, fixed", RPC(task, 4800, L64(address), L64(4096), 0), 0);
-	check("mach_vm_deallocate", RPC(task, 4801, L64(address), L64(4096)), 0);
+	*(u32 *)(address + PAGE) = 7;
+	check("mach_vm_protect", RPC(task, 4802, L64(address), L64(2 * PAGE), 0, 1), 0);
+	check("mach_vm_protect, data", *(u32 *)(address + PAGE), 7);
+	check("mach_vm_deallocate", RPC(task, 4801, L64(address), L64(2 * PAGE)), 0);
+	check("mach_vm_allocate, fixed", RPC(task, 4800, L64(address), L64(PAGE), 0), 0);
+	check("mach_vm_deallocate", RPC(task, 4801, L64(address), L64(PAGE)), 0);
 	/* More than there is memory, as the garbage collector of Objective-C does */
 	check("mach_vm_allocate, large", RPC(task, 4800, L64(0), L64(LARGE), 1), 0);
 	address = GET64(&reply.body[3]);
-	*(u32 *)(address + LARGE - 4096) = 7;
+	*(u32 *)(address + LARGE - PAGE) = 7;
 	check("mach_vm_protect, large", RPC(task, 4802, L64(address), L64(LARGE), 0, 1), 0);
 	check("mach_vm_protect, large again", RPC(task, 4802, L64(address), L64(LARGE), 0, 3), 0);
 	check("mach_vm_deallocate, large", RPC(task, 4801, L64(address), L64(LARGE)), 0);
-	check("mach_vm_allocate, too high", RPC(task, 4800, L64(1ULL << 60), L64(4096), 0), 3);
-	check("mach_vm_allocate, overflow", RPC(task, 4800, L64(-1ULL), L64(4096), 0), 3);
-	check("mach_vm_deallocate, too high", RPC(task, 4801, L64(1ULL << 60), L64(4096)), 4);
-	check("mach_vm_map", RPC_RIGHT(task, 4811, COPY_SEND, 0, L64(0), L64(4096), L64(0xffff), 1,
+	check("mach_vm_allocate, too high", RPC(task, 4800, L64(1ULL << 60), L64(PAGE), 0), 3);
+	check("mach_vm_allocate, overflow", RPC(task, 4800, L64(-1ULL), L64(PAGE), 0), 3);
+	check("mach_vm_deallocate, too high", RPC(task, 4801, L64(1ULL << 60), L64(PAGE)), 4);
+	check("mach_vm_map", RPC_RIGHT(task, 4811, COPY_SEND, 0, L64(0), L64(PAGE), L64(0xffff), 1,
 				       L64(0), 0, 3, 7, 1), 0);
 	address = GET64(&reply.body[3]);
 	check("mach_vm_map, aligned", address & 0xffff, 0);
-	check("mach_vm_deallocate", RPC(task, 4801, L64(address), L64(4096)), 0);
-	check("mach_vm_map, no alignment", RPC_RIGHT(task, 4811, COPY_SEND, 0, L64(0), L64(4096),
+	check("mach_vm_deallocate", RPC(task, 4801, L64(address), L64(PAGE)), 0);
+	check("mach_vm_map, no alignment", RPC_RIGHT(task, 4811, COPY_SEND, 0, L64(0), L64(PAGE),
 						     L64(-1ULL), 1, L64(0), 0, 3, 7, 1), 3);
 #ifndef __i386__
-	check("vm_allocate with 32 bits", RPC(task, 3801, 0, 4096, 1), 4);
+	check("vm_allocate with 32 bits", RPC(task, 3801, 0, PAGE, 1), 4);
 #endif
 }
 
@@ -1034,14 +1072,14 @@ static void test_host(void)
 	check("host_info", RPC(host, 200, 1, 12), 0);
 	check("host_info count", RESULT(0), 12);
 	check("host_info cpus", RESULT(2), 2);
-	check("host_info cpu type", RESULT(4), 7);
+	check("host_info cpu type", RESULT(4), CPU_TYPE);
 	check("host_info, old", RPC(host, 200, 1, 5), 0);
 	check("host_info count, old", RESULT(0), 5);
 	check("host_info, too small", RPC(host, 200, 1, 3), 5);
 	check("host_info, priorities", RPC(host, 200, 5, 8), 0);
 	check("host_info, unknown", RPC(host, 200, 99, 8), 4);
 	check("host_page_size", rpc_port(host, 202, 0, 0, 0, 0), 0);
-	check("host_page_size result", RESULT(0), 4096);
+	check("host_page_size result", RESULT(0), PAGE);
 	check("host_get_clock_service", RPC(host, 206, 1), 0);
 	clock = RESULT_PORT;
 	check("clock_get_time", rpc_port(clock, 1000, 0, 0, 0, 0), 0);
@@ -1753,6 +1791,30 @@ static long trap_simple8(long nr, long a, long b, long c, long d, long e, long f
 		     : "rcx", "r11", "memory", "cc");
 	return ret;
 }
+#endif
+
+#ifdef __aarch64__
+static long trap_simple8(long nr, long a, long b, long c, long d, long e, long f, long g, long h)
+{
+	register long x0 asm("x0") = a;
+	register long x1 asm("x1") = b;
+	register long x2 asm("x2") = c;
+	register long x3 asm("x3") = d;
+	register long x4 asm("x4") = e;
+	register long x5 asm("x5") = f;
+	register long x6 asm("x6") = g;
+	register long x7 asm("x7") = h;
+	register long x16 asm("x16") = nr;
+
+	asm volatile("svc #0x80"
+		     : "+r" (x0), "+r" (x1)
+		     : "r" (x2), "r" (x3), "r" (x4), "r" (x5), "r" (x6), "r" (x7), "r" (x16)
+		     : "memory", "cc");
+	return x0;
+}
+#endif
+
+#ifndef __i386__
 #define trap_simple(...) trap_simple_(__VA_ARGS__, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L)
 #define trap_simple_(nr, a, b, c, d, e, f, g, h, ...) trap_simple8(nr, a, b, c, d, e, f, g, h)
 #endif
@@ -1807,7 +1869,7 @@ __attribute__((used)) static void thread_main(void)
 	static struct msg msg;
 
 	while (!thread_go)
-		asm volatile("pause");
+		relax();
 	thread_self = THREAD_TRAP(MACH_NR(27));
 	for (;;) {
 		THREAD_TRAP(MACH_NR(36), (long)thread_go);
@@ -1834,6 +1896,17 @@ static void linux_thread(void)
 		     "1:"
 		     : : "a" (120), "b" (0x10f00), "c" (thread_stack + ARRAY_SIZE(thread_stack))
 		     : "memory", "cc");
+#elif defined(__aarch64__)
+	register long x0 asm("x0") = 0x10f00;
+	register void *x1 asm("x1") = thread_stack + ARRAY_SIZE(thread_stack);
+	register long x8 asm("x8") = 220;
+
+	asm volatile("svc #0\n\t"
+		     "cbnz x0, 1f\n\t"
+		     "bl enable_darwin\n\t"
+		     "bl thread_main\n"
+		     "1:"
+		     : "+r" (x0) : "r" (x1), "r" (x8) : "x30", "memory", "cc");
 #else
 	long ret;
 
@@ -1975,7 +2048,7 @@ void thread_c(long self, long port, long func, long arg, long stack, long flags,
 		thread_trap(MACH_NR(31), P(&msg), (long)SEND_MSG, 28L, 0L, 0L, 0L, 0L);
 	}
 	/* Free the stack, give up the port, signal the semaphore */
-	thread_trap(UNIX_NR(361), self - stack - 0x1000, stack + 0x2000, port, arg);
+	thread_trap(UNIX_NR(361), self - stack - PAGE, stack + 2 * PAGE, port, arg);
 }
 
 /* An item is a semaphore */
@@ -2025,7 +2098,7 @@ static void test_kevent(void)
 
 	/* Threads, that can only be registered once */
 	test_thread_identifier(0);
-	UNIX(366, P(thread_entry), P(workq_entry), 0x1000L, 0L, 0L, 0x48L);
+	UNIX(366, P(thread_entry), P(workq_entry), (long)PAGE, 0L, 0L, 0x48L);
 	test_thread_identifier(0x48);
 	event_port = a;
 	check("thread", UNIX(360, 1L, (long)done, 0x10000L, 0L, 0L) != 0, 1);
@@ -2036,11 +2109,16 @@ static void test_kevent(void)
 	check("port of the thread", port_type(event_name), 0);
 	check("pthread_kill, ended", UNIX(328, (long)event_name, 0L), 3);
 
+#ifdef __aarch64__
+	/* There are no work queues yet */
+	check("work queues", UNIX(367, 0L), 45);
+#else
 	UNIX(367, 0L);
 	event_name = 0;
 	check("item", UNIX(368, 1L, (long)done, 0L, 0L), 0);
 	check("item runs", MACH(36, (long)done), 0);
 	check("port of the item", port_type(event_name), TYPE(SEND));
+#endif
 
 	check("destroy the set", RPC(task, 3205, set), 0);
 	check("destroyed set", UNIX(363, kq, 0L, 0L, P(&got), 1L, 0L), 1);
@@ -2191,7 +2269,7 @@ static void test_share_while_writing(void)
 		thread_wait = 2;
 		MACH(33, (long)thread_go);
 		while (!*(volatile u32 *)p)
-			asm volatile("pause");
+			relax();
 		entry = memory_entry(p, size, 3, 0, 0);
 		MACH(61, 0L, 2L, 5L);
 		counter = 0;
@@ -2202,10 +2280,13 @@ static void test_share_while_writing(void)
 	}
 }
 
+/* STATE_ANY has a header that says which one follows */
 #ifdef __i386__
-enum { STATE = 1, STATE_COUNT = 16, STATE_SP = 7, STATE_IP = 10 };
+enum { STATE = 1, STATE_COUNT = 16, STATE_SP = 7, STATE_ANY = 7, ANY_COUNT = 44 };
+#elif defined(__aarch64__)
+enum { STATE = 6, STATE_COUNT = 68, STATE_SP = 62, STATE_ANY = 1, ANY_COUNT = 70 };
 #else
-enum { STATE = 4, STATE_COUNT = 42, STATE_SP = 14, STATE_IP = 32 };
+enum { STATE = 4, STATE_COUNT = 42, STATE_SP = 14, STATE_ANY = 7, ANY_COUNT = 44 };
 #endif
 
 static int on_thread_stack(u32 *state)
@@ -2240,7 +2321,7 @@ static void test_suspend(void)
 	thread_result = -1;
 	MACH(33, (long)thread_go);
 	while (!*(volatile u32 *)&memory)
-		asm volatile("pause");
+		relax();
 	for (i = 0; i < 200; i++) {
 		if (RPC(thread_self, 3605))
 			bad++;
@@ -2288,13 +2369,13 @@ static void test_suspend(void)
 	check("identifier of a thread, another", result64(1) && result64(1) != UNIX(372), 1);
 	check("state of a thread that runs", RPC(thread_self, 3603, STATE, STATE_COUNT), 0);
 	check("state, stack", on_thread_stack(&RESULT(1)), 1);
-	check("state, any kind", RPC(thread_self, 3603, 7, 144), 0);
-	check("state, count", RESULT(0), 44);
+	check("state, any kind", RPC(thread_self, 3603, STATE_ANY, 144), 0);
+	check("state, count", RESULT(0), ANY_COUNT);
 	check("state, kind", RESULT(1), STATE);
 	check("state, count of the kind", RESULT(2), STATE_COUNT);
 	check("state, stack", on_thread_stack(&RESULT(3)), 1);
 	check("state, too short", RPC(thread_self, 3603, STATE, STATE_COUNT - 1), 4);
-	check("state, wrong kind", RPC(thread_self, 3603, 5 - STATE, 144), 4);
+	check("state, wrong kind", RPC(thread_self, 3603, STATE + 10, 144), 4);
 	check("state of a task", RPC(task, 3603, STATE, 144), 4);
 	check("state of the current thread", RPC(MACH(27), 3603, STATE, 144), 0);
 	check("not on the other stack", on_thread_stack(&RESULT(1)), 0);
@@ -2348,52 +2429,52 @@ static void test_remap(u32 child, int down, int up)
 {
 	u32 *p, *q, *r, *theirs = 0, byte = 0;
 
-	RPC(task, VM_ALLOCATE, ADDR(0), ADDR(0x4000), 1);
+	RPC(task, VM_ALLOCATE, ADDR(0), ADDR(4 * PAGE), 1);
 	p = (u32 *)RESULT_ADDR;
 	p[1] = 1;
-	check("remap", remap(task, 0, 4096, 1, task, p, 0), 0);
+	check("remap", remap(task, 0, PAGE, 1, task, p, 0), 0);
 	q = (u32 *)RESULT_ADDR;
 	check("remap, protections", REMAP_PROT, 0x73);
 	q[2] = 2;
 	p[3] = 3;
 	check("remap, shared", q[1] == 1 && p[2] == 2 && q[3] == 3, 1);
-	check("remap, copy", remap(task, 0, 0x4000, 1, task, p, 1), 0);
+	check("remap, copy", remap(task, 0, 4 * PAGE, 1, task, p, 1), 0);
 	r = (u32 *)RESULT_ADDR;
 	check("remap, copy is another", r != p && r != q, 1);
 	p[1] = 9;
 	r[2] = 9;
-	check("remap, copied", r[1] == 1 && p[2] == 2 && r[0xfff] == 0, 1);
-	RPC(task, VM_DEALLOCATE, ADDR(r), ADDR(0x4000));
-	check("remap, fixed", remap(task, P(r), 4096, 0, task, p, 0), 0);
-	check("remap, in use", remap(task, P(r), 4096, 0, task, p, 0), 3);
-	check("remap, overwrite", remap(task, P(r), 4096, 0x4000, task, q, 0), 0);
+	check("remap, copied", r[1] == 1 && p[2] == 2 && r[PAGE - 1] == 0, 1);
+	RPC(task, VM_DEALLOCATE, ADDR(r), ADDR(4 * PAGE));
+	check("remap, fixed", remap(task, P(r), PAGE, 0, task, p, 0), 0);
+	check("remap, in use", remap(task, P(r), PAGE, 0, task, p, 0), 3);
+	check("remap, overwrite", remap(task, P(r), PAGE, 0x4000, task, q, 0), 0);
 	check("remap, overwritten", r[1], 9);
-	check("remap, nothing there", remap(task, 0, 4096, 1, task, (void *)4096, 0), 1);
-	check("remap, not a task", remap(task, 0, 4096, 1, MACH(27), p, 0), 4);
+	check("remap, nothing there", remap(task, 0, PAGE, 1, task, (void *)PAGE, 0), 1);
+	check("remap, not a task", remap(task, 0, PAGE, 1, MACH(27), p, 0), 4);
 	check("remap, no size", remap(task, 0, 0, 1, task, p, 0), 4);
 	/* Code, as Objective-C does for the functions of blocks */
-	check("remap, code", remap(task, 0, 4096, 1, task, (void *)(P(on_thread_stack) & -4096L),
+	check("remap, code", remap(task, 0, PAGE, 1, task, (void *)(P(on_thread_stack) & -(long)PAGE),
 				   0), 0);
 	check("remap, code protection", REMAP_PROT & 7, 5);
-	check("remap, same code", *(u32 *)(RESULT_ADDR + (P(on_thread_stack) & 4095)),
+	check("remap, same code", *(u32 *)(RESULT_ADDR + (P(on_thread_stack) & (PAGE - 1))),
 	      *(u32 *)P(on_thread_stack));
-	RPC(task, VM_PROTECT, ADDR(p), ADDR(4096), 0, 1);
-	check("remap, read only", remap(task, 0, 4096, 1, task, p, 0), 0);
+	RPC(task, VM_PROTECT, ADDR(p), ADDR(PAGE), 0, 1);
+	check("remap, read only", remap(task, 0, PAGE, 1, task, p, 0), 0);
 	check("remap, read only, protections", REMAP_PROT, 0x71);
 
 	/* From the child, whose memory was not shared, and to it */
 	UNIX(3, (long)up, P(&theirs), (long)sizeof(theirs));
-	check("remap from a child", remap(task, 0, 8192, 1, child, theirs, 0), 0);
+	check("remap from a child", remap(task, 0, 2 * PAGE, 1, child, theirs, 0), 0);
 	p = (u32 *)RESULT_ADDR;
 	check("data of the child", p[1], 11);
 	p[2] = 22;
-	check("remap a copy from a child", remap(task, 0, 8192, 1, child, theirs, 1), 0);
+	check("remap a copy from a child", remap(task, 0, 2 * PAGE, 1, child, theirs, 1), 0);
 	r = (u32 *)RESULT_ADDR;
 	q[1] = 33;
-	check("remap to a child", remap(child, 0, 4096, 1, task, q, 0), 0);
+	check("remap to a child", remap(child, 0, PAGE, 1, task, q, 0), 0);
 	theirs = (u32 *)RESULT_ADDR;
-	check("remap over a child", remap(child, P(theirs), 4096, 0, task, q, 0), 3);
-	check("remap over a child, forced", remap(child, P(theirs), 4096, 0x4000, task, q, 0), 5);
+	check("remap over a child", remap(child, P(theirs), PAGE, 0, task, q, 0), 3);
+	check("remap over a child, forced", remap(child, P(theirs), PAGE, 0x4000, task, q, 0), 5);
 	UNIX(4, (long)down, P(&theirs), (long)sizeof(theirs));
 	UNIX(3, (long)up, P(&byte), 1L);
 	check("write of the child", q[2], 44);
@@ -2406,70 +2487,70 @@ static void test_shared_memory(void)
 	u32 entry, part, port, name = 0, reader, *p, *q, *r, i, bad = 0;
 	int child, down[2], up[2];
 
-	RPC(task, VM_ALLOCATE, ADDR(0), ADDR(0x40000), 1);
+	RPC(task, VM_ALLOCATE, ADDR(0), ADDR(64 * PAGE), 1);
 	p = (u32 *)RESULT_ADDR;
-	for (i = 0; i < 0x8000; i++)
+	for (i = 0; i < 8 * PAGE; i++)
 		p[i] = i;
 	/* The size is extended to a page */
 	entry = memory_entry(p, 0x40, 3, 0, 0);
 	check("entry type", port_type(entry), TYPE(SEND));
-	check("entry size", ENTRY_SIZE, 4096);
+	check("entry size", ENTRY_SIZE, PAGE);
 	RPC(task, 3205, entry);
-	entry = memory_entry(p + 0x400, 0x3f000, 3, 0, 0);
-	check("entry size", ENTRY_SIZE, 0x3f000);
-	for (i = 0; i < 0x10000; i++)
-		bad += p[i] != (i < 0x8000 ? i : 0);
+	entry = memory_entry(p + PAGE / 4, 63 * PAGE, 3, 0, 0);
+	check("entry size", ENTRY_SIZE, 63 * PAGE);
+	for (i = 0; i < 16 * PAGE; i++)
+		bad += p[i] != (i < 8 * PAGE ? i : 0);
 	check("same data after sharing", bad, 0);
-	q = map_entry(task, entry, 0x3f000, 0, 0, 3, 3, 0);
-	for (i = 0; i < 0x3f000 / 4; i++)
-		bad += q[i] != p[i + 0x400];
+	q = map_entry(task, entry, 63 * PAGE, 0, 0, 3, 3, 0);
+	for (i = 0; i < 63 * PAGE / 4; i++)
+		bad += q[i] != p[i + PAGE / 4];
 	check("shared data", bad, 0);
 	q[5] = 1234;
-	p[0x406] = 5678;
-	check("write to the map", p[0x405], 1234);
+	p[PAGE / 4 + 6] = 5678;
+	check("write to the map", p[PAGE / 4 + 5], 1234);
 	check("write to the origin", q[6], 5678);
-	r = map_entry(task, entry, 4096, 4096, 0, 1, 1, 0);
-	check("map with an offset", r[3], 0x803);
-	check("read only for good", RPC(task, VM_PROTECT, ADDR(r), ADDR(4096), 0, 3), 2);
-	RPC(task, VM_DEALLOCATE, ADDR(r), ADDR(4096));
-	r = map_entry(task, entry, 4096, 0, 1, 3, 3, 0);
+	r = map_entry(task, entry, PAGE, PAGE, 0, 1, 1, 0);
+	check("map with an offset", r[3], 2 * PAGE / 4 + 3);
+	check("read only for good", RPC(task, VM_PROTECT, ADDR(r), ADDR(PAGE), 0, 3), 2);
+	RPC(task, VM_DEALLOCATE, ADDR(r), ADDR(PAGE));
+	r = map_entry(task, entry, PAGE, 0, 1, 3, 3, 0);
 	r[5] = 1;
 	check("map of a copy", q[5], 1234);
-	RPC(task, VM_DEALLOCATE, ADDR(r), ADDR(4096));
-	map_entry(task, entry, 4096, 0x3f000, 0, 3, 3, 4);
-	map_entry(task, entry, 0x40000, 0, 0, 3, 3, 4);
-	map_entry(task, entry, 4096, 0, 0, 7, 7, 17);
+	RPC(task, VM_DEALLOCATE, ADDR(r), ADDR(PAGE));
+	map_entry(task, entry, PAGE, 63 * PAGE, 0, 3, 3, 4);
+	map_entry(task, entry, 64 * PAGE, 0, 0, 3, 3, 4);
+	map_entry(task, entry, PAGE, 0, 0, 7, 7, 17);
 
 	/* Again on shared memory, and from another object */
-	reader = memory_entry(q, 4096, 1, 0, 0);
-	r = map_entry(task, reader, 4096, 0, 0, 1, 1, 0);
+	reader = memory_entry(q, PAGE, 1, 0, 0);
+	r = map_entry(task, reader, PAGE, 0, 0, 1, 1, 0);
 	check("entry of a map", r[5], 1234);
-	map_entry(task, reader, 4096, 0, 0, 3, 3, 17);
-	RPC(task, VM_DEALLOCATE, ADDR(r), ADDR(4096));
-	part = memory_entry((void *)4096, 8192, 3, entry, 0);
-	r = map_entry(task, part, 4096, 4096, 0, 3, 3, 0);
-	check("entry of an entry", r[1], 0xc01);
-	RPC(task, VM_DEALLOCATE, ADDR(r), ADDR(4096));
-	memory_entry(0, 4096, 3, reader, 2);
-	memory_entry((void *)0x3f000, 4096, 3, entry, 4);
-	check("same entry", memory_entry(p + 0x400, 0x3f000, 0x80003, entry, 0), entry);
+	map_entry(task, reader, PAGE, 0, 0, 3, 3, 17);
+	RPC(task, VM_DEALLOCATE, ADDR(r), ADDR(PAGE));
+	part = memory_entry((void *)PAGE, 2 * PAGE, 3, entry, 0);
+	r = map_entry(task, part, PAGE, PAGE, 0, 3, 3, 0);
+	check("entry of an entry", r[1], 3 * PAGE / 4 + 1);
+	RPC(task, VM_DEALLOCATE, ADDR(r), ADDR(PAGE));
+	memory_entry(0, PAGE, 3, reader, 2);
+	memory_entry((void *)(63 * PAGE), PAGE, 3, entry, 4);
+	check("same entry", memory_entry(p + PAGE / 4, 63 * PAGE, 0x80003, entry, 0), entry);
 	RPC(task, 3206, entry);
 	RPC(task, 3205, part);
-	part = memory_entry(0, 8192, 0x20003, 0, 0);
-	r = map_entry(task, part, 8192, 0, 0, 3, 3, 0);
-	check("new memory", r[2047], 0);
-	RPC(task, VM_DEALLOCATE, ADDR(r), ADDR(8192));
+	part = memory_entry(0, 2 * PAGE, 0x20003, 0, 0);
+	r = map_entry(task, part, 2 * PAGE, 0, 0, 3, 3, 0);
+	check("new memory", r[2 * PAGE / 4 - 1], 0);
+	RPC(task, VM_DEALLOCATE, ADDR(r), ADDR(2 * PAGE));
 	RPC(task, 3205, part);
-	memory_entry((void *)4096, 4096, 3, 0, 1);
+	memory_entry((void *)PAGE, PAGE, 3, 0, 1);
 	memory_entry(p, 0, 3, 0, 4);
-	memory_entry(p, 4096, 0x800003, 0, 18);
-	RPC(task, VM_PROTECT, ADDR(p), ADDR(4096), 0, 1);
-	memory_entry(p, 4096, 3, 0, 17);
+	memory_entry(p, PAGE, 0x800003, 0, 18);
+	RPC(task, VM_PROTECT, ADDR(p), ADDR(PAGE), 0, 1);
+	memory_entry(p, PAGE, 3, 0, 17);
 	check("purgable, get", RPC(task, PURGABLE, ADDR(q), 1, 7), 0);
 	check("purgable, state", RESULT(0), 0);
 	check("purgable, set", RPC(task, PURGABLE, ADDR(q), 0, 1), 0);
 	check("purgable, read only", RPC(task, PURGABLE, ADDR(p), 0, 0), 2);
-	check("purgable, nothing", RPC(task, PURGABLE, ADDR(4096), 0, 0), 1);
+	check("purgable, nothing", RPC(task, PURGABLE, ADDR(PAGE), 0, 0), 1);
 	check("purgable, unknown", RPC(task, PURGABLE, ADDR(q), 3, 0), 4);
 
 	/* In another process, that waits for its address */
@@ -2486,7 +2567,7 @@ static void test_shared_memory(void)
 		r[7] = 4321;
 		UNIX(4, (long)up[1], P(&r), 1L);
 		/* For test_remap(), with memory that is only here */
-		RPC(task, VM_ALLOCATE, ADDR(0), ADDR(8192), 1);
+		RPC(task, VM_ALLOCATE, ADDR(0), ADDR(2 * PAGE), 1);
 		p = (u32 *)RESULT_ADDR;
 		p[1] = 11;
 		UNIX(4, (long)up[1], P(&p), (long)sizeof(p));
@@ -2503,56 +2584,56 @@ static void test_shared_memory(void)
 		do_exit(UNIX(116, P(r), 0L) == 14 ? 0 : 3);
 	}
 	port = task_for_pid(child, 0);
-	r = map_entry(port, entry, 0x3f000, 0, 0, 3, 3, 0);
+	r = map_entry(port, entry, 63 * PAGE, 0, 0, 3, 3, 0);
 	UNIX(4, (long)down[1], P(&r), (long)sizeof(r));
 	UNIX(3, (long)up[0], P(&name), 1L);
 	check("write of the child", q[7], 4321);
 	test_remap(port, down[1], up[0]);
 	/* An object of what the child has, and then it is taken away */
-	check("entry from a child", RPC_RIGHT(port, ENTRY, COPY_SEND, 0, L64(4096),
+	check("entry from a child", RPC_RIGHT(port, ENTRY, COPY_SEND, 0, L64(PAGE),
 					      L64(FREE + 0x100000), 3), 1);
-	check("remap to a chosen address", remap(port, FREE + 0x100000, 4096, 0, task, q, 0), 0);
-	check("entry from a child", RPC_RIGHT(port, ENTRY, COPY_SEND, 0, L64(4096),
+	check("remap to a chosen address", remap(port, FREE + 0x100000, PAGE, 0, task, q, 0), 0);
+	check("entry from a child", RPC_RIGHT(port, ENTRY, COPY_SEND, 0, L64(PAGE),
 					      L64(FREE + 0x100000), 3), 0);
 	part = reply.body[1];
-	r = map_entry(task, part, 4096, 0, 0, 3, 3, 0);
+	r = map_entry(task, part, PAGE, 0, 0, 3, 3, 0);
 	r[9] = 99;
 	check("entry from a child, shared", q[9], 99);
-	RPC(task, VM_DEALLOCATE, ADDR(r), ADDR(4096));
+	RPC(task, VM_DEALLOCATE, ADDR(r), ADDR(PAGE));
 	RPC(task, 3205, part);
 	check("deallocate in a child",
-	      RPC(port, VM_DEALLOCATE, ADDR(FREE + 0x100000), ADDR(4096)), 0);
-	check("deallocated in a child", RPC_RIGHT(port, ENTRY, COPY_SEND, 0, L64(4096),
+	      RPC(port, VM_DEALLOCATE, ADDR(FREE + 0x100000), ADDR(PAGE)), 0);
+	check("deallocated in a child", RPC_RIGHT(port, ENTRY, COPY_SEND, 0, L64(PAGE),
 						  L64(FREE + 0x100000), 3), 1);
 	check("not in this process", q[9], 99);
 	check("deallocate nothing in a child", RPC(port, VM_DEALLOCATE, ADDR(FREE), ADDR(0)), 0);
-	check("new memory in the child", RPC_RIGHT(port, VM_MAP, COPY_SEND, 0, ADDR(0), ADDR(8192),
+	check("new memory in the child", RPC_RIGHT(port, VM_MAP, COPY_SEND, 0, ADDR(0), ADDR(2 * PAGE),
 						   ADDR(0), 1, ADDR(0), 0, 3, 7, 1), 0);
 #ifdef __i386__
 	check("from the bottom", RESULT_ADDR >> 28 && RESULT_ADDR < 0x40000000, 1);
 #endif
-	check("not over it", RPC_RIGHT(port, VM_MAP, COPY_SEND, 0, ADDR(RESULT_ADDR), ADDR(4096),
+	check("not over it", RPC_RIGHT(port, VM_MAP, COPY_SEND, 0, ADDR(RESULT_ADDR), ADDR(PAGE),
 				       ADDR(0), 0, ADDR(0), 0, 3, 7, 1), 3);
 	check("object at a chosen address",
-	      RPC_RIGHT(port, VM_MAP, COPY_SEND, entry, ADDR(FREE), ADDR(4096), ADDR(0), 0,
+	      RPC_RIGHT(port, VM_MAP, COPY_SEND, entry, ADDR(FREE), ADDR(PAGE), ADDR(0), 0,
 			ADDR(0), 0, 3, 3, 1), 0);
 	check("chosen address", RESULT_ADDR, FREE);
-	check("too high", RPC_RIGHT(port, VM_MAP, COPY_SEND, entry, ADDR(-8192UL), ADDR(4096),
+	check("too high", RPC_RIGHT(port, VM_MAP, COPY_SEND, entry, ADDR(-2L * PAGE), ADDR(PAGE),
 				    ADDR(0), 0, ADDR(0), 0, 3, 3, 1), 3);
-	check("too low", RPC_RIGHT(port, VM_MAP, COPY_SEND, entry, ADDR(0), ADDR(4096),
+	check("too low", RPC_RIGHT(port, VM_MAP, COPY_SEND, entry, ADDR(0), ADDR(PAGE),
 				   ADDR(0), 0, ADDR(0), 0, 3, 3, 1), 1);
 	check("not at an address in use",
-	      RPC_RIGHT(port, VM_MAP, COPY_SEND, entry, ADDR(r), ADDR(4096), ADDR(0), 0x4000,
+	      RPC_RIGHT(port, VM_MAP, COPY_SEND, entry, ADDR(r), ADDR(PAGE), ADDR(0), 0x4000,
 			ADDR(0), 0, 3, 3, 1), 5);
-	check("no other request", RPC(port, VM_ALLOCATE, ADDR(0), ADDR(4096), 1), 5);
+	check("no other request", RPC(port, VM_ALLOCATE, ADDR(0), ADDR(PAGE), 1), 5);
 	check("aligned in the child",
-	      RPC_RIGHT(port, VM_MAP, COPY_SEND, entry, ADDR(0), ADDR(4096), ADDR(0xfffff), 1,
+	      RPC_RIGHT(port, VM_MAP, COPY_SEND, entry, ADDR(0), ADDR(PAGE), ADDR(0xfffff), 1,
 			ADDR(0), 0, 1, 1, 1), 0);
 	check("alignment", RESULT_ADDR & 0xfffff, 0);
 	r = (u32 *)RESULT_ADDR;
 	UNIX(4, (long)down[1], P(&r), (long)sizeof(r));
 	check("memory in the child", wait_for(child), 0);
-	check("map in a dead task", RPC_RIGHT(port, VM_MAP, COPY_SEND, entry, ADDR(0), ADDR(4096),
+	check("map in a dead task", RPC_RIGHT(port, VM_MAP, COPY_SEND, entry, ADDR(0), ADDR(PAGE),
 					      ADDR(0), 1, ADDR(0), 0, 3, 3, 1) != 0, 1);
 	RPC(task, 3205, port);
 
@@ -2560,8 +2641,8 @@ static void test_shared_memory(void)
 	RPC(task, 3205, entry);
 	RPC(task, 3205, reader);
 	check("memory without the object", q[5], 1234);
-	RPC(task, VM_DEALLOCATE, ADDR(q), ADDR(0x3f000));
-	RPC(task, VM_DEALLOCATE, ADDR(p), ADDR(0x40000));
+	RPC(task, VM_DEALLOCATE, ADDR(q), ADDR(63 * PAGE));
+	RPC(task, VM_DEALLOCATE, ADDR(p), ADDR(64 * PAGE));
 	for (i = 0; i < 2; i++) {
 		UNIX(6, (long)down[i]);
 		UNIX(6, (long)up[i]);
@@ -2942,25 +3023,25 @@ static void test_fast_memory(void)
 	u64 address = 0, fixed;
 	u32 state = 0, host = MACH(29);
 
-	check("fast allocate", MACH(10, (long)task, P(&address), 0x4000L, 1L), 0);
-	check("fast allocate, zero", address && !*(u32 *)(address + 0x3000), 1);
+	check("fast allocate", MACH(10, (long)task, P(&address), 4L * PAGE, 1L), 0);
+	check("fast allocate, zero", address && !*(u32 *)(address + 3 * PAGE), 1);
 	fixed = address;
-	check("fast allocate, in use", MACH(10, (long)task, P(&fixed), 0x4000L, 0L), 3);
-	check("fast allocate, bad address", MACH(10, (long)task, 8L, 0x4000L, 1L), NO_FAST);
-	check("fast allocate, not a task", MACH(10, (long)host, P(&fixed), 0x4000L, 1L), NO_FAST);
-	check("fast protect", MACH(14, (long)task, (long)address, 0x1000L, 0L, 1L), 0);
+	check("fast allocate, in use", MACH(10, (long)task, P(&fixed), 4L * PAGE, 0L), 3);
+	check("fast allocate, bad address", MACH(10, (long)task, 8L, 4L * PAGE, 1L), NO_FAST);
+	check("fast allocate, not a task", MACH(10, (long)host, P(&fixed), 4L * PAGE, 1L), NO_FAST);
+	check("fast protect", MACH(14, (long)task, (long)address, (long)PAGE, 0L, 1L), 0);
 	check("fast protect, read only", UNIX(116, (long)address, 0L), 14);
-	check("fast protect, bad", MACH(14, (long)task, (long)address, 0x1000L, 0L, 0x40L), 4);
-	check("fast protect, maximum", MACH(14, (long)task, (long)address, 0x1000L, 1L, 7L), 0);
-	check("fast purgable", MACH(11, (long)task, (long)address + 0x1000, 1L, P(&state)), 0);
-	check("fast deallocate", MACH(12, (long)task, (long)address, 0x4000L), 0);
-	check("fast deallocate, gone", MACH(14, (long)task, (long)address, 0x1000L, 0L, 1L), 1);
+	check("fast protect, bad", MACH(14, (long)task, (long)address, (long)PAGE, 0L, 0x40L), 4);
+	check("fast protect, maximum", MACH(14, (long)task, (long)address, (long)PAGE, 1L, 7L), 0);
+	check("fast purgable", MACH(11, (long)task, (long)address + PAGE, 1L, P(&state)), 0);
+	check("fast deallocate", MACH(12, (long)task, (long)address, 4L * PAGE), 0);
+	check("fast deallocate, gone", MACH(14, (long)task, (long)address, (long)PAGE, 0L, 1L), 1);
 	address = 0;
-	check("fast map", trap_simple(MACH_NR(15), (long)task, P(&address), 0x4000L, 0xfffffL,
+	check("fast map", trap_simple(MACH_NR(15), (long)task, P(&address), 4L * PAGE, 0xfffffL,
 	      1L, 3L), 0);
 	check("fast map, aligned", address && !(address & 0xfffff), 1);
 	*(u32 *)address = 1;
-	check("fast map, free", MACH(12, (long)task, (long)address, 0x4000L), 0);
+	check("fast map, free", MACH(12, (long)task, (long)address, 4L * PAGE), 0);
 }
 
 static void test_fast_ports(void)
@@ -3243,7 +3324,7 @@ static void test_vouchers(void)
 			    .local = reply_port, .reserved = voucher, .id = 202 };
 	check("request with a voucher", mach_msg(&msg, SEND_MSG | RCV_MSG, 24, sizeof(msg),
 	      reply_port, 0), 0);
-	check("request with a voucher, result", msg.body[3], 4096);
+	check("request with a voucher, result", msg.body[3], PAGE);
 	check("request with a voucher, gone", port_type(voucher), 0);
 
 	/* Full: it comes back with its voucher */
@@ -3327,6 +3408,14 @@ static long linux_call(long nr, long a, long b, long c)
 #ifdef __i386__
 	asm volatile("int $0x80" : "=a" (ret)
 		     : "a" (nr), "b" (a), "c" (b), "d" (c) : "memory");
+#elif defined(__aarch64__)
+	register long x0 asm("x0") = a;
+	register long x1 asm("x1") = b;
+	register long x2 asm("x2") = c;
+	register long x8 asm("x8") = nr;
+
+	asm volatile("svc #0" : "+r" (x0) : "r" (x1), "r" (x2), "r" (x8) : "memory");
+	ret = x0;
 #else
 	asm volatile("syscall" : "=a" (ret)
 		     : "a" (nr), "D" (a), "S" (b), "d" (c) : "rcx", "r11", "memory");
@@ -3337,11 +3426,14 @@ static long linux_call(long nr, long a, long b, long c)
 __attribute__((used)) static void enable_darwin(void)
 {
 #ifdef __i386__
-	enum { LINUX_WRITE = 4, LINUX_OPEN = 5, LINUX_EXIT_GROUP = 252 };
+	enum { LINUX_WRITE = 4, LINUX_OPENAT = 295, LINUX_EXIT_GROUP = 252 };
+#elif defined(__aarch64__)
+	enum { LINUX_WRITE = 64, LINUX_OPENAT = 56, LINUX_EXIT_GROUP = 94 };
 #else
-	enum { LINUX_WRITE = 1, LINUX_OPEN = 2, LINUX_EXIT_GROUP = 231 };
+	enum { LINUX_WRITE = 1, LINUX_OPENAT = 257, LINUX_EXIT_GROUP = 231 };
 #endif
-	long fd = linux_call(LINUX_OPEN, P("/proc/darwin_enable"), 1, 0);
+	/* The path is absolute */
+	long fd = linux_call(LINUX_OPENAT, -100, P("/proc/darwin_enable"), 1);
 
 	if (linux_call(LINUX_WRITE, fd, P("1"), 1) != 1)
 		linux_call(LINUX_EXIT_GROUP, 2, 0, 0);
@@ -3351,7 +3443,9 @@ void start_c(void)
 {
 	linux_thread();
 	enable_darwin();
-#ifdef __x86_64__
+#ifdef __aarch64__
+	run("svc", trap_svc);
+#elif defined(__x86_64__)
 	run("syscall", trap_syscall);
 #elif defined(SYSENTER)
 	run("sysenter", trap_sysenter);

@@ -71,15 +71,17 @@ int main(void)
 	if (!access("/binfmt_mach-o.ko", F_OK))
 		load("/binfmt_mach-o.ko");
 	load("/mach.ko");
-	run("/int81");
+	if (!access("/int81", F_OK))
+		run("/int81");
 	run("/syscall");
-	run("/exec32");
+	if (!access("/exec32", F_OK))
+		run("/exec32");
 	run("/exec64");
 	leaks();
 	if (syscall(SYS_delete_module, "mach", O_NONBLOCK))
 		printf("not ok unloading\n");
 	load("/mach.ko");
-	run("/sysenter");
+	run(access("/sysenter", F_OK) ? "/syscall" : "/sysenter");
 	printf("tests done\n");
 	fflush(stdout);
 	reboot(RB_POWER_OFF);

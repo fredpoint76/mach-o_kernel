@@ -6,6 +6,93 @@
  */
 	.section .note.GNU-stack, "", @progbits
 	.text
+#ifdef __aarch64__
+	/* The arguments follow the number, in registers as well */
+	.macro ENTER_TRAP
+	mov	x16, x0
+	mov	x0, x1
+	mov	x1, x2
+	mov	x2, x3
+	mov	x3, x4
+	mov	x4, x5
+	mov	x5, x6
+	mov	x6, x7
+	ldr	x7, [sp]
+	.endm
+
+	.globl trap_svc
+trap_svc:
+	ENTER_TRAP
+	cmp	xzr, xzr
+	svc	#0x80
+	cset	w9, cs
+	adrp	x10, trap_cf
+	strb	w9, [x10, :lo12:trap_cf]
+	adrp	x10, trap_rval2
+	str	x1, [x10, :lo12:trap_rval2]
+	ret
+
+	.globl vfork_store
+vfork_store:
+	mov	x9, x0
+	mov	x10, x1
+	mov	x16, #66
+	svc	#0x80
+	b.cs	1f
+	cbz	x1, 2f
+	mov	w1, #1
+	str	w1, [x10]
+	mov	x0, x9
+	mov	x16, #1
+	svc	#0x80
+1:	neg	x0, x0
+2:	ret
+
+	.globl thread_trap
+thread_trap:
+	ENTER_TRAP
+	svc	#0x80
+	b.cc	1f
+	neg	x0, x0
+1:	ret
+
+	.macro THREAD_ENTRY name
+	.globl \name\()_entry
+\name\()_entry:
+	mov	x6, sp
+	mov	x29, #0
+	bl	\name\()_c
+	brk	#1
+	.endm
+
+	THREAD_ENTRY thread
+	THREAD_ENTRY workq
+
+	/* What the compiler calls by itself */
+	.globl memcpy
+memcpy:
+	mov	x9, x0
+1:	cbz	x2, 2f
+	ldrb	w10, [x1], #1
+	strb	w10, [x9], #1
+	sub	x2, x2, #1
+	b	1b
+2:	ret
+
+	.globl memset
+memset:
+	mov	x9, x0
+1:	cbz	x2, 2f
+	strb	w1, [x9], #1
+	sub	x2, x2, #1
+	b	1b
+2:	ret
+
+	.globl _start
+_start:
+	bl	start_c
+	brk	#1
+#else
 #ifdef __i386__
 	/*
 	 * The arguments must follow one slot: use the one holding nr. It gets the
@@ -180,6 +267,7 @@ _start:
 	call	start_c
 #endif
 	hlt
+#endif /* !__aarch64__ */
 
 	.bss
 	.globl trap_cf
