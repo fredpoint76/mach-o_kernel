@@ -48,6 +48,12 @@ static long (*trap)(long nr, ...);
 #define PAGE		4096
 #endif
 
+#ifdef __aarch64__
+#define CPU_TYPE	0x0100000c
+#else
+#define CPU_TYPE	7
+#endif
+
 #define SYS(nr, ...)	trap(UNIX(nr), ##__VA_ARGS__, 0L, 0L, 0L, 0L, 0L, 0L)
 
 static const char *variant;
@@ -160,7 +166,7 @@ static void test_errors(void)
 	FAIL("open ENAMETOOLONG", 63, 5, P(path), 0L, 0L);
 	FAIL("write EFAULT", 14, 4, 1L, 16L, 4L);
 	FAIL("rmdir ENOTEMPTY", 66, 137, P("/dir"));
-	FAIL("unknown call", 78, 500);
+	FAIL("unknown call", 78, 503);
 }
 
 static void test_convention(void)
@@ -801,7 +807,7 @@ static void test_sysctl(void)
 	/* The two questions of dyld */
 	size = 4;
 	check("hw.cputype", sysctl_name("hw.cputype", &value, &size), 0);
-	check("cputype", value, 7);
+	check("cputype", value, CPU_TYPE);
 	size = 4;
 	check("kern.wq_max_threads", sysctl_name("kern.wq_max_threads", &value, &size), 0);
 	check("threads", value, 512);
@@ -1496,6 +1502,12 @@ void thread_entry(void);
 void workq_entry(void);
 
 #define PTHREAD_SIZE	0x1000L
+/* What Libc is told when it registers */
+#ifdef __aarch64__
+#define FEATURES	0x4000001f
+#else
+#define FEATURES	0
+#endif
 #define GUARD		((long)PAGE)
 #define WORKQ_STACK	0x80000L
 /* What the kernel leaves above the stack pointer of a new thread */
@@ -1997,6 +2009,11 @@ static void psynch_thread(int role)
 	__atomic_add_fetch(&psynch_done, 1, __ATOMIC_SEQ_CST);
 }
 
+#ifdef __aarch64__
+static void macos11_thread(long self, long port, long arg, long stack, long flags, long sp);
+static void macos11_workq(long self, long port, long stack, long flags, long count, long sp);
+#endif
+
 __attribute__((used))
 static volatile long worker_result;
 
@@ -2018,6 +2035,10 @@ void thread_c(long self, long port, long func, long arg, long stack, long flags,
 	}
 	if (func == 3)
 		psynch_thread(arg);
+#ifdef __aarch64__
+	if (func == 5)
+		macos11_thread(self, port, arg, stack, flags, sp);
+#endif
 	if (func == 4)
 		worker_result = TSYS(293, 2L, arg);
 	if (flags & 0x01000000)
@@ -2037,7 +2058,7 @@ static void test_threads(void)
 	if (!registered) {
 		FAIL("create too early", 22, 360, 1L, 2L, 0x10000L, 0L, 0x04000000L);
 		FAIL("workq too early", 22, 367, 0L);
-		OK("register", 0, 366, P(thread_entry), P(workq_entry), PTHREAD_SIZE);
+		OK("register", FEATURES, 366, P(thread_entry), P(workq_entry), PTHREAD_SIZE);
 		registered = 1;
 	}
 	FAIL("register twice", 22, 366, P(thread_entry), P(workq_entry), PTHREAD_SIZE);
@@ -2222,6 +2243,10 @@ static volatile u32 shown, unblocked, counted, paired, expired;
 __attribute__((used))
 void workq_c(long self, long port, long stack, long item, long reuse, long zero, long sp)
 {
+#ifdef __aarch64__
+	if (!item)
+		macos11_workq(self, port, stack, reuse, zero, sp);
+#endif
 	switch (item) {
 	case ITEM_SHOW:
 		wseen.self = self;
@@ -2270,7 +2295,7 @@ static void test_workq(void)
 	OK("workq open", 0, 367, 0L);
 	OK("workq open twice", 0, 367, 0L);
 	FAIL("not a pool thread", 22, 368, 4L, 0L, 0L, 0L);
-	FAIL("bad command", 22, 368, 16L, 0L, 0L, 0L);
+	FAIL("bad command", 22, 368, 17L, 0L, 0L, 0L);
 	FAIL("bad priority", 22, 368, 1L, CARG(ITEM_COUNT), 9L, 9L);
 
 	shown = unblocked = counted = paired = 0;
@@ -3998,6 +4023,10 @@ static void test_login(void)
 	do_exit(failures != pid);
 }
 
+#ifdef __aarch64__
+#include "macos11.c"
+#endif
+
 static void run(const char *name, long (*fn)(long nr, ...))
 {
 	int before = failures, before_checks = checks;
@@ -4080,6 +4109,9 @@ static void run(const char *name, long (*fn)(long nr, ...))
 	test_identity();
 	section("extended modes");
 	test_chmod_extended();
+#ifdef __aarch64__
+	test_macos11();
+#endif
 	section("login");
 	test_login();
 	if (failures == before) {
