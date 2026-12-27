@@ -21,7 +21,8 @@
 
 #include "internal.h"
 
-#define MAX_RESULTS	(1 + DARWIN_THREAD_STATE_MAX)
+/* The size of an array, and the largest there is */
+#define MAX_RESULTS	(1 + MAX(DARWIN_THREAD_STATE_MAX, TASK_VM_INFO_REV5_COUNT))
 
 /* The reference has 64-bit values */
 #define IO_ADD_NOTIFICATION_64 2868

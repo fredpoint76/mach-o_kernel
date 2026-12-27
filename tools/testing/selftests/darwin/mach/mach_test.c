@@ -352,6 +352,55 @@ static void test_task_info(void)
 	check("task_info, faults", RESULT(1) > 0 && RESULT(8) > 0, 1);
 }
 
+/* What came after Lion, and the identity */
+static void test_task_info_new(void)
+{
+	static const u8 sizes[][2] = {
+		{ 36, 36 }, { 37, 36 }, { 38, 38 }, { 42, 42 }, { 83, 42 },
+		{ 84, 84 }, { 86, 86 }, { 87, 87 }, { 100, 87 },
+	};
+	u32 i, bad = 0;
+	u64 resident;
+
+	check("task_info 20", RPC(task, 3405, 20, 12), 0);
+	check("task_info 20, count", RESULT(0), 12);
+	resident = result64(3);
+	check("task_info 20, resident", resident > 4096 && resident <= result64(1), 1);
+	check("task_info 20, most", result64(5) >= resident, 1);
+	check("task_info 20, times", RESULT(8) < 1000000 && RESULT(10) < 1000000, 1);
+	check("task_info 20, policy", RESULT(11), 1);
+	check("task_info 20, not suspended", RESULT(12), 0);
+	check("task_info 20, too short", RPC(task, 3405, 20, 11), 4);
+
+	check("task_info 22, too short", RPC(task, 3405, 22, 35), 4);
+	for (i = 0; i < ARRAY_SIZE(sizes); i++)
+		bad += RPC(task, 3405, 22, sizes[i][0]) || RESULT(0) != sizes[i][1];
+	check("task_info 22, sizes", bad, 0);
+	check("task_info 22", RPC(task, 3405, 22, 87), 0);
+	check("task_info 22, regions", RESULT(3) > 1 && RESULT(3) < 1000, 1);
+	check("task_info 22, page", RESULT(4), 4096);
+	check("task_info 22, resident", result64(5), result64(13) + result64(17));
+	check("task_info 22, internal", result64(13) > 0, 1);
+	check("task_info 22, most", result64(7) >= result64(5), 1);
+	check("task_info 22, footprint", result64(37), result64(13) + result64(31));
+	check("task_info 22, addresses", result64(41) > P(&reply), 1);
+	check("task_info 23", RPC(task, 3405, 23, 36), 0);
+
+	check("task_info 28", RPC(task, 3405, 28, 1), 0);
+	check("task_info 28, 64 bits", RESULT(1), sizeof(long) == 8 ? 3 : 0);
+	check("task_info 18, only on arm64", RPC(task, 3405, 18, 10), 4);
+	check("task_info 17, not known", RPC(task, 3405, 17, 5), 4);
+
+	check("task_info 13", RPC(task, 3405, 13, 2), 0);
+	check("task_info 13, user and group", RESULT(1) == UNIX(25) && RESULT(2) == UNIX(43), 1);
+	check("task_info 15", RPC(task, 3405, 15, 8), 0);
+	check("task_info 15, audit user", RESULT(1), -1U);
+	check("task_info 15, effective", RESULT(2) == UNIX(25) && RESULT(3) == UNIX(43), 1);
+	check("task_info 15, real", RESULT(4) == UNIX(24) && RESULT(5) == UNIX(47), 1);
+	check("task_info 15, process", RESULT(6), UNIX(20));
+	check("task_info 15, too short", RPC(task, 3405, 15, 7), 4);
+}
+
 static void test_host_statistics(void)
 {
 	const u32 host = MACH(29);
@@ -2220,6 +2269,16 @@ static void test_suspend(void)
 	check_thread_info("info of a thread that runs", thread_self, 1, 0);
 	check("thread_info, has run", RESULT(1) * 1000000 + RESULT(2) > 1000, 1);
 	check_thread_info("info of the current thread", MACH(27), 1, 0);
+	check("thread_info 5", RPC(MACH(27), 3612, 5, 28), 0);
+	check("thread_info 5, count", RESULT(0), 28);
+	check("thread_info 5, has run", result64(1) + result64(3) > 0, 1);
+	check("thread_info 5, usage", RESULT(5) <= 1000, 1);
+	check("thread_info 5, policy and state", RESULT(6) == 1 && RESULT(7) == 1, 1);
+	check("thread_info 5, flags and sleep", RESULT(8) | RESULT(9), 0);
+	check("thread_info 5, priorities", RESULT(10) | RESULT(11), 31);
+	check("thread_info 5, highest priority", RESULT(12), 63);
+	check("thread_info 5, no name", RESULT(13), 0);
+	check("thread_info 5, too short", RPC(MACH(27), 3612, 5, 27), 4);
 	check("thread_info, larger", RPC(thread_self, 3612, 3, 12), 0);
 	check("thread_info, larger, count", RESULT(0), 10);
 	check("thread_info, too short", RPC(thread_self, 3612, 3, 9), 4);
@@ -3234,6 +3293,7 @@ static void run(const char *name, long (*how)(long nr, ...))
 	test_host();
 	test_host_statistics();
 	test_task_info();
+	test_task_info_new();
 	test_notifications();
 	test_names();
 	test_port_sets();

@@ -246,6 +246,89 @@ static void basic_info(u32 *info, bool wide, u64 resident)
 	info[4] = POLICY_TIMESHARE;
 }
 
+static void task_basic_info(u32 *info)
+{
+	u64 size = (u64)current->mm->total_vm << PAGE_SHIFT, resident = resident_size();
+	struct usage usage;
+
+	get_usage(&usage);
+	put64(info, size);
+	put64(info + 2, resident);
+	put64(info + 4, max(resident, (u64)get_mm_hiwater_rss(current->mm) << PAGE_SHIFT));
+	put_time(info + 6, usage.past_user);
+	put_time(info + 8, usage.past_system);
+	info[10] = POLICY_TIMESHARE;
+	info[11] = 0;	/* Not suspended */
+}
+
+static u64 memory_of_kind(int kind)
+{
+	return (u64)get_mm_counter_sum(current->mm, kind) << PAGE_SHIFT;
+}
+
+/*
+ * What is in memory, by where it goes when memory is short: "internal" to swap,
+ * "external" back to its file. Swap takes the place of the compressor. Linux
+ * only keeps the peak of the total, so the others are what there is now.
+ *
+ * XNU has added to the end several times. It fills the largest version that
+ * there is room for, and says which with the size.
+ */
+static int task_vm_info(u32 *info, u32 *count)
+{
+	static const u8 revisions[] = {
+		TASK_VM_INFO_REV5_COUNT, TASK_VM_INFO_REV4_COUNT, TASK_VM_INFO_REV3_COUNT,
+		TASK_VM_INFO_REV2_COUNT, TASK_VM_INFO_REV1_COUNT, TASK_VM_INFO_REV0_COUNT,
+	};
+	u64 internal = memory_of_kind(MM_ANONPAGES) + memory_of_kind(MM_SHMEMPAGES);
+	u64 external = memory_of_kind(MM_FILEPAGES), swapped = memory_of_kind(MM_SWAPENTS);
+	struct mm_struct *mm = current->mm;
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(revisions) && *count < revisions[i]; i++)
+		;
+	if (i == ARRAY_SIZE(revisions))
+		return KERN_INVALID_ARGUMENT;
+	*count = revisions[i];
+
+	/* No device, nothing reusable or volatile, no other account, no limit */
+	memset(info, 0, *count * sizeof(*info));
+	put64(info, (u64)mm->total_vm << PAGE_SHIFT);
+	info[2] = READ_ONCE(mm->map_count);
+	info[3] = PAGE_SIZE;
+	put64(info + 4, internal + external);
+	put64(info + 6, max(internal + external, (u64)get_mm_hiwater_rss(mm) << PAGE_SHIFT));
+	put64(info + 12, internal);
+	put64(info + 14, internal);
+	put64(info + 16, external);
+	put64(info + 18, external);
+	put64(info + 30, swapped);
+	put64(info + 32, swapped);
+	put64(info + 34, swapped);
+	if (*count >= TASK_VM_INFO_REV1_COUNT)
+		put64(info + 36, internal + swapped);
+	if (*count >= TASK_VM_INFO_REV2_COUNT)
+		put64(info + 40, TASK_SIZE);
+	if (*count >= TASK_VM_INFO_REV3_COUNT)
+		put64(info + 42, internal + swapped);
+	return KERN_SUCCESS;
+}
+
+/* The same as in the trailer of a message that it sends */
+static void audit_token(u32 *info)
+{
+	struct user_namespace *ns = current_user_ns();
+	const struct cred *cred = current_cred();
+
+	darwin_audit_ids(&info[0], (s32 *)&info[6]);
+	info[1] = from_kuid_munged(ns, cred->euid);
+	info[2] = from_kgid_munged(ns, cred->egid);
+	info[3] = from_kuid_munged(ns, cred->uid);
+	info[4] = from_kgid_munged(ns, cred->gid);
+	info[5] = task_tgid_vnr(current);
+	info[7] = 0;
+}
+
 int mach_task_info(u32 flavor, u32 *info, u32 *count)
 {
 	static const u8 counts[] = {
@@ -255,9 +338,24 @@ int mach_task_info(u32 flavor, u32 *info, u32 *count)
 		[TASK_BASIC_INFO_32] = 8,
 		[TASK_BASIC_INFO_64] = 10,
 		[TASK_BASIC2_INFO_32] = 8,
+		[TASK_SECURITY_TOKEN] = 2,
+		[TASK_AUDIT_TOKEN] = 8,
+		[MACH_TASK_BASIC_INFO] = 12,
+		[TASK_FLAGS_INFO] = 1,
 	};
 	struct usage usage;
 	u64 most;
+
+	if (flavor == TASK_VM_INFO || flavor == TASK_VM_INFO_PURGEABLE)
+		return task_vm_info(info, count);
+
+	/* On arm64, the older number is for 32 bits and there is another */
+	if (IS_ENABLED(CONFIG_ARM64) && flavor == TASK_BASIC_INFO_64)
+		flavor = TASK_BASIC_INFO_32;
+	else if (IS_ENABLED(CONFIG_ARM64) && flavor == TASK_BASIC_INFO_64_2)
+		flavor = TASK_BASIC_INFO_64;
+	else if (flavor == TASK_BASIC_INFO_64_2)
+		return KERN_INVALID_ARGUMENT;
 
 	if (flavor >= ARRAY_SIZE(counts) || !counts[flavor] || *count < counts[flavor])
 		return KERN_INVALID_ARGUMENT;
@@ -272,6 +370,19 @@ int mach_task_info(u32 flavor, u32 *info, u32 *count)
 		/* The most that it was */
 		most = (u64)get_mm_hiwater_rss(current->mm) << PAGE_SHIFT;
 		basic_info(info, false, max(most, resident_size()));
+		return KERN_SUCCESS;
+	case MACH_TASK_BASIC_INFO:
+		task_basic_info(info);
+		return KERN_SUCCESS;
+	case TASK_SECURITY_TOKEN:
+		info[0] = from_kuid_munged(current_user_ns(), current_euid());
+		info[1] = from_kgid_munged(current_user_ns(), current_egid());
+		return KERN_SUCCESS;
+	case TASK_AUDIT_TOKEN:
+		audit_token(info);
+		return KERN_SUCCESS;
+	case TASK_FLAGS_INFO:
+		info[0] = mach_is_64bit() ? TF_LP64 | TF_64B_DATA : 0;
 		return KERN_SUCCESS;
 	}
 	get_usage(&usage);
@@ -337,6 +448,37 @@ static void thread_priorities(u32 *info)
 	info[4] = -1;
 }
 
+/* Times in ns, what the basic information has, priorities and the name */
+static void thread_extended_info(struct task_struct *task, u32 suspended, u32 *info)
+{
+	u32 basic[THREAD_BASIC_INFO_COUNT], priorities[THREAD_SCHED_TIMESHARE_INFO_COUNT];
+	char name[TASK_COMM_LEN], process[TASK_COMM_LEN];
+	u64 user, system;
+
+	thread_basic_info(task, suspended, basic);
+	thread_priorities(priorities);
+	task_cputime_adjusted(task, &user, &system);
+	put64(info, user);
+	put64(info + 2, system);
+	info[4] = basic[4];
+	info[5] = basic[5];
+	info[6] = basic[6];
+	info[7] = basic[7];
+	info[8] = basic[9];
+	info[9] = priorities[2];
+	info[10] = priorities[1];
+	info[11] = priorities[0];
+
+	/* Linux gives a new thread the name of its creator, and Darwin none */
+	memset(info + 12, 0, 64);
+	get_task_comm(name, task);
+	rcu_read_lock();
+	get_task_comm(process, READ_ONCE(task->group_leader));
+	rcu_read_unlock();
+	if (strcmp(name, process))
+		strscpy((char *)(info + 12), name, 64);
+}
+
 int mach_thread_info(struct mach_port *port, u32 flavor, u32 *info, u32 *count)
 {
 	struct task_struct *task;
@@ -361,6 +503,15 @@ int mach_thread_info(struct mach_port *port, u32 flavor, u32 *info, u32 *count)
 		mach_unlock();
 		thread_basic_info(task, suspended, info);
 		*count = THREAD_BASIC_INFO_COUNT;
+		break;
+	case THREAD_EXTENDED_INFO:
+		if (*count < THREAD_EXTENDED_INFO_COUNT)
+			goto invalid;
+		mach_lock();
+		suspended = port->suspended;
+		mach_unlock();
+		thread_extended_info(task, suspended, info);
+		*count = THREAD_EXTENDED_INFO_COUNT;
 		break;
 	case THREAD_IDENTIFIER_INFO:
 		if (*count < THREAD_IDENTIFIER_INFO_COUNT)

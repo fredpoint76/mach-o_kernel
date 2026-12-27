@@ -259,6 +259,8 @@ struct mig_ndr_record {
 #define THREAD_BASIC_INFO_COUNT		10
 #define THREAD_IDENTIFIER_INFO		4
 #define THREAD_IDENTIFIER_INFO_COUNT	6
+#define THREAD_EXTENDED_INFO		5
+#define THREAD_EXTENDED_INFO_COUNT	28	/* With a name of 64 bytes */
 #define THREAD_SCHED_TIMESHARE_INFO	10
 #define THREAD_SCHED_TIMESHARE_INFO_COUNT 5
 #define THREAD_SCHED_RR_INFO		11
@@ -276,6 +278,22 @@ struct mig_ndr_record {
 #define TASK_BASIC_INFO_32		4
 #define TASK_BASIC_INFO_64		5
 #define TASK_BASIC2_INFO_32		6
+#define TASK_SECURITY_TOKEN		13
+#define TASK_AUDIT_TOKEN		15
+#define TASK_BASIC_INFO_64_2		18	/* What arm64 uses instead of 5 */
+#define MACH_TASK_BASIC_INFO		20
+#define TASK_VM_INFO			22
+#define TASK_VM_INFO_PURGEABLE		23
+#define TASK_FLAGS_INFO			28
+#define TF_LP64				0x1	/* 64-bit addresses */
+#define TF_64B_DATA			0x2	/* 64-bit registers */
+/* The sizes that TASK_VM_INFO has had */
+#define TASK_VM_INFO_REV0_COUNT		36
+#define TASK_VM_INFO_REV1_COUNT		38	/* What the memory costs */
+#define TASK_VM_INFO_REV2_COUNT		42	/* Limits of the addresses */
+#define TASK_VM_INFO_REV3_COUNT		84	/* Accounts by kind of memory */
+#define TASK_VM_INFO_REV4_COUNT		86	/* Before the limit is reached */
+#define TASK_VM_INFO_REV5_COUNT		87	/* Pages that were decompressed */
 
 /* host_statistics() */
 #define HOST_LOAD_INFO			1
