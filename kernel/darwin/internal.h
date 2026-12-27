@@ -28,6 +28,7 @@ struct ktermios;
 struct path;
 struct pid;
 struct rusage;
+struct super_block;
 struct task_struct;
 
 #define DARWIN_MAX_ARGS		8
@@ -234,6 +235,14 @@ s64 darwin_getfsstat(struct darwin_call *call);
 s64 darwin_getfsstat64(struct darwin_call *call);
 s64 darwin_getattrlist(struct darwin_call *call);
 s64 darwin_fgetattrlist(struct darwin_call *call);
+s64 darwin_getxattr(struct darwin_call *call);
+s64 darwin_fgetxattr(struct darwin_call *call);
+s64 darwin_setxattr(struct darwin_call *call);
+s64 darwin_fsetxattr(struct darwin_call *call);
+s64 darwin_removexattr(struct darwin_call *call);
+s64 darwin_fremovexattr(struct darwin_call *call);
+s64 darwin_listxattr(struct darwin_call *call);
+s64 darwin_flistxattr(struct darwin_call *call);
 s64 darwin_mkfifo(struct darwin_call *call);
 s64 darwin_unlink(struct darwin_call *call);
 s64 darwin_delete(struct darwin_call *call);
@@ -244,6 +253,7 @@ s64 darwin_fchmod_extended(struct darwin_call *call);
 s64 darwin_utimes(struct darwin_call *call);
 s64 darwin_futimes(struct darwin_call *call);
 int darwin_get_path(int fd, u64 uaddr);
+bool darwin_has_xattrs(const struct super_block *sb);
 
 /* Error numbers */
 #define DARWIN_EAGAIN		35

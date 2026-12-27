@@ -66,7 +66,8 @@ static const u8 errno_table[] = {
 	[ENOMSG]		= 91,
 	[EIDRM]			= 90,
 	[ENOSTR]		= 99,
-	[ENODATA]		= 96,
+	/* ENOATTR, the name that extended attributes have for it */
+	[ENODATA]		= 93,
 	[ETIME]			= 101,
 	[ENOSR]			= 98,
 	[EREMOTE]		= 71,

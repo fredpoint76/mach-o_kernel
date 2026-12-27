@@ -369,6 +369,8 @@ static enum attr_state put_capabilities(struct attr_value *v, const struct attr_
 	}
 
 	has[1] = INT_ATTRLIST | INT_ADVLOCK | INT_FLOCK;
+	if (darwin_has_xattrs(root->d_sb))
+		has[1] |= INT_EXTENDED_ATTR;
 	known[1] = has[1] | INT_SEARCHFS | INT_READDIRATTR | INT_EXCHANGEDATA |
 		   INT_COPYFILE | INT_VOL_RENAME | INT_EXTENDED_SECURITY |
 		   INT_NAMEDSTREAMS | INT_EXTENDED_ATTR;
