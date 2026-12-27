@@ -502,6 +502,7 @@ static const struct darwin_sysent sysent[] = {
 	[442]	= HANDLER("ip", darwin_close),
 	[443]	= HANDLER("pi", darwin_guarded_kqueue),
 	[444]	= HANDLER("ipipip", darwin_change_fdguard),
+	[461]	= HANDLER("ipppq", darwin_getattrlistbulk),
 	[462]	= HANDLER("ipipi", darwin_clonefile),
 	[463]	= HANDLER("ipii", darwin_openat),
 	[464]	= HANDLER("ipii", darwin_openat),

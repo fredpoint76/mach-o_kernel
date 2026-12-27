@@ -19,6 +19,7 @@
 #include <linux/mount.h>
 #include <linux/namei.h>
 #include <linux/path.h>
+#include <linux/sizes.h>
 #include <linux/slab.h>
 #include <linux/stat.h>
 #include <linux/string.h>
@@ -34,7 +35,13 @@
 #define FSOPT_REPORT_FULLSIZE	0x4
 #define FSOPT_PACK_INVAL_ATTRS	0x8
 
-/* In the order of struct attrlist. Forks have none. */
+#define FSOPT_ATTR_CMN_EXTENDED	0x20
+#define FSOPT_LIST_SNAPSHOT	0x40
+
+/*
+ * In the order of struct attrlist. Forks have none, but since OS X 10.10, an option
+ * uses theirs for more attributes that all kinds of files have.
+ */
 enum attr_group { CMN, VOL, DIR, REG, FORK, NR_GROUPS };
 
 #define CMN_NAME		0x00000001
@@ -56,6 +63,8 @@ enum attr_group { CMN, VOL, DIR, REG, FORK, NR_GROUPS };
 #define CMN_GRPID		0x00010000
 #define CMN_ACCESSMASK		0x00020000
 #define CMN_FLAGS		0x00040000
+#define CMN_GEN_COUNT		0x00080000	/* these two only with the option */
+#define CMN_DOCUMENT_ID		0x00100000
 #define CMN_USERACCESS		0x00200000
 #define CMN_EXTENDED_SECURITY	0x00400000
 #define CMN_UUID		0x00800000
@@ -64,6 +73,8 @@ enum attr_group { CMN, VOL, DIR, REG, FORK, NR_GROUPS };
 #define CMN_PARENTID		0x04000000
 #define CMN_FULLPATH		0x08000000
 #define CMN_ADDEDTIME		0x10000000
+#define CMN_ERROR		0x20000000
+#define CMN_DATA_PROTECT_FLAGS	0x40000000
 #define CMN_RETURNED_ATTRS	0x80000000
 
 #define VOL_FSTYPE		0x00000001
@@ -101,6 +112,16 @@ enum attr_group { CMN, VOL, DIR, REG, FORK, NR_GROUPS };
 #define REG_DATAALLOCSIZE	0x00000400
 #define REG_RSRCLENGTH		0x00001000
 #define REG_RSRCALLOCSIZE	0x00002000
+
+#define EXT_RELPATH		0x00000004
+#define EXT_PRIVATESIZE		0x00000008
+#define EXT_LINKID		0x00000010
+#define EXT_NOFIRMLINKPATH	0x00000020
+#define EXT_REALDEVID		0x00000040
+#define EXT_REALFSID		0x00000080
+#define EXT_CLONEID		0x00000100
+#define EXT_EXT_FLAGS		0x00000200
+#define EXT_RECURSIVE_GENCOUNT	0x00000400
 
 /* What VOL_ATTRIBUTES announces: all that does not depend on the file system */
 #define VALID_CMN	(CMN_NAME | CMN_DEVID | CMN_FSID | CMN_OBJTYPE |	\
@@ -161,6 +182,8 @@ struct attr_source {
 	const char *name;
 	bool abi32;
 	bool volume;		/* The root of one */
+	bool extended;
+	int error;		/* If so, there is only the name */
 };
 
 enum attr_state {
@@ -344,6 +367,36 @@ static enum attr_state common_attr(const struct attr_source *src, u32 attr,
 			return ATTR_UNKNOWN;
 		put_time(v, src, (struct timespec64){});
 		return ATTR_MISSING;
+	case CMN_GEN_COUNT:
+	case CMN_DOCUMENT_ID:
+		return put_none(v, 4, src->extended ? ATTR_MISSING : ATTR_UNKNOWN);
+	case CMN_DATA_PROTECT_FLAGS:
+		return put_none(v, 4, DARWIN_MACOS11 ? ATTR_MISSING : ATTR_UNKNOWN);
+	default:
+		return ATTR_UNKNOWN;
+	}
+}
+
+static enum attr_state extended_attr(const struct attr_source *src, u32 attr,
+				     struct attr_value *v)
+{
+	switch (attr) {
+	case EXT_RELPATH:
+		put_string(v, NULL);
+		return ATTR_MISSING;
+	case EXT_LINKID:
+		return common_attr(src, CMN_FILEID, false, v);
+	case EXT_NOFIRMLINKPATH:
+		return common_attr(src, CMN_FULLPATH, false, v);
+	case EXT_REALDEVID:
+		return common_attr(src, CMN_DEVID, false, v);
+	case EXT_REALFSID:
+		return common_attr(src, CMN_FSID, false, v);
+	case EXT_PRIVATESIZE:
+	case EXT_CLONEID:
+	case EXT_EXT_FLAGS:
+	case EXT_RECURSIVE_GENCOUNT:
+		return put_none(v, 8, ATTR_MISSING);
 	default:
 		return ATTR_UNKNOWN;
 	}
@@ -450,7 +503,8 @@ static enum attr_state directory_attr(const struct attr_source *src, u32 attr,
 	case DIR_ENTRYCOUNT:
 		return put_none(v, 4, ATTR_MISSING);
 	case DIR_MOUNTSTATUS:
-		return put_u32(v, src->volume);
+		/* Or what a mount hides, which is found when a directory is listed */
+		return put_u32(v, src->volume || d_mountpoint(src->path.dentry));
 	default:
 		return ATTR_UNKNOWN;
 	}
@@ -498,6 +552,8 @@ static enum attr_state get_attr(const struct attr_source *src, enum attr_group g
 		return directory_attr(src, attr, v);
 	case REG:
 		return file_attr(src, attr, v);
+	case FORK:
+		return extended_attr(src, attr, v);
 	default:
 		return ATTR_UNKNOWN;
 	}
@@ -524,13 +580,23 @@ static int pack_attrs(const struct attr_source *src, const struct darwin_attrlis
 		valid[CMN] = CMN_RETURNED_ATTRS;
 		fixed += sizeof(valid);
 	}
+	/* This one comes before all others. That there is no error is left out if possible. */
+	if (DARWIN_MACOS11 && (list->attrs[CMN] & CMN_ERROR) &&
+	    (src->error || !returned || pack)) {
+		valid[CMN] |= CMN_ERROR;
+		if (buf)
+			*(u32 *)(buf + fixed) =
+				src->error ? darwin_errno(-src->error) : 0;
+		fixed += sizeof(u32);
+	}
 
-	for (int group = CMN; group < FORK; group++) {
+	for (int group = CMN; group < (src->extended && !volume ? NR_GROUPS : FORK); group++) {
 		unsigned long attrs = list->attrs[group];
 		int bit;
 
 		if (group == CMN)
-			attrs &= ~(unsigned long)CMN_RETURNED_ATTRS;
+			attrs &= ~(unsigned long)(CMN_RETURNED_ATTRS |
+						  (DARWIN_MACOS11 ? CMN_ERROR : 0));
 		/* Those of the wrong kind are ignored */
 		if (group == (S_ISDIR(src->stat.mode) ? REG : DIR))
 			continue;
@@ -540,6 +606,12 @@ static int pack_attrs(const struct attr_source *src, const struct darwin_attrlis
 			enum attr_state state = get_attr(src, group, BIT(bit), volume, &v);
 			u32 len;
 
+			/* Only the size is right then */
+			if (src->error && !(group == CMN && BIT(bit) == CMN_NAME)) {
+				memset(v.bytes, 0, sizeof(v.bytes));
+				v.string = NULL;
+				state = ATTR_MISSING;
+			}
 			if (state == ATTR_UNKNOWN || (state == ATTR_MISSING && !returned))
 				return -EINVAL;
 			if (state == ATTR_VALID)
@@ -598,7 +670,9 @@ static int get_names(struct attr_source *src, char *buf)
 	if (strlen(name) >= DARWIN_MAXPATHLEN)
 		return -ENOSPC;
 	src->fullpath = name;
-	/* The root is its own name */
+	/* A directory that is listed gives the name, and the root is its own */
+	if (src->name)
+		return 0;
 	src->name = name[1] ? kbasename(name) : name;
 	return 0;
 }
@@ -617,65 +691,93 @@ static int get_source(struct attr_source *src, const struct darwin_attrlist *lis
 
 	ret = vfs_getattr(&src->path, &src->stat, STATX_BASIC_STATS | STATX_BTIME,
 			  AT_STATX_SYNC_AS_STAT);
-	if (!ret && (list->attrs[VOL] || (list->attrs[CMN] & CMN_FSID)))
+	if (!ret && (list->attrs[VOL] || (list->attrs[CMN] & CMN_FSID) ||
+		     (src->extended && (list->attrs[FORK] & EXT_REALFSID))))
 		ret = darwin_fill_statfs(&src->fs, &src->path);
 	if (!ret && (list->attrs[CMN] & (CMN_PAROBJID | CMN_PARENTID)))
 		ret = get_parent(src);
-	if (!ret && ((list->attrs[CMN] & (CMN_NAME | CMN_FULLPATH)) ||
-		     (list->attrs[VOL] & (VOL_NAME | VOL_MOUNTPOINT))))
+	if (!ret && ((list->attrs[CMN] & (src->name ? CMN_FULLPATH : CMN_NAME | CMN_FULLPATH)) ||
+		     (list->attrs[VOL] & (VOL_NAME | VOL_MOUNTPOINT)) ||
+		     (src->extended && (list->attrs[FORK] & EXT_NOFIRMLINKPATH))))
 		ret = get_names(src, buf);
 	return ret;
 }
 
+static int get_list(struct darwin_attrlist *list, u64 uaddr, u32 options)
+{
+	bool extended = DARWIN_MACOS11 && (options & FSOPT_ATTR_CMN_EXTENDED);
+
+	if (copy_from_user(list, (void __user *)(unsigned long)uaddr, sizeof(*list)))
+		return -EFAULT;
+	if (list->bitmapcount != NR_GROUPS)
+		return -EINVAL;
+	if (list->attrs[VOL] &&
+	    (list->attrs[DIR] || list->attrs[REG] || (list->attrs[FORK] && !extended)))
+		return -EINVAL;
+	if ((options & FSOPT_PACK_INVAL_ATTRS) &&
+	    (!(list->attrs[CMN] & CMN_RETURNED_ATTRS) || (list->attrs[FORK] && !extended)))
+		return -EINVAL;
+	return 0;
+}
+
+/* Returns a buffer with the attributes, and their size in @layout. @names is for the path. */
+static u8 *make_attrs(struct attr_source *src, const struct darwin_attrlist *list, u32 options,
+		      struct attr_layout *layout, char *names)
+{
+	u8 *buf;
+	int ret;
+
+	src->extended = DARWIN_MACOS11 && (options & FSOPT_ATTR_CMN_EXTENDED);
+	*layout = (struct attr_layout){};
+	ret = src->error ? 0 : get_source(src, list, names);
+	if (!ret)
+		ret = pack_attrs(src, list, options, layout, NULL);
+	if (ret)
+		return ERR_PTR(ret);
+	if (layout->total > ATTR_MAX_BUFFER)
+		return ERR_PTR(-ENOMEM);
+	buf = kzalloc(layout->total, GFP_KERNEL);
+	if (!buf)
+		return ERR_PTR(-ENOMEM);
+	ret = pack_attrs(src, list, options, layout, buf);
+	if (ret) {
+		kfree(buf);
+		return ERR_PTR(ret);
+	}
+	return buf;
+}
+
 static int do_getattrlist(struct darwin_call *call, const struct path *path)
 {
-	void __user *ulist = (void __user *)(unsigned long)call->args[1];
 	void __user *ubuf = (void __user *)(unsigned long)call->args[2];
 	u64 size = call->args[3];
 	u32 options = call->args[4];
 	struct attr_source *src __free(kfree) = NULL;
-	struct attr_layout layout = {};
 	char *names __free(kfree) = NULL;
-	u8 *buf __free(kfree) = NULL;
 	struct darwin_attrlist list;
+	struct attr_layout layout;
+	u8 *buf;
 	int ret;
 
-	if (copy_from_user(&list, ulist, sizeof(list)))
-		return -EFAULT;
-	if (list.bitmapcount != NR_GROUPS)
-		return -EINVAL;
-	if (list.attrs[VOL] && (list.attrs[DIR] || list.attrs[REG] || list.attrs[FORK]))
-		return -EINVAL;
-	if ((options & FSOPT_PACK_INVAL_ATTRS) &&
-	    (!(list.attrs[CMN] & CMN_RETURNED_ATTRS) || list.attrs[FORK]))
-		return -EINVAL;
-
+	ret = get_list(&list, call->args[1], options);
+	if (ret)
+		return ret;
 	src = kzalloc(sizeof(*src), GFP_KERNEL);
 	names = kmalloc(PATH_MAX, GFP_KERNEL);
 	if (!src || !names)
 		return -ENOMEM;
 	src->path = *path;
 	src->abi32 = call->abi32;
-	ret = get_source(src, &list, names);
-	if (ret)
-		return ret;
-
-	ret = pack_attrs(src, &list, options, &layout, NULL);
-	if (ret)
-		return ret;
-	if (layout.total > ATTR_MAX_BUFFER)
-		return -ENOMEM;
-	buf = kzalloc(layout.total, GFP_KERNEL);
-	if (!buf)
-		return -ENOMEM;
-	ret = pack_attrs(src, &list, options, &layout, buf);
-	if (ret)
-		return ret;
+	buf = make_attrs(src, &list, options, &layout, names);
+	if (IS_ERR(buf))
+		return PTR_ERR(buf);
 
 	/* What does not fit is cut, and only this option tells it */
 	size = min_t(u64, size, layout.total);
 	*(u32 *)buf = options & FSOPT_REPORT_FULLSIZE ? layout.total : size;
-	return copy_to_user(ubuf, buf, size) ? -EFAULT : 0;
+	ret = copy_to_user(ubuf, buf, size) ? -EFAULT : 0;
+	kfree(buf);
+	return ret;
 }
 
 /*
@@ -714,3 +816,174 @@ s64 darwin_fgetattrlist(struct darwin_call *call)
 		return -EINVAL;
 	return do_getattrlist(call, &fd_file(f)->f_path);
 }
+
+#ifdef CONFIG_DARWIN_MACOS11
+
+/*
+ * getattrlistbulk(): the attributes of all that is in a directory
+ *
+ * Nothing can be looked up while the directory is read. So its names are first
+ * collected, up to the size of a buffer, and what the program has no room for is
+ * read again by the next call.
+ */
+#define NAMES_SIZE	SZ_8K
+
+struct listed_name {
+	loff_t	offset;			/* in the directory */
+	u16	len;
+	char	name[];
+};
+
+struct names {
+	struct dir_context	ctx;
+	void			*buf;
+	unsigned int		used;
+	bool			any;	/* this is not the end of the directory */
+};
+
+static bool collect_name(struct dir_context *ctx, const char *name, int len, loff_t offset,
+			 u64 ino, unsigned int type)
+{
+	struct names *names = container_of(ctx, struct names, ctx);
+	unsigned int size = ALIGN(sizeof(struct listed_name) + len + 1, 8);
+	struct listed_name *new = names->buf + names->used;
+
+	names->any = true;
+	if (name_is_dot_dotdot(name, len))
+		return true;
+	if (size > NAMES_SIZE - names->used)
+		return false;
+	new->offset = offset;
+	new->len = len;
+	memcpy(new->name, name, len);
+	new->name[len] = '\0';
+	names->used += size;
+	return true;
+}
+
+struct bulk {
+	struct darwin_attrlist list;
+	u32 options;
+	struct attr_source src;
+	char path[PATH_MAX];
+	void __user *next;		/* where the next one goes */
+	u64 room;
+	int count;
+};
+
+/* Returns 1 if there is no more room */
+static int put_entry(struct bulk *bulk, const struct file *dir, const struct listed_name *listed)
+{
+	struct attr_source *src = &bulk->src;
+	struct attr_layout layout;
+	struct dentry *dentry;
+	u32 size;
+	u8 *buf;
+	int ret = 0;
+
+	/* What is mounted there is not looked at */
+	dentry = lookup_one_positive_unlocked(file_mnt_idmap(dir),
+					      &QSTR_LEN(listed->name, listed->len),
+					      dir->f_path.dentry);
+	if (IS_ERR(dentry))
+		return fatal_signal_pending(current) ? -EINTR : 0;
+	memset(src, 0, sizeof(*src));
+	src->path = (struct path){ .mnt = dir->f_path.mnt, .dentry = dentry };
+	src->name = listed->name;
+	buf = make_attrs(src, &bulk->list, bulk->options, &layout, bulk->path);
+	if (IS_ERR(buf)) {
+		/* The others can be fine: this one only has its name and the error */
+		src->error = PTR_ERR(buf);
+		buf = make_attrs(src, &bulk->list, bulk->options, &layout, bulk->path);
+	}
+	dput(dentry);
+	if (IS_ERR(buf))
+		return PTR_ERR(buf);
+
+	/* Each one is aligned, if there is room for that */
+	size = ALIGN(layout.total, 8);
+	if (size > bulk->room)
+		size = layout.total;
+	if (size > bulk->room) {
+		ret = 1;
+	} else {
+		*(u32 *)buf = size;
+		if (copy_to_user(bulk->next, buf, layout.total) ||
+		    clear_user(bulk->next + layout.total, size - layout.total))
+			ret = -EFAULT;
+	}
+	kfree(buf);
+	if (ret)
+		return ret;
+	bulk->next += size;
+	bulk->room -= size;
+	bulk->count++;
+	return 0;
+}
+
+/*
+ * getattrlistbulk(int dirfd, struct attrlist *list, void *buf, size_t size,
+ *		   uint64_t options)
+ *
+ * Returns how many there are in the buffer, and 0 at the end of the directory.
+ */
+s64 darwin_getattrlistbulk(struct darwin_call *call)
+{
+	struct names names = { .ctx.actor = collect_name };
+	struct bulk *bulk __free(kfree) = NULL;
+	void *buf __free(kfree) = NULL;
+	struct file *dir;
+	int ret;
+
+	CLASS(fd_pos, f)(call->args[0]);
+	if (fd_empty(f))
+		return -EBADF;
+	dir = fd_file(f);
+	if (!(dir->f_mode & FMODE_READ))
+		return -EBADF;
+	/* No file system has snapshots in the way of APFS */
+	if (call->args[4] & FSOPT_LIST_SNAPSHOT)
+		return -EINVAL;
+	if (!S_ISDIR(file_inode(dir)->i_mode))
+		return -ENOTDIR;
+
+	bulk = kzalloc_obj(*bulk);
+	buf = kmalloc(NAMES_SIZE, GFP_KERNEL);
+	if (!bulk || !buf)
+		return -ENOMEM;
+	bulk->options = call->args[4] | FSOPT_ATTR_CMN_EXTENDED;
+	bulk->next = (void __user *)(unsigned long)call->args[2];
+	bulk->room = call->args[3];
+	ret = get_list(&bulk->list, call->args[1], bulk->options);
+	if (ret)
+		return ret;
+	if (bulk->list.attrs[VOL] || !(bulk->list.attrs[CMN] & CMN_NAME) ||
+	    !(bulk->list.attrs[CMN] & CMN_RETURNED_ATTRS))
+		return -EINVAL;
+	ret = path_permission(&dir->f_path, MAY_EXEC);
+	if (ret)
+		return ret;
+
+	names.buf = buf;
+	do {
+		const struct listed_name *listed = buf;
+
+		names.used = 0;
+		names.any = false;
+		ret = iterate_dir(dir, &names.ctx);
+		while (!ret && (void *)listed < buf + names.used) {
+			ret = put_entry(bulk, dir, listed);
+			/* Read this one again. File systems can have more than a position. */
+			if (ret)
+				vfs_llseek(dir, listed->offset, SEEK_SET);
+			listed = (void *)listed +
+				 ALIGN(sizeof(*listed) + listed->len + 1, 8);
+		}
+	} while (!ret && names.any);
+
+	if (bulk->count)
+		return bulk->count;
+	return ret > 0 ? -ERANGE : ret;
+}
+
+#endif
