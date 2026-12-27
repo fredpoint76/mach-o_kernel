@@ -56,7 +56,17 @@ struct darwin_sysent {
 	short		linux64;
 };
 
+#define HANDLER(types, handler)	{ .args = types, .fn = handler }
+#define LINUX2(types, name32, name64) \
+	{ .args = types, .linux32 = DARWIN_NR32(name32), .linux64 = DARWIN_NR64(name64) }
+#define LINUX(types, name)	LINUX2(types, name, name)
+
+/* Whether programs are for macOS 11, as opposed to Mac OS X 10.4 to 10.7 */
+#define DARWIN_MACOS11		IS_ENABLED(CONFIG_DARWIN_MACOS11)
+
 const struct darwin_sysent *darwin_sysent_lookup(unsigned int nr);
+/* macos11.c: the ones that Mac OS X 10.7 does not have, or not in the same way */
+const struct darwin_sysent *darwin_macos11_lookup(unsigned int nr);
 long darwin_mach_trap(unsigned int nr, struct pt_regs *regs);
 int darwin_mach_semwait(u32 wait, u32 signal, const ktime_t *timeout);
 void darwin_mach_thread_exit(u32 port, u32 sem);
@@ -166,6 +176,13 @@ static inline s64 darwin_netif_sysctl(struct darwin_call *call)
 }
 #endif
 
+/* syscalls.c */
+s64 darwin_open_at(struct darwin_call *call, int dfd, u64 path, int dflags, umode_t mode);
+s64 darwin_put_stat(struct darwin_call *call, const struct kstat *stat, u64 uaddr, bool ino64);
+s64 darwin_gettimeofday(struct darwin_call *call);
+s64 darwin_close(struct darwin_call *call);
+s64 darwin_csops(struct darwin_call *call);
+
 /* spawn.c */
 s64 darwin_posix_spawn(struct darwin_call *call);
 
@@ -226,6 +243,7 @@ void darwin_arch_start_workq(struct task_struct *task, bool abi32);
 
 /* sysctl.c, ioctl.c and files.c */
 s64 darwin_sysctl(struct darwin_call *call);
+s64 darwin_sysctlbyname(struct darwin_call *call);
 s64 darwin_gethostuuid(struct darwin_call *call);
 int darwin_sysctl_result(struct darwin_call *call, const void *data, size_t size);
 s64 darwin_ioctl(struct darwin_call *call);
@@ -239,6 +257,7 @@ s64 darwin_fstatfs64(struct darwin_call *call);
 s64 darwin_getfsstat(struct darwin_call *call);
 s64 darwin_getfsstat64(struct darwin_call *call);
 s64 darwin_getattrlist(struct darwin_call *call);
+s64 darwin_getattrlist_at(struct darwin_call *call, int dfd);
 s64 darwin_fgetattrlist(struct darwin_call *call);
 s64 darwin_getxattr(struct darwin_call *call);
 s64 darwin_fgetxattr(struct darwin_call *call);

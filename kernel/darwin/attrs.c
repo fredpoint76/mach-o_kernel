@@ -684,11 +684,16 @@ static int do_getattrlist(struct darwin_call *call, const struct path *path)
  */
 s64 darwin_getattrlist(struct darwin_call *call)
 {
+	return darwin_getattrlist_at(call, AT_FDCWD);
+}
+
+s64 darwin_getattrlist_at(struct darwin_call *call, int dfd)
+{
 	const char __user *name = (const char __user *)(unsigned long)call->args[0];
 	struct path path;
 	int ret;
 
-	ret = user_path_at(AT_FDCWD, name,
+	ret = user_path_at(dfd, name,
 			   call->args[4] & FSOPT_NOFOLLOW ? 0 : LOOKUP_FOLLOW, &path);
 	if (ret)
 		return ret;

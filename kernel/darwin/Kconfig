@@ -19,6 +19,11 @@ config DARWIN_SYSCALLS
 
 	  If unsure, say N.
 
+# There is no older system for ARM64: where the ABI has changed since Mac OS X 10.7,
+# its programs expect the new one.
+config DARWIN_MACOS11
+	def_bool DARWIN_SYSCALLS && ARM64
+
 config DARWIN_MACH
 	tristate "Mach traps for Darwin processes"
 	depends on DARWIN_SYSCALLS && 64BIT

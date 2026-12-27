@@ -97,10 +97,9 @@ static int lock_and_truncate(struct darwin_call *call, int fd, int dflags)
 	return ksys_ftruncate(fd, 0, 0);
 }
 
-static s64 darwin_open(struct darwin_call *call)
+s64 darwin_open_at(struct darwin_call *call, int dfd, u64 upath, int dflags, umode_t mode)
 {
-	const char __user *path = user_ptr(call->args[0]);
-	int dflags = call->args[1], mode = call->args[2];
+	const char __user *path = user_ptr(upath);
 	int flags = darwin_to_linux_open_flags(dflags);
 	bool lock = dflags & (DARWIN_O_SHLOCK | DARWIN_O_EXLOCK);
 	s64 fd, ret;
@@ -116,9 +115,9 @@ static s64 darwin_open(struct darwin_call *call)
 	if (lock)
 		flags &= ~O_TRUNC;
 
-	fd = do_sys_open(AT_FDCWD, path, flags, mode);
+	fd = do_sys_open(dfd, path, flags, mode);
 	if (fd == -ELOOP && (dflags & DARWIN_O_SYMLINK))
-		return do_sys_open(AT_FDCWD, path, O_PATH | O_NOFOLLOW | (flags & O_CLOEXEC), 0);
+		return do_sys_open(dfd, path, O_PATH | O_NOFOLLOW | (flags & O_CLOEXEC), 0);
 	if (fd < 0 || !lock || (flags & O_PATH))
 		return fd;
 
@@ -130,7 +129,12 @@ static s64 darwin_open(struct darwin_call *call)
 	return fd;
 }
 
-static s64 darwin_close(struct darwin_call *call)
+static s64 darwin_open(struct darwin_call *call)
+{
+	return darwin_open_at(call, AT_FDCWD, call->args[0], call->args[1], call->args[2]);
+}
+
+s64 darwin_close(struct darwin_call *call)
 {
 	s64 ret = LINUX_CALL(call, close);
 
@@ -252,16 +256,12 @@ static s64 darwin_wait4(struct darwin_call *call)
 	return pid;
 }
 
-static s64 do_stat(struct darwin_call *call, int error, struct kstat *stat,
-		   bool ino64)
+s64 darwin_put_stat(struct darwin_call *call, const struct kstat *stat, u64 uaddr, bool ino64)
 {
 	union darwin_stat_buf buf;
-	size_t size;
+	size_t size = darwin_fill_stat(&buf, stat, call->abi32, ino64);
 
-	if (error)
-		return error;
-	size = darwin_fill_stat(&buf, stat, call->abi32, ino64);
-	return copy_to_user(user_ptr(call->args[1]), &buf, size) ? -EFAULT : 0;
+	return copy_to_user(user_ptr(uaddr), &buf, size) ? -EFAULT : 0;
 }
 
 static s64 stat_path(struct darwin_call *call, int flags, bool ino64)
@@ -269,7 +269,7 @@ static s64 stat_path(struct darwin_call *call, int flags, bool ino64)
 	struct kstat stat;
 	int error = vfs_fstatat(AT_FDCWD, user_ptr(call->args[0]), &stat, flags);
 
-	return do_stat(call, error, &stat, ino64);
+	return error ?: darwin_put_stat(call, &stat, call->args[1], ino64);
 }
 
 static s64 stat_fd(struct darwin_call *call, bool ino64)
@@ -277,7 +277,7 @@ static s64 stat_fd(struct darwin_call *call, bool ino64)
 	struct kstat stat;
 	int error = vfs_fstat(call->args[0], &stat);
 
-	return do_stat(call, error, &stat, ino64);
+	return error ?: darwin_put_stat(call, &stat, call->args[1], ino64);
 }
 
 static s64 darwin_stat(struct darwin_call *call)
@@ -559,7 +559,7 @@ static s64 darwin_ftruncate(struct darwin_call *call)
  * XNU of the time of Mac OS X 10.4 to 10.6 returns the time in registers, which
  * the libSystem stub stores. Later versions write it. Do both.
  */
-static s64 darwin_gettimeofday(struct darwin_call *call)
+s64 darwin_gettimeofday(struct darwin_call *call)
 {
 	struct timespec64 ts;
 	int error = 0;
@@ -1216,7 +1216,7 @@ static s64 darwin_setitimer(struct darwin_call *call)
 #define DARWIN_CS_OPS_KILL	3
 
 /* No program has a valid signature, and none is checked */
-static s64 darwin_csops(struct darwin_call *call)
+s64 darwin_csops(struct darwin_call *call)
 {
 	u32 ops = call->args[1];
 
@@ -1231,11 +1231,6 @@ static s64 darwin_csops(struct darwin_call *call)
 		return put_user(0, (u32 __user *)user_ptr(call->args[2]));
 	return 0;
 }
-
-#define HANDLER(types, handler)	{ .args = types, .fn = handler }
-#define LINUX2(types, name32, name64) \
-	{ .args = types, .linux32 = DARWIN_NR32(name32), .linux64 = DARWIN_NR64(name64) }
-#define LINUX(types, name)	LINUX2(types, name, name)
 
 static const struct darwin_sysent darwin_sysent[] = {
 	[1]	= LINUX("i", exit_group),
@@ -1449,6 +1444,12 @@ static const struct darwin_sysent darwin_sysent[] = {
 
 const struct darwin_sysent *darwin_sysent_lookup(unsigned int nr)
 {
+	if (DARWIN_MACOS11) {
+		const struct darwin_sysent *ent = darwin_macos11_lookup(nr);
+
+		if (ent)
+			return ent;
+	}
 	if (nr >= ARRAY_SIZE(darwin_sysent))
 		return NULL;
 	nr = array_index_nospec(nr, ARRAY_SIZE(darwin_sysent));

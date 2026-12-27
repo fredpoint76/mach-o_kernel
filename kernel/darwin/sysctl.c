@@ -26,24 +26,39 @@
 #include <linux/utsname.h>
 
 #include <asm/darwin.h>
+#ifdef CONFIG_DARWIN_MACOS11
+#include <asm/cpufeature.h>
+#endif
 #include <crypto/sha2.h>
 
 #include <generated/utsrelease.h>
 
 #include "internal.h"
 
-/*
- * What the process believes to run on. The binaries that are targeted come from
- * Mac OS X 10.4 to 10.6: announce the last update of 10.6.
- */
 #define OS_TYPE		"Darwin"
-#define OS_RELEASE	"10.8.0"
-#define OS_BUILD	"10K549"
 #define OS_REVISION	199506
 #define OS_POSIX	200112
 
-#define CPU_TYPE_X86	7
-#define CPU_SUBTYPE_X86	4	/* CPU_SUBTYPE_X86_ARCH1 */
+/*
+ * What the process believes to run on. On x86, the binaries that are targeted
+ * come from Mac OS X 10.4 to 10.6: announce the last update of 10.6. On ARM64,
+ * there is nothing before macOS 11: announce its last update.
+ */
+#ifdef CONFIG_DARWIN_MACOS11
+#define OS_RELEASE	"20.6.0"
+#define OS_VERSION	"11.7.10"
+#define OS_BUILD	"20G1427"
+#define CPU_TYPE	0x0100000c	/* CPU_TYPE_ARM64 */
+#define CPU_SUBTYPE	0		/* CPU_SUBTYPE_ARM64_ALL */
+#define MACHINE64	"arm64"
+#else
+#define OS_RELEASE	"10.8.0"
+#define OS_VERSION	"10.6.8"
+#define OS_BUILD	"10K549"
+#define CPU_TYPE	7		/* CPU_TYPE_X86 */
+#define CPU_SUBTYPE	4		/* CPU_SUBTYPE_X86_ARCH1 */
+#define MACHINE64	"x86_64"
+#endif
 
 /* First number of a name */
 #define D_CTL_SYSCTL	0
@@ -96,6 +111,7 @@ enum {
 	D_KERN_BOOTARGS		= KERN(AUTO(0)),
 	D_KERN_WQ_THREADS	= KERN(AUTO(1)),
 	D_KERN_WQ_ACTIVE	= KERN(AUTO(2)),
+	D_KERN_OSPRODUCTVERSION	= KERN(AUTO(3)),
 
 	D_VM_LOADAVG		= VM(2),
 
@@ -122,6 +138,11 @@ enum {
 	D_HW_LOGICALCPU_MAX	= HW(AUTO(6)),
 	D_HW_PAGESIZE		= HW(AUTO(7)),
 	D_HW_CACHELINESIZE	= HW(AUTO(8)),
+	D_HW_TBFREQUENCY	= HW(AUTO(9)),
+	D_HW_ARM64		= HW(AUTO(10)),
+	D_HW_NEON		= HW(AUTO(11)),
+	D_HW_CRC32		= HW(AUTO(12)),
+	D_HW_ATOMICS		= HW(AUTO(13)),
 };
 
 enum kind {
@@ -168,6 +189,14 @@ static const struct darwin_sysctl {
 	{ "kern.bootargs",		D_KERN_BOOTARGS,	KIND_STRING },
 	{ "kern.wq_max_threads",	D_KERN_WQ_THREADS,	KIND_INT },
 	{ "kern.wq_max_constrained_threads", D_KERN_WQ_ACTIVE,	KIND_INT },
+#ifdef CONFIG_DARWIN_MACOS11
+	{ "kern.osproductversion",	D_KERN_OSPRODUCTVERSION, KIND_STRING },
+	{ "hw.tbfrequency",		D_HW_TBFREQUENCY,	KIND_QUAD },
+	{ "hw.optional.arm64",		D_HW_ARM64,		KIND_INT },
+	{ "hw.optional.neon",		D_HW_NEON,		KIND_INT },
+	{ "hw.optional.armv8_crc32",	D_HW_CRC32,		KIND_INT },
+	{ "hw.optional.armv8_1_atomics", D_HW_ATOMICS,		KIND_INT },
+#endif
 	{ "vfs.generic.noremotehang",	D_VFS_NOREMOTEHANG,	KIND_HINT },
 	{ "vm.loadavg",			D_VM_LOADAVG,		KIND_STRUCT },
 	{ "hw.machine",			D_HW_MACHINE,		KIND_STRING },
@@ -293,11 +322,23 @@ static u64 get_number(u32 id)
 	case D_HW_CACHELINESIZE:
 		return cache_line_size();
 	case D_HW_CPUTYPE:
-		return CPU_TYPE_X86;
+		return CPU_TYPE;
 	case D_HW_CPUSUBTYPE:
-		return CPU_SUBTYPE_X86;
+		return CPU_SUBTYPE;
 	case D_HW_CPU64BIT:
 		return IS_ENABLED(CONFIG_64BIT);
+#ifdef CONFIG_DARWIN_MACOS11
+	case D_HW_TBFREQUENCY:
+		/* The unit of mach_absolute_time() is what the traps make it */
+		return NSEC_PER_SEC;
+	case D_HW_ARM64:
+	case D_HW_NEON:
+		return 1;
+	case D_HW_CRC32:
+		return cpu_have_named_feature(CRC32);
+	case D_HW_ATOMICS:
+		return cpu_have_named_feature(ATOMICS);
+#endif
 	}
 	/* Including the PowerPC emulation (D_KERN_CLASSIC), which is not in use */
 	return 0;
@@ -320,6 +361,9 @@ static void get_string(u32 id, bool abi32, char *buf, size_t size)
 	case D_KERN_OSVERSION:
 		strscpy(buf, OS_BUILD, size);
 		break;
+	case D_KERN_OSPRODUCTVERSION:
+		strscpy(buf, OS_VERSION, size);
+		break;
 	case D_KERN_HOSTNAME:
 		down_read(&uts_sem);
 		strscpy(buf, utsname()->nodename, size);
@@ -331,7 +375,7 @@ static void get_string(u32 id, bool abi32, char *buf, size_t size)
 		up_read(&uts_sem);
 		break;
 	case D_HW_MACHINE:
-		strscpy(buf, abi32 ? "i386" : "x86_64", size);
+		strscpy(buf, abi32 ? "i386" : MACHINE64, size);
 		break;
 	case D_HW_MODEL:
 		strscpy(buf, "Linux", size);
@@ -425,30 +469,36 @@ static bool wants_int(struct darwin_call *call)
 	       len == sizeof(s32);
 }
 
-static int name_to_id(struct darwin_call *call)
+static const struct darwin_sysctl *find_name(u64 uaddr, size_t len)
 {
-	const char __user *uname = (const char __user *)(unsigned long)call->args[4];
-	size_t len = call->args[5];
 	char name[64];
-	u32 id[2];
 
 	/* The size may or may not include the end of the string */
 	if (len >= sizeof(name))
-		return -ENOENT;
-	if (copy_from_user(name, uname, len))
-		return -EFAULT;
+		return ERR_PTR(-ENOENT);
+	if (copy_from_user(name, (const char __user *)(unsigned long)uaddr, len))
+		return ERR_PTR(-EFAULT);
 	name[len] = '\0';
 
 	for (int i = 0; i < ARRAY_SIZE(sysctls); i++) {
-		if (!sysctls[i].name || strcmp(sysctls[i].name, name))
-			continue;
-		id[0] = sysctls[i].id >> 16;
-		id[1] = sysctls[i].id & 0xffff;
-		return darwin_sysctl_result(call, id, sizeof(id));
+		if (sysctls[i].name && !strcmp(sysctls[i].name, name))
+			return &sysctls[i];
 	}
 	pr_debug_ratelimited("%s[%d]: Darwin sysctl %s is missing\n",
 			     current->comm, task_pid_nr(current), name);
-	return -ENOENT;
+	return ERR_PTR(-ENOENT);
+}
+
+static int name_to_id(struct darwin_call *call)
+{
+	const struct darwin_sysctl *ctl = find_name(call->args[4], call->args[5]);
+	u32 id[2];
+
+	if (IS_ERR(ctl))
+		return PTR_ERR(ctl);
+	id[0] = ctl->id >> 16;
+	id[1] = ctl->id & 0xffff;
+	return darwin_sysctl_result(call, id, sizeof(id));
 }
 
 /*
@@ -501,16 +551,15 @@ static int set_hostname(struct darwin_call *call)
 							       DARWIN_NR64(sethostname), args);
 }
 
+static s64 do_sysctl(struct darwin_call *call, const struct darwin_sysctl *ctl);
+
 /* sysctl(int *name, int namelen, void *old, size_t *oldlen, void *new, size_t newlen) */
 s64 darwin_sysctl(struct darwin_call *call)
 {
 	int __user *uname = (int __user *)(unsigned long)call->args[0];
 	u32 namelen = call->args[1];
 	const struct darwin_sysctl *ctl = NULL;
-	union sysctl_buf buf = {};
 	int name[2];
-	size_t size;
-	int ret;
 
 	if (namelen < 2 || namelen > 12)
 		return -EINVAL;
@@ -533,6 +582,22 @@ s64 darwin_sysctl(struct darwin_call *call)
 				     name[0], name[1]);
 		return -ENOENT;
 	}
+	return do_sysctl(call, ctl);
+}
+
+/* The same, with the name and its size as the first arguments */
+s64 darwin_sysctlbyname(struct darwin_call *call)
+{
+	const struct darwin_sysctl *ctl = find_name(call->args[0], call->args[1]);
+
+	return IS_ERR(ctl) ? PTR_ERR(ctl) : do_sysctl(call, ctl);
+}
+
+static s64 do_sysctl(struct darwin_call *call, const struct darwin_sysctl *ctl)
+{
+	union sysctl_buf buf = {};
+	size_t size;
+	int ret;
 
 	if (call->args[4] && ctl->kind != KIND_COMM && ctl->kind != KIND_HINT &&
 	    ctl->id != D_KERN_HOSTNAME)
