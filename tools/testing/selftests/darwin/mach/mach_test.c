@@ -2120,6 +2120,46 @@ static long set_event(long kq, u32 set, int flags, struct kevent *got)
 	return UNIX(363, kq, P(&change), 1L, P(got), got ? 1L : 0L, 0L);
 }
 
+#ifdef __aarch64__
+/* Since OS X 10.10. The messages come one by one, with their size. */
+static void test_port_events(long kq)
+{
+	struct {
+		u64 ident;
+		short filter;
+		unsigned short flags;
+		u32 qos;
+		u64 udata;
+		u32 fflags, xflags;
+		long data;
+		u64 ext[4];
+	} event = {
+		/* EV_ADD, EV_DISPATCH, EV_UDATA_SPECIFIC and EV_VANISHED, for a message */
+		.filter = -8, .flags = 0x381, .udata = 6, .fflags = 0x2 | 0x4 | 0x8,
+	}, got = {};
+	u32 port = new_port();
+
+	event.ident = port;
+	check("watch a port", UNIX(374, kq, P(&event), 1L, 0L, 0L, 0L, 0L, 1L), 0);
+	check("no message", UNIX(374, kq, 0L, 0L, P(&got), 1L, 0L, 0L, 1L), 0);
+	check("send", send_simple(port, MAKE_SEND, 1, 0, 0), 0);
+	check("message", UNIX(374, kq, 0L, 0L, P(&got), 1L, 0L, 0L, 0L), 1);
+	check("message ident", got.ident, port);
+	check("message data", got.data, port);
+	check("message is too large", got.fflags, 0x10004004);
+	check("message size", got.ext[1], 28);
+	check("only once", UNIX(374, kq, 0L, 0L, P(&got), 1L, 0L, 0L, 1L), 0);
+	check("receive", receive(port, 0, sizeof(in), 0), 0);
+	event.flags = 0x184;
+	check("enable", UNIX(374, kq, P(&event), 1L, 0L, 0L, 0L, 0L, 1L), 0);
+	check("no message", UNIX(374, kq, 0L, 0L, P(&got), 1L, 0L, 0L, 1L), 0);
+	check("destroy the port", RPC(task, 3205, port), 0);
+	check("port has vanished", UNIX(374, kq, 0L, 0L, P(&got), 1L, 0L, 0L, 0L), 1);
+	check("vanished", got.flags, 0x390);
+	check("vanished once", UNIX(374, kq, 0L, 0L, P(&got), 1L, 0L, 0L, 1L), 0);
+}
+#endif
+
 static void test_kevent(void)
 {
 	static const long no_time[2];
@@ -2132,8 +2172,12 @@ static void test_kevent(void)
 	insert_member(a, set);
 	insert_member(b, set);
 
+#ifdef __aarch64__
+	test_port_events(kq);
+#else
 	check("watch a port", set_event(kq, a, 1, &got), 1);
 	check("watch a port, error", got.data, 45);
+#endif
 	check("watch nothing", set_event(kq, 0x7777, 1, &got), 1);
 	check("watch nothing, error", got.data, 2);
 	check("watch", set_event(kq, set, 1, 0), 0);
