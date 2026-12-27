@@ -103,6 +103,14 @@ int darwin_arch_setup_mm(void)
 	return darwin_map_commpage();
 }
 
+static void set_thread_data(u64 data)
+{
+	if (data & DARWIN_CPU_MASK)
+		return;
+	/* As on XNU, an invalid address counts as 0 */
+	current->thread.uw.tp2_value = data < TASK_SIZE ? data : 0;
+}
+
 static void set_thread_start(struct pt_regs *regs, u64 pc, u64 sp)
 {
 	start_thread_common(regs, pc, PSR_MODE_EL0t | (regs->pstate & PSR_SSBS_BIT));
@@ -119,6 +127,8 @@ void darwin_arch_start_thread(const struct darwin_thread_regs *start, bool abi32
 	set_thread_start(regs, start->ip, start->sp);
 	for (int i = 0; i < ARRAY_SIZE(start->args); i++)
 		regs->regs[i] = start->args[i];
+	if (start->data)
+		set_thread_data(start->data);
 }
 
 /* A new thread, which has not run yet, starts with darwin_workq_start() */
@@ -199,18 +209,13 @@ static void flush_cache(unsigned long start, unsigned long size)
 /* These calls have no way to fail */
 static void platform_call(struct pt_regs *regs)
 {
-	u64 data = regs->regs[0];
-
 	switch ((u32)regs->regs[3]) {
 	case PLATFORM_FLUSH_ICACHE:
 	case PLATFORM_FLUSH_DCACHE:
 		flush_cache(regs->regs[0], regs->regs[1]);
 		break;
 	case PLATFORM_SET_CTHREAD:
-		if (data & DARWIN_CPU_MASK)
-			break;
-		/* As on XNU, an invalid address counts as 0 */
-		current->thread.uw.tp2_value = data < TASK_SIZE ? data : 0;
+		set_thread_data(regs->regs[0]);
 		break;
 	case PLATFORM_GET_CTHREAD:
 		regs->regs[0] = current->thread.uw.tp2_value;

@@ -467,6 +467,7 @@ static const struct darwin_sysent sysent[] = {
 	[474]	= HANDLER("pip", darwin_symlinkat),
 	[475]	= HANDLER("ipi", darwin_mkdirat),
 	[476]	= HANDLER("ippppp", darwin_getattrlistat),
+	[478]	= HANDLER("pppp", darwin_bsdthread_ctl),
 	[482]	= HANDLER("", darwin_thread_selfusage),
 	[483]	= HANDLER("ipp", darwin_csrctl),
 	[484]	= HANDLER("ppiiiii", darwin_guarded_open_dprotected),
@@ -475,6 +476,8 @@ static const struct darwin_sysent sysent[] = {
 	[487]	= HANDLER("ippi", darwin_guarded_writev),
 	[488]	= HANDLER("ipipi", darwin_renameatx),
 	[500]	= HANDLER("pp", darwin_getentropy),
+	[515]	= HANDLER("ipqi", darwin_ulock_wait),
+	[516]	= HANDLER("ipq", darwin_ulock_wake),
 	[517]	= HANDLER("iipi", darwin_clonefile),
 	[520]	= HANDLER("iiqpipq", darwin_terminate_with_payload),
 	[521]	= HANDLER("iqpipq", darwin_abort_with_payload),
@@ -483,6 +486,7 @@ static const struct darwin_sysent sysent[] = {
 	[541]	= LINUX("ipiq", pwritev),
 	[542]	= LINUX("ipiq", preadv),
 	[543]	= LINUX("ipiq", pwritev),
+	[544]	= HANDLER("ipqqq", darwin_ulock_wait2),
 	[545]	= HANDLER("iiiiqqpi", darwin_proc_info_extended_id),
 };
 

@@ -10,6 +10,9 @@
  * A work queue is a pool of such threads that the kernel starts when there are
  * items to run and processors to run them. An item is only a pointer here, that
  * another function of Libc gets. That thread then asks for the next one.
+ *
+ * Since OS X 10.10, there are no more items: Libc asks for a number of threads with
+ * a quality of service, and knows by itself what they have to do.
  */
 #include <linux/cpumask.h>
 #include <linux/darwin.h>
@@ -39,11 +42,84 @@
 
 /* Flags of bsdthread_create() */
 #define THREAD_CUSTOM		0x01000000	/* the caller has made the stack */
+#define THREAD_SETSCHED		0x02000000
+#define THREAD_QOS		0x08000000	/* the low bits are a priority */
+#define THREAD_DATA_SET		0x10000000	/* for the thread: it has its data */
+#define THREAD_SUSPENDED	0x20000000
+#define THREAD_QOS_MASK		0x00ffffff
 
-/* Commands of workq_kernreturn() */
+/* What bsdthread_register() returns since OS X 10.10 */
+#define FEATURE_DISPATCH	0x01		/* workq_kernreturn() has requests */
+#define FEATURE_FINE_PRIORITY	0x02
+#define FEATURE_CTL		0x04		/* bsdthread_ctl() */
+#define FEATURE_SET_SELF	0x08		/* and its CTL_SET_SELF */
+#define FEATURE_MAINTENANCE	0x10		/* that quality of service */
+#define FEATURE_DEFAULT_QOS	0x40000000
+
+#define FEATURES		(FEATURE_DISPATCH | FEATURE_FINE_PRIORITY | FEATURE_CTL | \
+				 FEATURE_SET_SELF | FEATURE_MAINTENANCE | FEATURE_DEFAULT_QOS)
+
+/* Commands of bsdthread_ctl() */
+#define CTL_OVERRIDE_START	0x40
+#define CTL_OVERRIDE_END	0x80
+#define CTL_SET_SELF		0x100
+#define CTL_OVERRIDE_RESET	0x200
+#define CTL_OVERRIDE_DISPATCH	0x400
+#define CTL_ASYNC_OVERRIDE_ADD	0x401
+#define CTL_ASYNC_OVERRIDE_RESET 0x402
+#define CTL_MAX_PARALLELISM	0x800
+#define CTL_ALLOW_KILL		0x1000
+
+/* Flags of CTL_SET_SELF */
+#define SELF_QOS		0x01
+#define SELF_VOUCHER		0x02
+#define SELF_FIXED_PRIORITY	0x04
+#define SELF_TIMESHARE		0x08
+#define SELF_KEVENT_UNBIND	0x10
+
+/* Flags of CTL_MAX_PARALLELISM */
+#define PARALLELISM_LOGICAL	0x1
+#define PARALLELISM_REALTIME	0x2
+
+/*
+ * A priority, since OS X 10.10: a bit for the quality of service, and how far
+ * below it, from -1 for not at all.
+ */
+#define PRIORITY_QOS_SHIFT	8
+#define PRIORITY_QOS_MASK	0x003fff00
+#define PRIORITY_EVENT_MANAGER	0x02000000
+#define PRIORITY_SCHED		0x20000000
+#define PRIORITY_OVERCOMMIT	0x80000000
+
+enum qos {
+	QOS_UNSPECIFIED,
+	QOS_MAINTENANCE,
+	QOS_BACKGROUND,
+	QOS_UTILITY,
+	QOS_DEFAULT,
+	QOS_USER_INITIATED,
+	QOS_USER_INTERACTIVE,
+	NR_QOS
+};
+
+/* Commands of workq_kernreturn(). Since OS X 10.10, Libc asks for threads and not for items. */
 #define WORKQ_ADD		1
 #define WORKQ_RETURN		4
 #define WORKQ_SETCONC		8
+#define WORKQ_NEW_INTERFACE	0x10
+#define WORKQ_REQUEST_THREADS	0x20
+#define WORKQ_MANAGER_PRIORITY	0x80
+#define WORKQ_SHOULD_NARROW	0x200
+#define WORKQ_SETUP_DISPATCH	0x400
+
+/* What a thread of the pool is told since then, instead of an item */
+#define UPCALL_QOS		0x00004000	/* the low bits are one */
+#define UPCALL_OVERCOMMIT	0x00010000
+#define UPCALL_REUSE		0x00020000
+#define UPCALL_NEW_INTERFACE	0x00040000
+#define UPCALL_DATA_SET		0x00200000	/* as for THREAD_DATA_SET */
+
+#define UPCALL_EXIT		(-1)		/* a number of events: end the thread */
 
 #define WORKQ_ALL_PRIORITIES	WORKQ_PRIORITIES
 #define WORKQ_OVERCOMMIT	0x10000
@@ -110,11 +186,85 @@ void darwin_process_release(void)
  * Threads
  */
 
+static enum qos priority_qos(u32 priority)
+{
+	enum qos qos;
+
+	if (priority & (PRIORITY_SCHED | PRIORITY_EVENT_MANAGER))
+		return QOS_UNSPECIFIED;
+	qos = ffs((priority & PRIORITY_QOS_MASK) >> PRIORITY_QOS_SHIFT);
+	return qos < NR_QOS ? qos : QOS_UNSPECIFIED;
+}
+
+static u32 qos_priority(enum qos qos)
+{
+	return 1U << (PRIORITY_QOS_SHIFT + qos - 1) | 0xff;
+}
+
+/*
+ * What Libc and the kernel tell each other at that time, since OS X 10.10. It has
+ * only grown since then, so its size is the version.
+ */
+struct registration {
+	u64	version;
+	u64	dispatch_queue;
+	u64	main_priority;		/* from the kernel */
+	u32	tsd_offset;
+	u32	return_to_kernel;	/* a request to threads of work queues, unused */
+	u32	port_offset;
+	u64	stack_hint;		/* from the kernel, or 0 */
+	u32	mutex_policy;		/* from the kernel, or 0 */
+	u32	joinable_offset;
+} __packed;
+static_assert(sizeof(struct registration) == 52);
+
+static int get_registration(struct registration *data, u64 uaddr, u64 size, u32 pthread_size)
+{
+	u64 room = 0;
+
+	if (size < sizeof(data->version))
+		return -EINVAL;
+	if (copy_from_user(data, u64_to_user_ptr(uaddr), min(size, sizeof(*data))))
+		return -EFAULT;
+	if (data->version != size)
+		return -EINVAL;
+
+	/* An offset that is out of the structure counts as none */
+	if (pthread_size >= sizeof(u64) && data->tsd_offset <= pthread_size - sizeof(u64))
+		room = pthread_size - sizeof(u64) - data->tsd_offset;
+	else
+		data->tsd_offset = 0;
+	if (data->dispatch_queue > room)
+		data->dispatch_queue = 0;
+	if (data->port_offset > room)
+		data->port_offset = 0;
+	return 0;
+}
+
+static int put_registration(struct registration *data, u64 uaddr, u64 size)
+{
+	data->version = sizeof(*data);
+	data->main_priority = qos_priority(QOS_DEFAULT);
+	data->stack_hint = 0;
+	data->mutex_policy = 0;
+	return copy_to_user(u64_to_user_ptr(uaddr), data, min(size, sizeof(*data))) ?
+		-EINVAL : 0;
+}
+
 s64 darwin_bsdthread_register(struct darwin_call *call)
 {
-	struct darwin_process *process = darwin_process_get();
+	struct registration data = { .dispatch_queue = call->args[5] };
+	u64 udata = DARWIN_MACOS11 ? call->args[3] : 0;
+	struct darwin_process *process;
 	s64 ret = -EINVAL;
 
+	if (udata) {
+		ret = get_registration(&data, udata, call->args[4], call->args[2]);
+		if (ret)
+			return ret;
+		ret = -EINVAL;
+	}
+	process = darwin_process_get();
 	if (!process)
 		return -ENOMEM;
 	/* Libc registers again after a fork, where the child has a new state */
@@ -124,14 +274,18 @@ s64 darwin_bsdthread_register(struct darwin_call *call)
 			process->workq_start = call->args[1];
 			process->pthread_size = call->args[2];
 			/* Before Mac OS X 10.6, there is no such argument */
-			if (call->args[5] < process->pthread_size)
-				process->dispatch_queue = call->args[5];
+			if (data.dispatch_queue < process->pthread_size)
+				process->dispatch_queue = data.dispatch_queue;
+			process->tsd_offset = data.tsd_offset;
+			process->port_offset = data.port_offset;
 			smp_store_release(&process->thread_start, call->args[0]);
 			ret = 0;
 		}
 	}
 	darwin_process_put(process);
-	return ret;
+	if (!ret && udata)
+		ret = put_registration(&data, udata, call->args[4]);
+	return ret ?: (DARWIN_MACOS11 ? FEATURES : 0);
 }
 
 /* The state of the current process once it has registered, or NULL */
@@ -180,6 +334,7 @@ static struct task_struct *new_thread(unsigned long sp)
 struct thread_start {
 	struct callback_head		work;
 	struct darwin_thread_regs	regs;
+	u64				port;	/* where to write it, or 0 */
 	bool				abi32;
 };
 
@@ -191,6 +346,9 @@ static void start_thread_work(struct callback_head *work)
 	if (!(current->flags & PF_EXITING)) {
 		/* Only the thread itself can ask for its port */
 		start->regs.args[1] = darwin_mach_trap(MACH_THREAD_SELF, current_pt_regs());
+		/* If this fails, so will the thread when it reads it */
+		if (start->port)
+			(void)put_user(start->regs.args[1], (u64 __user *)start->port);
 		darwin_arch_start_thread(&start->regs, start->abi32);
 	}
 	kfree(start);
@@ -211,6 +369,14 @@ s64 darwin_bsdthread_create(struct darwin_call *call)
 
 	if (!process)
 		return -EINVAL;
+	if (DARWIN_MACOS11) {
+		if ((flags & THREAD_QOS) && !(flags & THREAD_SETSCHED) &&
+		    !priority_qos(flags & THREAD_QOS_MASK))
+			return -EINVAL;
+		/* Only Mach could start it later */
+		if (flags & THREAD_SUSPENDED)
+			return -EOPNOTSUPP;
+	}
 
 	start = kzalloc_obj(*start, GFP_KERNEL_ACCOUNT);
 	if (!start)
@@ -237,6 +403,12 @@ s64 darwin_bsdthread_create(struct darwin_call *call)
 		.sp	= flags & THREAD_CUSTOM ? stack : pthread,
 		.args	= { pthread, 0, call->args[0], call->args[1], stack, flags },
 	};
+	if (process->tsd_offset) {
+		start->regs.data = pthread + process->tsd_offset;
+		start->regs.args[5] |= THREAD_DATA_SET;
+		if (process->port_offset)
+			start->port = start->regs.data + process->port_offset;
+	}
 	init_task_work(&start->work, start_thread_work);
 
 	task = new_thread(start->regs.sp);
@@ -259,7 +431,11 @@ s64 darwin_bsdthread_terminate(struct darwin_call *call)
 {
 	int ret;
 
-	if (call->args[0] && call->args[1]) {
+	if (DARWIN_MACOS11 && thread_group_leader(current) &&
+	    call->args[0] && call->args[1]) {
+		/* The first stack has things that others can look at, at its top */
+		darwin_mprotect(call->args[0], PAGE_ALIGN_DOWN(call->args[1] - 1), PROT_NONE);
+	} else if (call->args[0] && call->args[1]) {
 		/* The stack of the thread itself, which it does not need any more */
 		ret = vm_munmap(call->args[0], call->args[1]);
 		if (ret)
@@ -295,6 +471,19 @@ struct workq_thread {
 	u64			runtime;
 };
 
+/* A request for a thread is an item that only has a priority: the first is the highest */
+static_assert(WORKQ_QUEUES == NR_QOS - 1);
+
+static unsigned int qos_queue(enum qos qos)
+{
+	return QOS_USER_INTERACTIVE - qos;
+}
+
+static u64 request_item(unsigned int queue)
+{
+	return UPCALL_NEW_INTERFACE | UPCALL_QOS | (QOS_USER_INTERACTIVE - queue);
+}
+
 static void workq_check(struct work_struct *work);
 
 static void workq_init(struct darwin_workq *wq)
@@ -303,7 +492,7 @@ static void workq_init(struct darwin_workq *wq)
 	INIT_LIST_HEAD(&wq->idle);
 	hash_init(wq->threads);
 	INIT_DELAYED_WORK(&wq->check, workq_check);
-	for (int i = 0; i < WORKQ_PRIORITIES; i++)
+	for (int i = 0; i < WORKQ_QUEUES; i++)
 		wq->concurrency[i] = min(num_online_cpus(), DARWIN_WORKQ_MAX_ACTIVE);
 }
 
@@ -339,7 +528,7 @@ static unsigned int workq_limit(struct darwin_workq *wq)
 {
 	unsigned int limit = 0;
 
-	for (int i = 0; i < WORKQ_PRIORITIES; i++) {
+	for (int i = 0; i < WORKQ_QUEUES; i++) {
 		if (wq->items[i].count)
 			limit = max(limit, wq->concurrency[i]);
 	}
@@ -357,13 +546,17 @@ static unsigned int workq_room(struct darwin_workq *wq)
 /* Give the next item to a thread that is not active */
 static void workq_take(struct darwin_workq *wq, struct workq_thread *t)
 {
-	for (int i = 0; i < WORKQ_PRIORITIES; i++) {
+	for (int i = 0; i < WORKQ_QUEUES; i++) {
 		struct darwin_workq_items *items = &wq->items[i];
 
 		if (!items->count)
 			continue;
-		t->item = items->item[items->first];
-		items->first = (items->first + 1) % WORKQ_MAX_ITEMS;
+		if (wq->requests) {
+			t->item = request_item(i);
+		} else {
+			t->item = items->item[items->first];
+			items->first = (items->first + 1) % WORKQ_MAX_ITEMS;
+		}
 		items->count--;
 		wq->nr_items--;
 		wq->nr_active++;
@@ -523,35 +716,43 @@ static int workq_run(struct darwin_process *process, bool abi32)
 	}
 }
 
+/* Run an item at once. Returns 1 if there are too many threads: it has to wait. */
+static int workq_overcommit(struct darwin_process *process, bool abi32, u64 item)
+{
+	struct darwin_workq *wq = &process->workq;
+	struct workq_thread *t;
+
+	scoped_guard(spinlock, &wq->lock) {
+		t = workq_pop_idle(wq);
+		if (t) {
+			t->item = item;
+			t->active = true;
+			t->overcommit = true;
+			wake_up_process(t->task);
+		} else if (wq->nr_threads < DARWIN_WORKQ_MAX_THREADS) {
+			wq->nr_threads++;
+		} else {
+			return 1;
+		}
+	}
+	if (!t)
+		return workq_create(process, abi32, &item);
+	/* This may have been the spare one */
+	workq_run(process, abi32);
+	return 0;
+}
+
 static int workq_add(struct darwin_process *process, bool abi32, u64 item,
 		     unsigned int priority, bool overcommit)
 {
 	struct darwin_workq *wq = &process->workq;
 	struct darwin_workq_items *items;
-	struct workq_thread *t;
 	int ret;
 
 	if (overcommit) {
-		scoped_guard(spinlock, &wq->lock) {
-			t = workq_pop_idle(wq);
-			if (t) {
-				t->item = item;
-				t->active = true;
-				t->overcommit = true;
-				wake_up_process(t->task);
-			} else if (wq->nr_threads < DARWIN_WORKQ_MAX_THREADS) {
-				wq->nr_threads++;
-			} else {
-				overcommit = false;	/* it has to wait */
-			}
-		}
-		if (t) {
-			/* This may have been the spare one */
-			workq_run(process, abi32);
-			return 0;
-		}
-		if (overcommit)
-			return workq_create(process, abi32, &item);
+		ret = workq_overcommit(process, abi32, item);
+		if (ret <= 0)
+			return ret;
 	}
 
 	scoped_guard(spinlock, &wq->lock) {
@@ -582,6 +783,70 @@ static int workq_add(struct darwin_process *process, bool abi32, u64 item,
 	return ret;
 }
 
+/*
+ * Since OS X 10.10. A request that cannot have a thread now is not an error: it
+ * waits for one that is done, or for the next call.
+ */
+static int workq_request(struct darwin_process *process, u32 count, u32 priority)
+{
+	struct darwin_workq *wq = &process->workq;
+	enum qos qos = priority_qos(priority);
+	unsigned int queue;
+	int ret;
+
+	if (!count || count > U16_MAX || !qos)
+		return -EINVAL;
+	queue = qos_queue(qos);
+	WRITE_ONCE(wq->requests, true);
+
+	while (count && (priority & PRIORITY_OVERCOMMIT)) {
+		ret = workq_overcommit(process, false, request_item(queue) | UPCALL_OVERCOMMIT);
+		if (ret)
+			break;
+		count--;
+	}
+	if (!count)
+		return 0;
+	scoped_guard(spinlock, &wq->lock) {
+		wq->items[queue].count += count;
+		wq->nr_items += count;
+	}
+	ret = workq_run(process, false);
+	if (ret != -ERESTARTNOINTR)
+		return 0;
+
+	/* A signal comes first. If no thread remains to see the request, do it again. */
+	guard(spinlock)(&wq->lock);
+	if (wq->nr_threads || wq->items[queue].count < count)
+		return 0;
+	wq->items[queue].count -= count;
+	wq->nr_items -= count;
+	return ret;
+}
+
+/* Whether more threads run than there should be, for one that could stop */
+static int workq_should_narrow(struct darwin_workq *wq, u32 priority)
+{
+	enum qos qos = priority_qos(priority);
+	struct workq_thread *t;
+
+	guard(spinlock)(&wq->lock);
+	t = workq_current(wq);
+	if (!t || t->overcommit || !qos)
+		return -EINVAL;
+	return wq->nr_active > wq->concurrency[qos_queue(qos)];
+}
+
+/* struct workq_dispatch_config: where dispatch queues have things for debuggers */
+static int workq_setup_dispatch(u64 uaddr, u32 size)
+{
+	struct { u32 version, flags; } config = {};
+
+	if (copy_from_user(&config, u64_to_user_ptr(uaddr), min(size, sizeof(config))))
+		return -EFAULT;
+	return config.flags || !config.version ? -EOPNOTSUPP : 0;
+}
+
 /* Only signals about what the thread itself does */
 static void workq_block_signals(void)
 {
@@ -607,7 +872,7 @@ static s64 workq_next(struct darwin_call *call)
 	ktime_t timeout = WORKQ_IDLE_NS;
 	struct darwin_workq *wq;
 	struct workq_thread *t;
-	bool more, reused;
+	bool more, reused, ends = false;
 
 	if (!process)
 		return -EINVAL;
@@ -656,7 +921,12 @@ static s64 workq_next(struct darwin_call *call)
 				continue;
 			list_del_init(&t->idle);
 			wq->nr_idle--;
-			return 0;
+			if (!wq->requests || !t->reused)
+				return 0;
+			/* Libc no longer expects to return from the call */
+			ends = true;
+			t->item = request_item(qos_queue(QOS_DEFAULT));
+			break;
 		}
 	}
 
@@ -665,7 +935,7 @@ static s64 workq_next(struct darwin_call *call)
 		reused = t->reused;
 		t->reused = true;
 	}
-	if (more)
+	if (more && !ends)
 		workq_run(process, call->abi32);
 	if (!reused)
 		t->port = darwin_mach_trap(MACH_THREAD_SELF, current_pt_regs());
@@ -677,6 +947,15 @@ static s64 workq_next(struct darwin_call *call)
 	regs.args[2] = t->base + GUARD_SIZE;
 	regs.args[3] = t->item;
 	regs.args[4] = reused;
+	if (wq->requests) {
+		regs.args[3] = 0;
+		regs.args[4] = t->item | (reused ? UPCALL_REUSE : 0);
+		regs.args[5] = ends ? UPCALL_EXIT : 0;
+		if (!reused && process->tsd_offset) {
+			regs.data = regs.args[0] + process->tsd_offset;
+			regs.args[4] |= UPCALL_DATA_SET;
+		}
+	}
 	darwin_arch_start_thread(&regs, call->abi32);
 	call->keep_regs = true;
 	return 0;
@@ -749,6 +1028,13 @@ s64 darwin_workq_kernreturn(struct darwin_call *call)
 	u32 priority = call->args[3], count = call->args[2];
 	struct darwin_workq *wq;
 
+	/* These two come before workq_open() */
+	if (DARWIN_MACOS11 && process) {
+		if ((int)call->args[0] == WORKQ_SETUP_DISPATCH)
+			return workq_setup_dispatch(call->args[1], count);
+		if ((int)call->args[0] == WORKQ_NEW_INTERFACE)
+			return 0;
+	}
 	if (!process || !READ_ONCE(process->workq.open))
 		return -EINVAL;
 	wq = &process->workq;
@@ -780,6 +1066,125 @@ s64 darwin_workq_kernreturn(struct darwin_call *call)
 			}
 		}
 		return 0;
+	}
+	if (!DARWIN_MACOS11)
+		return -EINVAL;
+
+	switch ((int)call->args[0]) {
+	case WORKQ_REQUEST_THREADS:
+		return workq_request(process, count, priority);
+	case WORKQ_MANAGER_PRIORITY:
+		return (count & PRIORITY_SCHED) || priority_qos(count) ? 0 : -EINVAL;
+	case WORKQ_SHOULD_NARROW:
+		return workq_should_narrow(wq, count);
+	}
+	return -EINVAL;
+}
+
+/* The thread of the current process that a port is for, with a reference, or NULL */
+struct pid *darwin_own_thread_pid(u32 port)
+{
+	struct pid *pid = darwin_mach_thread_pid(port);
+
+	if (!pid)
+		return NULL;
+	scoped_guard(rcu) {
+		struct task_struct *task = pid_task(pid, PIDTYPE_PID);
+
+		if (task && same_thread_group(task, current))
+			return pid;
+	}
+	put_pid(pid);
+	return NULL;
+}
+
+static bool is_thread_port(u32 port)
+{
+	struct pid *pid = darwin_own_thread_pid(port);
+
+	put_pid(pid);
+	return pid;
+}
+
+static bool is_workq_thread(void)
+{
+	struct darwin_process *process = registered_process();
+
+	if (!process)
+		return false;
+	guard(spinlock)(&process->workq.lock);
+	return workq_current(&process->workq);
+}
+
+/* The current thread of the pool leaves the ones that are counted, or joins them */
+static void workq_set_overcommit(bool overcommit)
+{
+	struct darwin_process *process = registered_process();
+	struct darwin_workq *wq = &process->workq;
+	struct workq_thread *t;
+
+	scoped_guard(spinlock, &wq->lock) {
+		t = workq_current(wq);
+		if (!t->active || t->overcommit == overcommit)
+			return;
+		t->overcommit = overcommit;
+		wq->nr_active += overcommit ? -1 : 1;
+	}
+	if (overcommit)
+		workq_run(process, false);
+}
+
+/*
+ * What a thread says about itself. Nothing comes from the quality of service: a
+ * normal user could lower the priority of a thread, but not raise it again.
+ * Vouchers tell on whose behalf it works, which only matters to that.
+ */
+static int thread_set_self(u32 priority, u32 flags)
+{
+	bool workq = is_workq_thread();
+
+	if (flags & SELF_KEVENT_UNBIND)
+		return workq ? -EALREADY : -EINVAL;
+	if ((flags & SELF_QOS) && !priority_qos(priority))
+		return -EINVAL;
+	if ((flags & SELF_QOS) && workq)
+		workq_set_overcommit(priority & PRIORITY_OVERCOMMIT);
+	if ((flags & (SELF_FIXED_PRIORITY | SELF_TIMESHARE)) && workq)
+		return -EOPNOTSUPP;
+	return 0;
+}
+
+/* The overrides lend a priority to a thread that others wait for */
+s64 darwin_bsdthread_ctl(struct darwin_call *call)
+{
+	u64 arg1 = call->args[1], arg2 = call->args[2], arg3 = call->args[3];
+
+	switch (call->args[0]) {
+	case CTL_OVERRIDE_START:
+	case CTL_OVERRIDE_DISPATCH:
+		if (!priority_qos(arg2))
+			return -EINVAL;
+		return is_thread_port(arg1) ? 0 : -ESRCH;
+	case CTL_OVERRIDE_END:
+		if (arg3)
+			return -EINVAL;
+		return is_thread_port(arg1) ? 0 : -ESRCH;
+	case CTL_OVERRIDE_RESET:
+		return is_workq_thread() ? 0 : -EPERM;
+	case CTL_SET_SELF:
+		return thread_set_self(arg1, arg3);
+	case CTL_MAX_PARALLELISM:
+		if (arg3 || (arg2 & ~(PARALLELISM_LOGICAL | PARALLELISM_REALTIME)))
+			return -EINVAL;
+		/* A quality of service here, not a priority */
+		if (arg2 & PARALLELISM_REALTIME ? arg1 : !arg1 || arg1 >= NR_QOS)
+			return -EINVAL;
+		return num_online_cpus();
+	case CTL_ALLOW_KILL:
+		return arg2 || arg3 ? -EINVAL : 0;
+	case CTL_ASYNC_OVERRIDE_ADD:
+	case CTL_ASYNC_OVERRIDE_RESET:
+		return -EOPNOTSUPP;
 	}
 	return -EINVAL;
 }

@@ -76,6 +76,7 @@ const struct darwin_mach_ops *darwin_mach_ops_get(void);
 
 /* threads.c */
 #define WORKQ_PRIORITIES	4
+#define WORKQ_QUEUES		6	/* there are more priorities since OS X 10.10 */
 #define WORKQ_MAX_ITEMS		64
 
 struct darwin_workq_items {
@@ -86,9 +87,10 @@ struct darwin_workq_items {
 
 struct darwin_workq {
 	bool			open;
+	bool			requests;	/* items are requests for a thread */
 	spinlock_t		lock;
-	struct darwin_workq_items items[WORKQ_PRIORITIES];
-	unsigned int		concurrency[WORKQ_PRIORITIES];
+	struct darwin_workq_items items[WORKQ_QUEUES];
+	unsigned int		concurrency[WORKQ_QUEUES];
 	unsigned int		nr_items;	/* sum of the ones above */
 	unsigned int		nr_threads;
 	unsigned int		nr_starting;	/* created, not idle yet */
@@ -111,6 +113,9 @@ struct darwin_process {
 	u64			workq_start;
 	u32			pthread_size;
 	u32			dispatch_queue;	/* offset in the data of a thread */
+	/* Since OS X 10.10. The second one is an offset in what the first one is for. */
+	u32			tsd_offset;	/* of the data, in struct _pthread, or 0 */
+	u32			port_offset;	/* where the port of the thread goes, or 0 */
 	struct darwin_workq	workq;
 	bool			resolver;	/* of identities */
 	wait_queue_head_t	resolver_wait;
@@ -130,6 +135,13 @@ s64 darwin_bsdthread_terminate(struct darwin_call *call);
 s64 darwin_workq_open(struct darwin_call *call);
 s64 darwin_workq_kernreturn(struct darwin_call *call);
 s64 darwin_workq_start(struct darwin_call *call);
+s64 darwin_bsdthread_ctl(struct darwin_call *call);
+struct pid *darwin_own_thread_pid(u32 port);
+
+/* ulock.c */
+s64 darwin_ulock_wait(struct darwin_call *call);
+s64 darwin_ulock_wait2(struct darwin_call *call);
+s64 darwin_ulock_wake(struct darwin_call *call);
 
 /* psynch.c */
 void darwin_psynch_init(struct darwin_process *process);
@@ -227,6 +239,7 @@ struct darwin_thread_regs {
 	u64	ip;
 	u64	sp;		/* top of the stack */
 	u64	args[6];
+	u64	data;		/* of the thread, or 0 if it gives it itself */
 };
 
 void darwin_arch_start_thread(const struct darwin_thread_regs *start, bool abi32);
