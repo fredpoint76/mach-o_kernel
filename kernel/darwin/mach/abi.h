@@ -148,6 +148,9 @@ struct mach_msg_descriptor64 {
 	u32	size;
 };
 
+/* How memory is to be copied. The kernel does as it likes. */
+#define MACH_MSG_VIRTUAL_COPY		1
+
 #define MACH_MSG_FLAGS(deallocate, copy, disposition, type) \
 	((deallocate) | (copy) << 8 | (disposition) << 16 | (u32)(type) << 24)
 
@@ -196,6 +199,15 @@ struct mig_ndr_record {
 #define TASK_PORT_REGISTER_MAX		3
 
 /* policy_t */
+/* thread_info(): flavor, size in words, states */
+#define THREAD_BASIC_INFO		3
+#define THREAD_BASIC_INFO_COUNT		10
+#define TH_USAGE_SCALE			1000
+#define TH_STATE_RUNNING		1
+#define TH_STATE_STOPPED		2
+#define TH_STATE_WAITING		3
+#define TH_STATE_UNINTERRUPTIBLE	4
+
 #define POLICY_TIMESHARE		1
 #define POLICY_RR			2
 #define POLICY_FIFO			4

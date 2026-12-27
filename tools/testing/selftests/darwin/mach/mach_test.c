@@ -293,6 +293,9 @@ static void test_ports(void)
 	check("mod_refs result", port_refs(port, SEND), 5);
 	check("mod_refs, too few", RPC(task, 3208, port, SEND, -6), 18);
 	check("mod_refs, too many", RPC(task, 3208, port, SEND, 0x10000), 19);
+	check("mod_refs, most", RPC(task, 3208, port, SEND, 0xfffe - 5), 0);
+	check("mod_refs, one more", RPC(task, 3208, port, SEND, 1), 19);
+	check("mod_refs, back", RPC(task, 3208, port, SEND, 5 - 0xfffe), 0);
 	check("mod_refs, wrong right", RPC(task, 3208, port, DEAD_NAME, 1), 17);
 	check("mod_refs, bad right", RPC(task, 3208, port, 9, 1), 18);
 	check("deallocate", RPC(task, 3206, port), 0);
@@ -308,6 +311,9 @@ static void test_ports(void)
 	check("receive right off", RPC(task, 3208, port, RECEIVE, -1), 0);
 	check("dead name", port_type(port), TYPE(DEAD_NAME));
 	check("dead name refs", port_refs(port, DEAD_NAME), 4);
+	check("dead name, most refs", RPC(task, 3208, port, DEAD_NAME, 0xffff - 4), 0);
+	check("dead name, one more", RPC(task, 3208, port, DEAD_NAME, 1), 19);
+	check("dead name, back", RPC(task, 3208, port, DEAD_NAME, 4 - 0xffff), 0);
 	check("send to a dead name", send_simple(port, COPY_SEND, 1, 0, 0), 0x10000003);
 	check("destroy", RPC(task, 3205, port), 0);
 	check("destroy again", RPC(task, 3205, port), 15);
@@ -429,6 +435,8 @@ static void test_complex(void)
 	check("complex right", port_type(in.body[1]), TYPE(RECEIVE));
 	check("complex disposition", in.body[3], MOVE_RECEIVE << 16);
 	check("complex size", OOL_SIZE(&in.body[4]), sizeof(data));
+	/* The receiver has to free it, although the sender keeps its own */
+	check("complex flags", OOL_FLAGS(&in.body[4]), 1 << 24 | 1 << 8 | 1);
 	mapped = (u8 *)OOL_ADDRESS(&in.body[4]);
 	check("out-of-line is a copy", mapped && mapped != data, 1);
 	for (i = 0; mapped && i < sizeof(data) && mapped[i] == data[i]; i++)
@@ -1948,6 +1956,19 @@ static int on_thread_stack(u32 *state)
 	return sp > P(thread_stack) && sp <= P(thread_stack) + sizeof(thread_stack);
 }
 
+/* thread_info(): times, usage, policy, state, flags, suspensions, sleep */
+static void check_thread_info(const char *name, u32 thread, u32 state, u32 suspended)
+{
+	check(name, RPC(thread, 3612, 3, 10), 0);
+	check("thread_info, count", RESULT(0), 10);
+	check("thread_info, times", RESULT(2) < 1000000 && RESULT(4) < 1000000, 1);
+	check("thread_info, usage", RESULT(5) <= 1000, 1);
+	check("thread_info, policy", RESULT(6), 1);
+	check("thread_info, state", RESULT(7), state);
+	check("thread_info, suspended", RESULT(9), suspended);
+	check("thread_info, other", RESULT(8) | RESULT(10), 0);
+}
+
 /* What the garbage collector of Objective-C does to other threads */
 static void test_suspend(void)
 {
@@ -1981,10 +2002,19 @@ static void test_suspend(void)
 	before = *(volatile u32 *)&memory;
 	msleep(20);
 	check("still stopped", *(volatile u32 *)&memory, before);
+	check_thread_info("info of a stopped thread", thread_self, 2, 1);
 	check("resume twice", RPC(thread_self, 3606), 0);
 	msleep(50);
 	check("runs again", *(volatile u32 *)&memory != before, 1);
 	check("resume too much", RPC(thread_self, 3606), 5);
+	check_thread_info("info of a thread that runs", thread_self, 1, 0);
+	check("thread_info, has run", RESULT(1) * 1000000 + RESULT(2) > 1000, 1);
+	check_thread_info("info of the current thread", MACH(27), 1, 0);
+	check("thread_info, larger", RPC(thread_self, 3612, 3, 12), 0);
+	check("thread_info, larger, count", RESULT(0), 10);
+	check("thread_info, too short", RPC(thread_self, 3612, 3, 9), 4);
+	check("thread_info, wrong kind", RPC(thread_self, 3612, 99, 12), 4);
+	check("thread_info of a task", RPC(task, 3612, 3, 10), 4);
 	check("state of a thread that runs", RPC(thread_self, 3603, STATE, STATE_COUNT), 0);
 	check("state, stack", on_thread_stack(&RESULT(1)), 1);
 	check("state, any kind", RPC(thread_self, 3603, 7, 144), 0);
@@ -2008,6 +2038,8 @@ static void test_suspend(void)
 		       !on_thread_stack(&RESULT(1)) || RPC(thread_self, 3606);
 	check("suspend a thread that waits", bad, 0);
 	check("wait goes on", thread_result, -1U);
+	msleep(20);
+	check_thread_info("info of a thread that waits", thread_self, 3, 0);
 	RPC(thread_self, 3605);
 	MACH(33, (long)sem);
 	msleep(30);

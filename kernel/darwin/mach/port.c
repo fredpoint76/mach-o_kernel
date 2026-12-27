@@ -219,7 +219,7 @@ static void notify_dead_names(struct mach_port *port)
 
 	list_for_each_entry_safe(entry, next, &port->requests, request) {
 		notify = entry_cancel_request(entry);
-		if (entry->urefs < MACH_PORT_UREFS_MAX - 1)
+		if (entry->urefs < MACH_PORT_UREFS_MAX)
 			entry->urefs++;
 		notify_value(&notify, MACH_NOTIFY_DEAD_NAME, entry->name);
 	}
@@ -853,7 +853,8 @@ int mach_port_mod_refs(struct mach_space *space, u32 name, u32 right, s32 delta)
 		urefs = (s64)entry->urefs + delta;
 		if (urefs < 0)
 			return KERN_INVALID_VALUE;
-		if (urefs >= MACH_PORT_UREFS_MAX)
+		/* A send right leaves room for the reference of a notification */
+		if (urefs > MACH_PORT_UREFS_MAX - (right == MACH_PORT_RIGHT_SEND))
 			return KERN_UREFS_OVERFLOW;
 		if (urefs)
 			entry->urefs = urefs;
@@ -898,7 +899,7 @@ static int request_for_name(struct mach_space *space, u32 name, bool immediate,
 	if (entry->type & MACH_PORT_TYPE_DEAD_NAME) {
 		if (!immediate && !send_possible)
 			return KERN_INVALID_ARGUMENT;
-		if (entry->urefs >= MACH_PORT_UREFS_MAX - 1)
+		if (entry->urefs >= MACH_PORT_UREFS_MAX)
 			return KERN_UREFS_OVERFLOW;
 		entry->urefs++;
 		notify_value(notify, MACH_NOTIFY_DEAD_NAME, name);

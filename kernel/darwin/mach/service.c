@@ -12,8 +12,12 @@
 #include <linux/darwin.h>
 #include <linux/cpumask.h>
 #include <linux/ktime.h>
+#include <linux/math64.h>
 #include <linux/mm.h>
 #include <linux/param.h>
+#include <linux/pid.h>
+#include <linux/sched/cputime.h>
+#include <linux/sched/task.h>
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/timekeeping.h>
@@ -573,6 +577,58 @@ static int thread_get_state(struct call *call)
 	return KERN_SUCCESS;
 }
 
+static void set_time(struct call *call, u64 ns)
+{
+	u32 rest;
+
+	set_result(call, div_u64_rem(ns, NSEC_PER_SEC, &rest));
+	set_result(call, rest / NSEC_PER_USEC);
+}
+
+/* flavor, room for the information */
+static int thread_info(struct call *call)
+{
+	u32 state, usage = 0, suspended;
+	struct task_struct *task;
+	u64 user, system;
+
+	if (call->args[0] != THREAD_BASIC_INFO || call->args[1] < THREAD_BASIC_INFO_COUNT)
+		return KERN_INVALID_ARGUMENT;
+	task = get_pid_task(call->port->thread, PIDTYPE_PID);
+	if (!task)
+		return KERN_TERMINATED;
+	if (READ_ONCE(task->flags) & PF_EXITING) {
+		put_task_struct(task);
+		return KERN_TERMINATED;
+	}
+	mach_lock();
+	suspended = call->port->suspended;
+	mach_unlock();
+	state = READ_ONCE(task->__state);
+	if (task == current || state == TASK_RUNNING) {
+		state = TH_STATE_RUNNING;
+		usage = min_t(u32, TH_USAGE_SCALE, READ_ONCE(task->se.avg.util_avg) *
+						   TH_USAGE_SCALE / SCHED_CAPACITY_SCALE);
+	} else if (suspended) {
+		state = TH_STATE_STOPPED;
+	} else {
+		state = state & TASK_UNINTERRUPTIBLE ? TH_STATE_UNINTERRUPTIBLE : TH_STATE_WAITING;
+	}
+	task_cputime_adjusted(task, &user, &system);
+	put_task_struct(task);
+
+	set_result(call, THREAD_BASIC_INFO_COUNT);
+	set_time(call, user);
+	set_time(call, system);
+	set_result(call, usage);
+	set_result(call, POLICY_TIMESHARE);
+	set_result(call, state);
+	set_result(call, 0);	/* Flags */
+	set_result(call, suspended);
+	set_result(call, 0);	/* How long it has slept: never told by XNU */
+	return KERN_SUCCESS;
+}
+
 /*
  * policy, number of parameters, parameters, whether they are a limit. This is
  * only a hint about scheduling: it is checked, then left to Linux.
@@ -1107,6 +1163,7 @@ static const struct service services[] = {
 	{ 3603,	MACH_PORT_THREAD,	NO_RIGHT,	2, .handler = thread_get_state },
 	{ 3605,	MACH_PORT_THREAD,	NO_RIGHT,	0, .handler = thread_suspend },
 	{ 3606,	MACH_PORT_THREAD,	NO_RIGHT,	0, .handler = thread_resume },
+	{ 3612,	MACH_PORT_THREAD,	NO_RIGHT,	2, .handler = thread_info },
 	{ 3616,	MACH_PORT_THREAD,	NO_RIGHT,	3, 1, 5, thread_policy },
 	{ 3801,	MACH_PORT_TASK,		NO_RIGHT,	3, .handler = vm_allocate },
 	{ 3802,	MACH_PORT_TASK,		NO_RIGHT,	2, .handler = vm_deallocate, .remote = true },

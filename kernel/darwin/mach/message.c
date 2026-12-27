@@ -511,6 +511,11 @@ static u32 map_out_of_line(struct mach_message *msg)
 			}
 		}
 		desc->address = address;
+		/*
+		 * For the receiver, this tells if the memory is its own to free, no
+		 * matter what the sender did with its copy
+		 */
+		desc->deallocate = desc->copy == MACH_MSG_VIRTUAL_COPY;
 	}
 	return err;
 }
