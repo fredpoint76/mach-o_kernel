@@ -52,6 +52,7 @@ enum mach_port_kind {
 	MACH_PORT_SESSION,	/* Of audit: only something to show */
 	MACH_PORT_MEMORY,	/* A memory object, which never changes */
 	MACH_PORT_TASK_NAME,	/* Tells which task it is, without control of it */
+	MACH_PORT_FILE,		/* An open file, to be sent in a message */
 	/* What there is of IOKit: the way in, the root of all and of power management */
 	MACH_PORT_IO_MASTER,
 	MACH_PORT_IO_ROOT,
@@ -119,6 +120,7 @@ struct mach_port {
 					struct darwin_stop	*stop;	/* If it is */
 				};
 				unsigned int	clock;
+				struct file	*file;
 				s32		session;
 				struct {
 					spinlock_t		lock;
@@ -355,6 +357,8 @@ int mach_vm_copy(u64 from, u64 size, u64 to);
 /* The caller frees the copy, which is NULL without a size */
 int mach_vm_read(u64 address, u64 size, void **copy);
 int mach_vm_msync(u64 address, u64 size, u32 flags);
+/* What is at @address or after it. @count is the room at @info, and then what is used. */
+int mach_vm_region(u64 *address, u64 *size, u32 flavor, u32 *info, u32 *count);
 int mach_vm_inherit(u64 address, u64 size, u32 inherit);
 int mach_vm_protect(u64 address, u64 size, u32 prot);
 /* Zeroes if @file is NULL */

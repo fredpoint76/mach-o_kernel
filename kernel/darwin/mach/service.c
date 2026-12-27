@@ -31,6 +31,7 @@
 #define IO_NAME_MAX	128
 #define IO_ASYNC_REF_MAX 8
 #define HOST_STATISTICS_64 219
+#define VM_REGION_64	3824	/* So does that of the information */
 #define VM_MAP_64	3826	/* The offset has 64 bits */
 
 struct call {
@@ -650,6 +651,37 @@ static int thread_policy(struct call *call)
 	return call->args[1] == count ? KERN_SUCCESS : KERN_INVALID_ARGUMENT;
 }
 
+/* flavor, number of parameters, parameters: checked and left to Linux as well */
+static int thread_policy_set(struct call *call)
+{
+	unsigned int count = 1;
+
+	switch (call->args[0]) {
+	case THREAD_EXTENDED_POLICY:
+		count = 0;	/* It has a default */
+		break;
+	case THREAD_TIME_CONSTRAINT_POLICY:
+		/* period, computation, constraint, whether it is preemptible */
+		count = 4;
+		if (call->args[1] >= count && call->args[4] < call->args[3])
+			return KERN_INVALID_ARGUMENT;
+		break;
+	case THREAD_PRECEDENCE_POLICY:
+	case THREAD_AFFINITY_POLICY:
+		break;
+	default:
+		return KERN_INVALID_ARGUMENT;
+	}
+	return call->args[1] >= count ? KERN_SUCCESS : KERN_INVALID_ARGUMENT;
+}
+
+/* The parameter is what the program is for: in front, behind... */
+static int task_policy_set(struct call *call)
+{
+	return call->args[0] == TASK_CATEGORY_POLICY && call->args[1] ?
+		KERN_SUCCESS : KERN_INVALID_ARGUMENT;
+}
+
 static int task_get_special_port(struct call *call)
 {
 	int ret = KERN_SUCCESS;
@@ -827,6 +859,50 @@ static int vm_msync(struct call *call)
 static int vm_msync64(struct call *call)
 {
 	return mach_vm_msync(arg64(call, 0), arg64(call, 2), call->args[4]);
+}
+
+/* The object, which has no name, comes before the results in the reply */
+static int region(struct call *call, u64 address, u32 flavor, u32 count, bool wide)
+{
+	u32 *info = call->results + (wide ? 5 : 3);
+	u64 size;
+	int ret;
+
+	ret = mach_vm_region(&address, &size, flavor, info, &count);
+	if (ret)
+		return ret;
+	if (wide) {
+		set_result64(call, address);
+		set_result64(call, size);
+	} else {
+		set_result(call, address);
+		set_result(call, size);
+	}
+	set_result(call, count);
+	call->nr_results += count;
+	set_right(call, NULL);
+	return KERN_SUCCESS;
+}
+
+/* address, flavor, room for the information */
+static int vm_region(struct call *call)
+{
+	u32 flavor = call->args[1];
+
+	if (mach_is_64bit())
+		return KERN_INVALID_ARGUMENT;
+	if (call->id == VM_REGION_64 && flavor == VM_REGION_BASIC_INFO)
+		flavor = VM_REGION_BASIC_INFO_64;
+	return region(call, call->args[0], flavor, call->args[2], false);
+}
+
+static int vm_region64(struct call *call)
+{
+	u32 flavor = call->args[2];
+
+	if (flavor == VM_REGION_BASIC_INFO)
+		flavor = VM_REGION_BASIC_INFO_64;
+	return region(call, arg64(call, 0), flavor, call->args[3], true);
 }
 
 static int vm_deallocate64(struct call *call)
@@ -1225,12 +1301,15 @@ static const struct service services[] = {
 	{ 3414,	MACH_PORT_TASK,		NO_RIGHT,	1, .handler = task_get_exception_ports },
 	{ 3418,	MACH_PORT_TASK,		NO_RIGHT,	2, .handler = semaphore_create },
 	{ 3419,	MACH_PORT_TASK,		ONE_RIGHT,	0, .handler = semaphore_destroy },
+	{ 3420,	MACH_PORT_TASK,		NO_RIGHT,	2, 1, 16, task_policy_set },
 	{ 3600,	MACH_PORT_THREAD,	NO_RIGHT,	0, .handler = thread_terminate },
 	{ 3603,	MACH_PORT_THREAD,	NO_RIGHT,	2, .handler = thread_get_state },
 	{ 3605,	MACH_PORT_THREAD,	NO_RIGHT,	0, .handler = thread_suspend },
 	{ 3606,	MACH_PORT_THREAD,	NO_RIGHT,	0, .handler = thread_resume },
 	{ 3612,	MACH_PORT_THREAD,	NO_RIGHT,	2, .handler = thread_info },
 	{ 3616,	MACH_PORT_THREAD,	NO_RIGHT,	3, 1, 5, thread_policy },
+	{ 3617,	MACH_PORT_THREAD,	NO_RIGHT,	2, 1, 16, thread_policy_set },
+	{ 3800,	MACH_PORT_TASK,		NO_RIGHT,	3, .handler = vm_region },
 	{ 3801,	MACH_PORT_TASK,		NO_RIGHT,	3, .handler = vm_allocate },
 	{ 3802,	MACH_PORT_TASK,		NO_RIGHT,	2, .handler = vm_deallocate, .remote = true },
 	{ 3803,	MACH_PORT_TASK,		NO_RIGHT,	4, .handler = vm_protect },
@@ -1242,6 +1321,7 @@ static const struct service services[] = {
 	{ 3812,	MACH_PORT_TASK,		ONE_RIGHT,	9, .handler = vm_map, .remote = true },
 	{ 3814,	MACH_PORT_TASK,		ONE_RIGHT,	7, .handler = vm_remap, .remote = true },
 	{ 3816,	MACH_PORT_TASK,		ONE_RIGHT,	3, .handler = make_memory_entry, .remote = true },
+	{ VM_REGION_64, MACH_PORT_TASK,	NO_RIGHT,	3, .handler = vm_region },
 	{ 3825,	MACH_PORT_TASK,		ONE_RIGHT,	5, .handler = make_memory_entry64, .remote = true },
 	{ VM_MAP_64, MACH_PORT_TASK,	ONE_RIGHT,	10, .handler = vm_map, .remote = true },
 	{ 3830,	MACH_PORT_TASK,		NO_RIGHT,	3, .handler = vm_purgable },
@@ -1255,6 +1335,7 @@ static const struct service services[] = {
 	{ 4809,	MACH_PORT_TASK,		NO_RIGHT,	5, .handler = vm_msync64 },
 	{ 4811,	MACH_PORT_TASK,		ONE_RIGHT,	13, .handler = vm_map64, .remote = true },
 	{ 4813,	MACH_PORT_TASK,		ONE_RIGHT,	11, .handler = vm_remap64, .remote = true },
+	{ 4816,	MACH_PORT_TASK,		NO_RIGHT,	4, .handler = vm_region64 },
 	{ 4817,	MACH_PORT_TASK,		ONE_RIGHT,	5, .handler = make_memory_entry64, .remote = true },
 	{ 4818,	MACH_PORT_TASK,		NO_RIGHT,	4, .handler = vm_purgable64 },
 };

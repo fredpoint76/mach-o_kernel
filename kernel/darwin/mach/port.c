@@ -137,6 +137,8 @@ void mach_port_put(struct mach_port *port)
 		kfree(port->timer);
 	if (port->kind == MACH_PORT_MEMORY)
 		fput(port->memory.file);
+	if (port->kind == MACH_PORT_FILE)
+		fput(port->file);
 	kfree(port);
 }
 

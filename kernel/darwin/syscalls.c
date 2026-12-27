@@ -1436,6 +1436,8 @@ static const struct darwin_sysent darwin_sysent[] = {
 	[423]	= HANDLER("iiiiqi", darwin_semwait_signal),
 	[428]	= HANDLER("", darwin_audit_session_self),
 	[429]	= HANDLER("i", darwin_audit_session_join),
+	[430]	= HANDLER("ip", darwin_fileport_makeport),
+	[431]	= HANDLER("i", darwin_fileport_makefd),
 	[432]	= HANDLER("ip", darwin_audit_session_port),
 };
 

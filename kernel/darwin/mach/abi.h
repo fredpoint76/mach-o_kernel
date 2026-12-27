@@ -250,6 +250,26 @@ struct mig_ndr_record {
 #define MAP_MEM_NAMED_CREATE		0x00020000	/* New memory */
 #define MAP_MEM_PURGABLE		0x00040000
 #define MAP_MEM_NAMED_REUSE		0x00080000	/* Give the parent, if it is the same */
+/* vm_region(): flavor, size in words, how memory is shared */
+#define VM_REGION_BASIC_INFO_64		9
+#define VM_REGION_BASIC_INFO_COUNT_64	9
+#define VM_REGION_BASIC_INFO		10	/* With 32 bits for the offset */
+#define VM_REGION_BASIC_INFO_COUNT	8
+#define VM_REGION_EXTENDED_INFO		11
+#define VM_REGION_EXTENDED_INFO_COUNT	8
+#define VM_REGION_TOP_INFO		12
+#define VM_REGION_TOP_INFO_COUNT	5
+#define SM_COW				1
+#define SM_PRIVATE			2
+#define SM_SHARED			4
+
+/* thread_policy_set() and task_policy_set() */
+#define THREAD_EXTENDED_POLICY		1
+#define THREAD_TIME_CONSTRAINT_POLICY	2
+#define THREAD_PRECEDENCE_POLICY	3
+#define THREAD_AFFINITY_POLICY		4
+#define TASK_CATEGORY_POLICY		1
+
 /* vm_msync() */
 #define VM_SYNC_ASYNCHRONOUS		0x01
 #define VM_SYNC_SYNCHRONOUS		0x02

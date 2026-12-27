@@ -87,6 +87,13 @@ struct darwin_mach_ops {
 	int (*session_port)(s32 asid, u32 *name);
 	/* The session that a port of the current process is for, or -EINVAL */
 	int (*port_session)(u32 name, s32 *asid);
+	/*
+	 * Give the current process a send right to a new port that keeps @file
+	 * open until its last right is gone. Returns -errno.
+	 */
+	int (*file_port)(struct file *file, u32 *name);
+	/* A reference on the file that a port of the current process is for, or NULL */
+	struct file *(*port_file)(u32 name);
 };
 
 #ifdef CONFIG_DARWIN_SYSCALLS

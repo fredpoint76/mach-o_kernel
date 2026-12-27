@@ -2,6 +2,7 @@
 /* Darwin calls about directories, mounted file systems and file times. */
 #include <linux/capability.h>
 #include <linux/cred.h>
+#include <linux/darwin.h>
 #include <linux/dcache.h>
 #include <linux/err.h>
 #include <linux/fcntl.h>
@@ -10,6 +11,7 @@
 #include <linux/fs_struct.h>
 #include <linux/kernel.h>
 #include <linux/limits.h>
+#include <linux/module.h>
 #include <linux/mount.h>
 #include <linux/namei.h>
 #include <linux/path.h>
@@ -624,4 +626,68 @@ s64 darwin_quotactl(struct darwin_call *call)
 		/* DARWIN_Q_GETQUOTA too: quotas are off */
 		return -EINVAL;
 	}
+}
+
+/*
+ * A Mach port can stand for an open file, so that a message can carry it. The
+ * port holds the file, but no file holds a port: they can't keep each other.
+ */
+
+/* Files, sockets, pipes and shared memory, but not kqueues */
+static bool can_have_port(struct file *file)
+{
+	struct inode *inode = file_inode(file);
+
+	if (IS_ANON_FILE(inode))
+		return false;
+	return S_ISREG(inode->i_mode) || S_ISDIR(inode->i_mode) || S_ISCHR(inode->i_mode) ||
+	       S_ISBLK(inode->i_mode) || S_ISFIFO(inode->i_mode) || S_ISSOCK(inode->i_mode);
+}
+
+/* fileport_makeport(int fd, u32 *port) */
+s64 darwin_fileport_makeport(struct darwin_call *call)
+{
+	const struct darwin_mach_ops *ops;
+	int ret = -EAGAIN;
+	u32 name;
+
+	CLASS(fd, f)(call->args[0]);
+	if (fd_empty(f))
+		return -EBADF;
+	if (!can_have_port(fd_file(f)))
+		return -EINVAL;
+
+	ops = darwin_mach_ops_get();
+	if (!ops)
+		return ret;
+	if (ops->file_port)
+		ret = ops->file_port(fd_file(f), &name);
+	module_put(ops->owner);
+	if (ret)
+		return ret;
+	if (put_user(name, (u32 __user *)user_ptr(call->args[1]))) {
+		/* This gives up the right */
+		darwin_mach_thread_exit(name, 0);
+		return -EFAULT;
+	}
+	return 0;
+}
+
+/* fileport_makefd(u32 port): exec closes it */
+s64 darwin_fileport_makefd(struct darwin_call *call)
+{
+	const struct darwin_mach_ops *ops = darwin_mach_ops_get();
+	struct file *file = NULL;
+	int ret;
+
+	if (!ops)
+		return -EINVAL;
+	if (ops->port_file)
+		file = ops->port_file(call->args[0]);
+	module_put(ops->owner);
+	if (!file)
+		return -EINVAL;
+	ret = receive_fd(file, NULL, O_CLOEXEC);
+	fput(file);
+	return ret;
 }

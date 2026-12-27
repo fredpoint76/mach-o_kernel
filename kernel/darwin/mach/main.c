@@ -11,6 +11,8 @@
 #include <linux/compat.h>
 #include <linux/cred.h>
 #include <linux/darwin.h>
+#include <linux/file.h>
+#include <linux/fs.h>
 #include <linux/module.h>
 #include <linux/pid.h>
 #include <linux/ptrace.h>
@@ -574,6 +576,41 @@ static int mach_port_session(u32 name, s32 *session)
 	return ret;
 }
 
+static int mach_file_port(struct file *file, u32 *name)
+{
+	struct mach_port *port = NULL;
+	struct mach_space *space;
+	int ret = -EAGAIN;
+
+	mach_lock();
+	space = mach_space_current();
+	if (space)
+		port = mach_port_alloc(MACH_PORT_FILE);
+	if (port) {
+		port->file = get_file(file);
+		*name = give_send(space, port);
+		ret = *name ? 0 : -EINVAL;
+		mach_port_put(port);
+	}
+	mach_unlock();
+	return ret;
+}
+
+static struct file *mach_port_file(u32 name)
+{
+	struct mach_space *space;
+	struct mach_entry *entry;
+	struct file *file = NULL;
+
+	mach_lock();
+	space = mach_space_find(current->signal);
+	entry = space ? mach_entry_find(space, name) : NULL;
+	if (entry && entry->port && entry->port->kind == MACH_PORT_FILE)
+		file = get_file(entry->port->file);
+	mach_unlock();
+	return file;
+}
+
 static const struct darwin_mach_ops mach_ops = {
 	.owner		= THIS_MODULE,
 	.trap		= mach_trap,
@@ -583,6 +620,8 @@ static const struct darwin_mach_ops mach_ops = {
 	.semwait	= mach_semwait,
 	.session_port	= mach_session_port_name,
 	.port_session	= mach_port_session,
+	.file_port	= mach_file_port,
+	.port_file	= mach_port_file,
 	.thread_exit	= mach_thread_exit,
 	.thread_pid	= mach_thread_pid,
 	.set_watch	= mach_set_watch,

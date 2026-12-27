@@ -188,6 +188,8 @@ s64 darwin_setaudit_addr(struct darwin_call *call);
 s64 darwin_audit_session_self(struct darwin_call *call);
 s64 darwin_audit_session_join(struct darwin_call *call);
 s64 darwin_audit_session_port(struct darwin_call *call);
+s64 darwin_fileport_makeport(struct darwin_call *call);
+s64 darwin_fileport_makefd(struct darwin_call *call);
 
 /* kqueue.c */
 void darwin_kqueue_note(u32 note);

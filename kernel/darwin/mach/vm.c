@@ -261,6 +261,83 @@ int mach_vm_msync(u64 address, u64 size, u32 flags)
 	return err ? KERN_FAILURE : KERN_SUCCESS;
 }
 
+struct region {
+	u64		offset;
+	vm_flags_t	flags;
+	bool		file;
+};
+
+static bool find_region(struct mm_struct *mm, u64 *address, u64 *size, struct region *region)
+{
+	struct vm_area_struct *vma = *address <= ULONG_MAX ? find_vma(mm, *address) : NULL;
+
+	if (!vma)
+		return false;
+	*address = vma->vm_start;
+	*size = vma->vm_end - vma->vm_start;
+	*region = (struct region){ .flags = vma->vm_flags, .file = vma->vm_file };
+	if (vma->vm_file)
+		region->offset = (u64)vma->vm_pgoff << PAGE_SHIFT;
+	return true;
+}
+
+/* The pages that are there are not counted: those fields are 0 */
+int mach_vm_region(u64 *address, u64 *size, u32 flavor, u32 *info, u32 *count)
+{
+	static const u8 counts[] = {
+		[VM_REGION_BASIC_INFO_64] = VM_REGION_BASIC_INFO_COUNT_64,
+		[VM_REGION_BASIC_INFO] = VM_REGION_BASIC_INFO_COUNT,
+		[VM_REGION_EXTENDED_INFO] = VM_REGION_EXTENDED_INFO_COUNT,
+		[VM_REGION_TOP_INFO] = VM_REGION_TOP_INFO_COUNT,
+	};
+	struct mm_struct *mm = current->mm;
+	struct region region;
+	bool found, shared;
+	u32 mode;
+
+	if (flavor >= ARRAY_SIZE(counts) || !counts[flavor] || *count < counts[flavor])
+		return KERN_INVALID_ARGUMENT;
+	if (mmap_read_lock_killable(mm))
+		return KERN_ABORTED;
+	found = find_region(mm, address, size, &region);
+	mmap_read_unlock(mm);
+	if (!found)
+		return KERN_INVALID_ADDRESS;
+
+	*count = counts[flavor];
+	memset(info, 0, *count * sizeof(*info));
+	shared = region.flags & VM_SHARED;
+	mode = shared ? SM_SHARED : region.file ? SM_COW : SM_PRIVATE;
+	switch (flavor) {
+	case VM_REGION_BASIC_INFO_64:
+	case VM_REGION_BASIC_INFO:
+		/* The access flags have the same values */
+		*info++ = region.flags & VM_PROT_ALL;
+		/* VM_MAYREAD and so on */
+		*info++ = shared ? region.flags >> 4 & VM_PROT_ALL : VM_PROT_ALL;
+		*info++ = shared ? VM_INHERIT_SHARE : VM_INHERIT_COPY;
+		*info++ = shared;
+		*info++ = false;	/* A map in the map */
+		*info++ = lower_32_bits(region.offset);
+		if (flavor == VM_REGION_BASIC_INFO_64)
+			*info++ = upper_32_bits(region.offset);
+		*info++ = 0;		/* Advice on how it is used: none */
+		*info = !!(region.flags & VM_LOCKED);
+		break;
+	case VM_REGION_EXTENDED_INFO:
+		info[0] = region.flags & VM_PROT_ALL;
+		info[6] = 1;		/* References */
+		/* After the number of copies: whether it is a file, how it is shared */
+		info[7] = region.file << 16 | mode << 24;
+		break;
+	case VM_REGION_TOP_INFO:
+		info[1] = 1;
+		info[4] = mode;
+		break;
+	}
+	return KERN_SUCCESS;
+}
+
 /*
  * Whether memory may be thrown away when there is not enough. It never is, so
  * its state remains the same. XNU has an error if the memory was not allocated

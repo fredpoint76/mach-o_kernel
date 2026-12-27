@@ -37,7 +37,7 @@ long trap_sysenter(long nr, ...);
 #define ADDR(x)		(u32)(x)
 #define GET_ADDR(p)	((p)[0])
 enum { VM_ALLOCATE = 3801, VM_DEALLOCATE, VM_PROTECT, VM_INHERIT, VM_COPY = 3808, VM_OVERWRITE,
-       VM_READ = 3805, VM_MSYNC = 3810, VM_MAP = 3812,
+       VM_REGION = 3824, VM_READ = 3805, VM_MSYNC = 3810, VM_MAP = 3812,
        ENTRY = 3825, PURGABLE = 3830, VM_REMAP = 3814 };
 #define ADDR_WORDS	1
 #define FREE		0x50000000UL
@@ -56,7 +56,7 @@ long trap_syscall(long nr, ...);
 #define ADDR(x)		L64((unsigned long)(x))
 #define GET_ADDR(p)	GET64(p)
 enum { VM_ALLOCATE = 4800, VM_DEALLOCATE, VM_PROTECT, VM_INHERIT, VM_COPY = 4807, VM_OVERWRITE,
-       VM_READ = 4804, VM_MSYNC = 4809, VM_MAP = 4811,
+       VM_REGION = 4816, VM_READ = 4804, VM_MSYNC = 4809, VM_MAP = 4811,
        ENTRY = 4817, PURGABLE, VM_REMAP = 4813 };
 #define ADDR_WORDS	2
 #define FREE		0x500000000UL
@@ -851,6 +851,50 @@ static void test_read(void)
 	RPC(task, 3205, RESULT_PORT);
 	check("vm_msync, file", RPC(task, VM_MSYNC, ADDR(copy), ADDR(8192), 0x22), 0);
 	RPC(task, VM_DEALLOCATE, ADDR(copy), ADDR(8192));
+}
+
+static void test_region(void)
+{
+	/* After the object, which is null, and the NDR record */
+	const u32 *info = &reply.body[7 + 2 * ADDR_WORDS];
+	const u32 *address = &reply.body[6], *size = address + ADDR_WORDS;
+
+	RPC(task, VM_ALLOCATE, ADDR(FREE), ADDR(0x3000), 0);
+	RPC(task, VM_PROTECT, ADDR(FREE + 0x2000), ADDR(0x1000), 0, 1);
+	check("region", RPC(task, VM_REGION, ADDR(FREE + 0x1234), 9, 9), 0);
+	check("region, object", reply.body[1], 0);
+	check("region, address", GET_ADDR(address), FREE);
+	check("region, size", GET_ADDR(size), 0x2000);
+	check("region, count", info[-1], 9);
+	check("region, protection", info[0] == 3 && info[1] == 7, 1);
+	check("region, private", info[2] == 1 && !info[3], 1);
+	check("region, other", info[4] | info[5] | info[6] | info[7] | info[8], 0);
+	check("region, old name", RPC(task, VM_REGION, ADDR(FREE + 0x2000), 10, 10), 0);
+	check("region, next", GET_ADDR(address), FREE + 0x2000);
+	check("region, next, size", GET_ADDR(size), 0x1000);
+	check("region, next, protection", info[0], 1);
+	check("region, old name, count", info[-1], 9);
+	check("region, free before", RPC(task, VM_REGION, ADDR(FREE - 0x3000), 9, 9), 0);
+	check("region, after", GET_ADDR(address), FREE);
+	check("region, extended", RPC(task, VM_REGION, ADDR(FREE), 11, 8), 0);
+	check("region, extended, count", info[-1], 8);
+	check("region, extended, private", info[7], 2 << 24);
+	check("region, top", RPC(task, VM_REGION, ADDR(FREE), 12, 5), 0);
+	check("region, top, private", info[4], 2);
+	check("region, too short", RPC(task, VM_REGION, ADDR(FREE), 9, 8), 4);
+	check("region, unknown", RPC(task, VM_REGION, ADDR(FREE), 8, 10), 4);
+	check("region, nothing", RPC(task, VM_REGION, ADDR(-8192UL), 9, 9), 1);
+#ifdef __i386__
+	check("vm_region", RPC(task, 3800, FREE, 10, 8), 0);
+	check("vm_region, count", info[-1], 8);
+	check("vm_region, protection", info[0], 3);
+#endif
+	RPC_RIGHT(task, ENTRY, COPY_SEND, 0, L64(0x1000), L64(FREE), 3);
+	RPC(task, 3205, RESULT_PORT);
+	check("region, shared", RPC(task, VM_REGION, ADDR(FREE), 9, 9), 0);
+	check("region, shared, size", GET_ADDR(size), 0x1000);
+	check("region, shared, flags", info[2] == 0 && info[3], 1);
+	RPC(task, VM_DEALLOCATE, ADDR(FREE), ADDR(0x3000));
 }
 
 static void test_copy(void)
@@ -2590,6 +2634,107 @@ static void test_iokit(void)
 	RPC(task, 3205, port);
 }
 
+static int new_pipe(int *write)
+{
+	int read = UNIX(42);
+
+	*write = trap_rval2;
+	return read;
+}
+
+/* Whether the last writer is gone. The pipe is empty and does not block. */
+static int pipe_ended(int fd)
+{
+	char c;
+
+	return UNIX(3, (long)fd, P(&c), 1L) == 0;
+}
+
+/* Ports for open files */
+static void test_fileports(void)
+{
+	u32 file = 0, again = 0, port = new_port(), name;
+	struct msg msg;
+	int in_fd, out_fd, fd, i;
+	char c = 0;
+
+	in_fd = new_pipe(&out_fd);
+	UNIX(92, (long)in_fd, 4L, 4L);
+	check("fileport", UNIX(430, (long)out_fd, P(&file)), 0);
+	check("fileport type", port_type(file), TYPE(SEND));
+	check("fileport again", UNIX(430, (long)out_fd, P(&again)), 0);
+	check("fileport, another", again && again != file, 1);
+	RPC(task, 3206, again);
+	UNIX(6, (long)out_fd);
+	check("fileport keeps the file", pipe_ended(in_fd), 0);
+	fd = UNIX(431, (long)file);
+	check("file of a port", UNIX(4, (long)fd, P("x"), 1L), 1);
+	check("file of a port, data", UNIX(3, (long)in_fd, P(&c), 1L) == 1 && c == 'x', 1);
+	check("file of a port, flags", UNIX(92, (long)fd, 1L), 1);
+	UNIX(6, (long)fd);
+	check("fileport is no request port", RPC(file, 3204, 1), 4);
+
+	/* Another process, which only has the port */
+	RPC_RIGHT(task, 3410, COPY_SEND, file, 4);
+	i = do_fork();
+	if (!i) {
+		start_task();
+		RPC(task, 3409, 4);
+		name = RESULT_PORT;
+		fd = UNIX(431, (long)name);
+		do_exit(UNIX(4, (long)fd, P("y"), 1L) == 1 ? 0 : 1);
+	}
+	check("fileport in a child", wait_for(i), 0);
+	check("fileport in a child, data", UNIX(3, (long)in_fd, P(&c), 1L) == 1 && c == 'y', 1);
+	RPC_RIGHT(task, 3410, COPY_SEND, 0, 4);
+	check("fileport of a child is gone", pipe_ended(in_fd), 0);
+
+	/* In a message that nobody receives */
+	msg = (struct msg){ .bits = MAKE_SEND | COMPLEX, .remote = port,
+			    .body = { 1, file, 0, MOVE_SEND << 16 } };
+	check("send a fileport", mach_msg(&msg, SEND_MSG, 40, 0, 0, 0), 0);
+	check("fileport left", port_type(file), 0);
+	check("fileport in a queue", pipe_ended(in_fd), 0);
+	RPC(task, 3205, port);
+	check("fileport is gone", pipe_ended(in_fd), 1);
+
+	check("fileport, bad address", UNIX(430, (long)in_fd, 1L), 14);
+	check("fileport, no file", UNIX(430, 99L, P(&file)), 9);
+	fd = UNIX(362);
+	check("fileport of a kqueue", UNIX(430, (long)fd, P(&file)), 22);
+	UNIX(6, (long)fd);
+	check("no file of a task", UNIX(431, (long)task), 22);
+	check("no file of no port", UNIX(431, 0x7777L), 22);
+	check("no file of nothing", UNIX(431, 0L), 22);
+
+	/* A socket */
+	UNIX(135, 1L, 1L, 0L, P(msg.body));
+	in_fd = msg.body[0];
+	out_fd = msg.body[1];
+	check("fileport of a socket", UNIX(430, (long)out_fd, P(&file)), 0);
+	UNIX(6, (long)out_fd);
+	UNIX(92, (long)in_fd, 4L, 4L);
+	check("fileport keeps the socket", pipe_ended(in_fd), 0);
+	check("release the socket", RPC(task, 3205, file), 0);
+	check("socket is gone", pipe_ended(in_fd), 1);
+	UNIX(6, (long)in_fd);
+}
+
+static void test_policies(void)
+{
+	u32 thread = MACH(27);
+
+	check("precedence", RPC(thread, 3617, 3, 1, 5), 0);
+	check("extended policy", RPC(thread, 3617, 1, 1, 1), 0);
+	check("time constraint", RPC(thread, 3617, 2, 4, 1000, 100, 500, 1), 0);
+	check("time constraint, wrong", RPC(thread, 3617, 2, 4, 1000, 600, 500, 1), 4);
+	check("time constraint, short", RPC(thread, 3617, 2, 3, 1000, 100, 500), 4);
+	check("unknown policy", RPC(thread, 3617, 9, 1, 5), 4);
+	check("policy, bad size", RPC(thread, 3617, 3, 2, 5), -304);
+	check("task policy", RPC(task, 3420, 1, 1, 1), 0);
+	check("task policy, short", RPC(task, 3420, 1, 0), 4);
+}
+
 static void test_task_name(void)
 {
 	u32 name = 0x7777, other = 0, end[2], pid = 0, port;
@@ -2715,6 +2860,7 @@ static void run(const char *name, long (*how)(long nr, ...))
 	test_memory64();
 	test_copy();
 	test_read();
+	test_region();
 	test_overwrite();
 	test_host();
 	test_host_statistics();
@@ -2733,6 +2879,8 @@ static void run(const char *name, long (*how)(long nr, ...))
 	test_threads_list();
 	test_iokit();
 	test_task_name();
+	test_fileports();
+	test_policies();
 	test_processes();
 	test_load();
 	test_random();
