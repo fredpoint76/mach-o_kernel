@@ -257,6 +257,7 @@ struct signal_struct {
 #ifdef CONFIG_DARWIN_SYSCALLS
 	struct darwin_process *darwin;	/* NULL unless a Darwin process needs it */
 	struct darwin_login *darwin_login;	/* kept by exec, NULL by default */
+	u8 darwin_io_policy;		/* also kept by exec */
 #endif
 } __randomize_layout;
 

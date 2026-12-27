@@ -885,6 +885,61 @@ static s64 darwin_getpriority(struct darwin_call *call)
 	return ret < 0 ? ret : (u32)(20 - (s32)ret);
 }
 
+#define IOPOL_CMD_GET		1
+#define IOPOL_CMD_SET		2
+#define IOPOL_TYPE_DISK		0
+#define IOPOL_SCOPE_PROCESS	0
+#define IOPOL_SCOPE_THREAD	1
+
+enum { IOPOL_DEFAULT, IOPOL_NORMAL, IOPOL_PASSIVE, IOPOL_THROTTLE, IOPOL_COUNT };
+
+struct darwin_iopol {
+	s32	scope;
+	s32	type;
+	s32	policy;
+};
+
+/*
+ * iopolicysys(cmd, struct darwin_iopol *)
+ *
+ * The policy of the disk accesses of a process or of a thread is only
+ * remembered, it changes nothing. A new process has the one of its parent, a new
+ * thread starts with IOPOL_NORMAL, which is what 0 stands for once stored.
+ */
+static s64 darwin_iopolicysys(struct darwin_call *call)
+{
+	void __user *uparam = user_ptr(call->args[1]);
+	struct darwin_iopol param;
+	bool thread;
+
+	if (copy_from_user(&param, uparam, sizeof(param)))
+		return -EFAULT;
+	if (param.type != IOPOL_TYPE_DISK)
+		return -EINVAL;
+	if (param.scope != IOPOL_SCOPE_PROCESS && param.scope != IOPOL_SCOPE_THREAD)
+		return -EINVAL;
+	thread = param.scope == IOPOL_SCOPE_THREAD;
+
+	switch ((int)call->args[0]) {
+	case IOPOL_CMD_GET:
+		param.policy = thread ? current->darwin_io_policy :
+					READ_ONCE(current->signal->darwin_io_policy);
+		param.policy ^= IOPOL_NORMAL;
+		return copy_to_user(uparam, &param, sizeof(param)) ? -EFAULT : 0;
+	case IOPOL_CMD_SET:
+		if (param.policy < 0 || param.policy >= IOPOL_COUNT)
+			return -EINVAL;
+		if (thread)
+			current->darwin_io_policy = param.policy ^ IOPOL_NORMAL;
+		else
+			WRITE_ONCE(current->signal->darwin_io_policy,
+				   param.policy ^ IOPOL_NORMAL);
+		return 0;
+	default:
+		return -EINVAL;
+	}
+}
+
 /* The other two identities stay */
 static void set_effective_id(struct darwin_call *call)
 {
@@ -1315,6 +1370,7 @@ static const struct darwin_sysent darwin_sysent[] = {
 	[307]	= HANDLER("piiii", darwin_psynch_rw_wrlock),
 	[308]	= HANDLER("piiii", darwin_psynch_rw_unlock),
 	[312]	= HANDLER("piiiiii", darwin_psynch_cvclrprepost),
+	[322]	= HANDLER("ip", darwin_iopolicysys),
 	[327]	= HANDLER("", darwin_issetugid),
 	[328]	= HANDLER("ii", darwin_pthread_kill),
 	[329]	= HANDLER("ipp", darwin_sigprocmask),
@@ -1462,6 +1518,7 @@ void __darwin_fork(struct task_struct *child)
 	const struct darwin_mach_ops *ops = darwin_mach_ops_get();
 
 	darwin_login_fork(child);
+	child->signal->darwin_io_policy = READ_ONCE(current->signal->darwin_io_policy);
 	darwin_kqueue_note(DARWIN_NOTE_FORK);
 	if (!ops)
 		return;

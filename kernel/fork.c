@@ -2242,6 +2242,9 @@ __latent_entropy struct task_struct *copy_process(
 	tick_dep_init_task(p);
 
 	p->io_context = NULL;
+#ifdef CONFIG_DARWIN_SYSCALLS
+	p->darwin_io_policy = 0;
+#endif
 	audit_set_context(p, NULL);
 	cgroup_fork(p);
 	if (args->kthread) {

@@ -1031,6 +1031,10 @@ struct task_struct {
 #ifndef TIF_RESTORE_SIGMASK
 	unsigned			restore_sigmask:1;
 #endif
+#ifdef CONFIG_DARWIN_SYSCALLS
+	/* I/O policy of a Darwin thread, 0 by default: */
+	unsigned			darwin_io_policy:2;
+#endif
 #ifdef CONFIG_MEMCG_V1
 	unsigned			in_user_fault:1;
 #endif
