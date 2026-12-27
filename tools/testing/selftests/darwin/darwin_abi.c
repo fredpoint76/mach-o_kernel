@@ -3375,6 +3375,170 @@ static void test_initgroups(void)
 	do_exit(failures != pid);
 }
 
+static void test_xattrs(void)
+{
+	static char big[65537];
+	const long file = P("/tmp/x"), text = P("com.apple.TextEncoding");
+	const long info = P("com.apple.FinderInfo"), fork = P("com.apple.ResourceFork");
+	char name[130], buf[64] = {};
+	int fds[2];
+	long fd = SYS(5, file, 0x602L, 0600L);
+
+	OK("listxattr, none", 0, 240, file, 0L, 0L, 1L);
+	OK("setxattr", 0, 236, file, text, P("utf-8"), 5L, 0L, 0L);
+	OK("getxattr, size", 5, 234, file, text, 0L, 0L, 0L, 0L);
+	OK("getxattr, size -1", 5, 234, file, text, P(buf), -1L, 0L, 0L);
+	OK("getxattr", 5, 234, file, text, P(buf), 64L, 0L, 0L);
+	check("value", same(buf, "utf-8"), 1);
+	OK("fgetxattr", 5, 235, fd, text, P(buf), 5L, 0L, 0L);
+	FAIL("getxattr, too small", 34, 234, file, text, P(buf), 4L, 0L, 0L);
+	FAIL("getxattr, position", 22, 234, file, text, P(buf), 64L, 1L, 0L);
+	FAIL("getxattr, bad address", 14, 234, file, text, 1L, 64L, 0L, 0L);
+	FAIL("getxattr, not there", 93, 234, file, P("other"), P(buf), 64L, 0L, 0L);
+	FAIL("getxattr, no file", 2, 234, P("/tmp/none"), text, P(buf), 64L, 0L, 0L);
+	FAIL("getxattr, options", 22, 234, file, text, P(buf), 64L, 0L, 8L);
+	FAIL("getxattr, no name", 22, 234, file, P(""), P(buf), 64L, 0L, 0L);
+	FAIL("getxattr, system name", 1, 234, file, P("com.apple.system.Security"),
+	     P(buf), 64L, 0L, 0L);
+
+	FAIL("setxattr, create", 17, 236, file, text, P("a"), 1L, 0L, 2L);
+	FAIL("setxattr, replace", 93, 236, file, P("other"), P("a"), 1L, 0L, 4L);
+	FAIL("setxattr, both", 22, 236, file, text, P("a"), 1L, 0L, 6L);
+	FAIL("setxattr, no value", 22, 236, file, text, 0L, 1L, 0L, 0L);
+	FAIL("setxattr, too big", 7, 236, file, text, P(big), 65537L, 0L, 0L);
+	OK("fsetxattr, empty", 0, 237, fd, P("empty"), 0L, 0L, 0L, 0L);
+	OK("fgetxattr, empty", 0, 235, fd, P("empty"), P(buf), 64L, 0L, 0L);
+	FAIL("fsetxattr, bad file", 9, 237, 99L, text, P("a"), 1L, 0L, 0L);
+	FAIL("fsetxattr, options", 22, 237, fd, text, P("a"), 1L, 0L, 1L);
+
+	for (int i = 0; i < 128; i++)
+		name[i] = 'n';
+	name[128] = 0;
+	FAIL("name, too long", 63, 236, file, P(name), P("a"), 1L, 0L, 0L);
+	name[127] = 0;
+	OK("name, longest", 0, 236, file, P(name), P("a"), 1L, 0L, 0L);
+	OK("removexattr", 0, 238, file, P(name), 0L);
+	FAIL("removexattr, not there", 93, 238, file, P(name), 0L);
+	OK("fremovexattr", 0, 239, fd, P("empty"), 0L);
+
+	OK("listxattr, size", 23, 240, file, 0L, 0L, 0L);
+	FAIL("listxattr, too small", 34, 240, file, P(buf), 22L, 0L);
+	OK("listxattr", 23, 240, file, P(buf), 64L, 0L);
+	check("name", same(buf, "com.apple.TextEncoding"), 1);
+	OK("flistxattr", 23, 241, fd, P(buf), 23L, 0L);
+	FAIL("flistxattr, options", 22, 241, fd, P(buf), 64L, 1L);
+	FAIL("listxattr, options", 22, 240, file, P(buf), 64L, 16L);
+
+	/* 32 bytes, and zeros are the same as none */
+	FAIL("Finder information, size", 34, 236, file, info, P(big), 31L, 0L, 0L);
+	OK("Finder information, zeros", 0, 236, file, info, P(big), 32L, 0L, 0L);
+	FAIL("Finder information, none", 93, 234, file, info, P(buf), 64L, 0L, 0L);
+	big[0] = 'T';
+	OK("Finder information", 0, 236, file, info, P(big), 32L, 0L, 2L);
+	OK("Finder information, read", 32, 234, file, info, P(buf), 64L, 0L, 0L);
+	big[0] = 0;
+	OK("Finder information, removed", 0, 236, file, info, P(big), 32L, 0L, 0L);
+	FAIL("Finder information, none", 93, 234, file, info, P(buf), 64L, 0L, 0L);
+
+	/* The resource fork is read and written like a file */
+	OK("resource fork", 0, 236, file, fork, P("abcdef"), 6L, 0L, 0L);
+	OK("resource fork, in it", 0, 236, file, fork, P("XY"), 2L, 2L, 0L);
+	OK("resource fork, after it", 0, 236, file, fork, P("gh"), 2L, 7L, 0L);
+	OK("resource fork, start", 4, 234, file, fork, P(buf), 4L, 0L, 0L);
+	check("start", buf[1] == 'b' && buf[2] == 'X' && buf[3] == 'Y', 1);
+	OK("resource fork, end", 4, 234, file, fork, P(buf), 64L, 5L, 0L);
+	check("end", buf[0] == 'f' && !buf[1] && buf[2] == 'g' && buf[3] == 'h', 1);
+	OK("resource fork, past the end", 0, 234, file, fork, P(buf), 64L, 100L, 0L);
+
+	SYS(57, file, P("/tmp/xl"));
+	OK("getxattr of a link", 5, 234, P("/tmp/xl"), text, P(buf), 64L, 0L, 0L);
+	FAIL("getxattr, no follow", 93, 234, P("/tmp/xl"), text, P(buf), 64L, 0L, 1L);
+	OK("listxattr, no follow", 0, 240, P("/tmp/xl"), P(buf), 64L, 1L);
+	SYS(10, P("/tmp/xl"));
+	OK("setxattr of a directory", 0, 236, P("/tmp"), text, P("a"), 1L, 0L, 0L);
+	OK("removexattr of a directory", 0, 238, P("/tmp"), text, 0L);
+	make_pipe(fds);
+	FAIL("flistxattr of a pipe", 1, 241, (long)fds[0], P(buf), 64L, 0L);
+	SYS(6, (long)fds[0]);
+	SYS(6, (long)fds[1]);
+	SYS(6, fd);
+	SYS(10, file);
+}
+
+static void test_removal(void)
+{
+	long fd;
+	int status = -1;
+
+	SYS(136, P("/tmp/dir"), 0700L);
+	FAIL("unlink of a directory", 1, 10, P("/tmp/dir"));
+	FAIL("delete of a directory", 1, 226, P("/tmp/dir"));
+	SYS(137, P("/tmp/dir"));
+
+	fd = SYS(5, P("/tmp/del"), 0x602L, 0600L);
+	FAIL("delete, open", 16, 226, P("/tmp/del"));
+	SYS(6, fd);
+	OK("delete", 0, 226, P("/tmp/del"));
+	FAIL("delete, not there", 2, 226, P("/tmp/del"));
+
+	FAIL("quotactl, get", 22, 165, P("/"), 0x30000L, 0L, P(&status));
+	OK("quotactl, status", 0, 165, P("/"), 0x70000L, 0L, P(&status));
+	check("no quotas", status, 0);
+	FAIL("quotactl, status, bad address", 14, 165, P("/"), 0x70000L, 0L, 1L);
+	OK("quotactl, sync", 0, 165, P("/"), 0x60001L, 0L, 0L);
+	FAIL("quotactl, kind", 22, 165, P("/"), 0x70002L, 0L, P(&status));
+	FAIL("quotactl, on", 45, 165, P("/"), 0x10000L, 0L, P("/tmp/q"));
+	FAIL("quotactl, no file", 2, 165, P("/none"), 0x30000L, 0L, P(&status));
+	if (!do_fork()) {
+		int before = failures;
+
+		SYS(23, 1000L);
+		FAIL("quotactl, other user", 1, 165, P("/"), 0x30000L, 0L, P(&status));
+		FAIL("quotactl, own", 22, 165, P("/"), 0x30000L, 1000L, P(&status));
+		do_exit(failures != before);
+	}
+	SYS(7, -1L, P(&status), 0L, 0L);
+	check("quotactl, a user", status, 0);
+}
+
+static void test_no_sigpipe(void)
+{
+	int fds[2], sockets[2], pid;
+
+	make_pipe(fds);
+	OK("F_GETNOSIGPIPE", 0, 92, (long)fds[1], 74L, 0L);
+	OK("F_SETNOSIGPIPE", 0, 92, (long)fds[1], 73L, 1L);
+	OK("F_GETNOSIGPIPE", 1, 92, (long)fds[1], 74L, 0L);
+	OK("F_SETFL", 0, 92, (long)fds[1], 4L, 4L);
+	OK("F_GETNOSIGPIPE after F_SETFL", 1, 92, (long)fds[1], 74L, 0L);
+	OK("F_GETNOSIGPIPE, other end", 0, 92, (long)fds[0], 74L, 0L);
+	FAIL("F_SETNOSIGPIPE, bad file", 9, 92, 99L, 73L, 1L);
+	FAIL("F_GETNOSIGPIPE, bad file", 9, 92, 99L, 74L, 0L);
+	SYS(6, (long)fds[0]);
+
+	pid = do_fork();
+	if (!pid) {
+		SYS(4, (long)fds[1], P("a"), 1L);
+		do_exit(trap_cf && SYS(92, (long)fds[1], 74L, 0L) == 1 ? 7 : 8);
+	}
+	check("no signal", exit_status(pid), 7 << 8);
+	pid = do_fork();
+	if (!pid) {
+		SYS(92, (long)fds[1], 73L, 0L);
+		SYS(4, (long)fds[1], P("a"), 1L);
+		do_exit(7);
+	}
+	check("a signal", exit_status(pid), 13);
+	SYS(6, (long)fds[1]);
+
+	OK("socketpair", 0, 135, 1L, 1L, 0L, P(sockets));
+	OK("F_SETNOSIGPIPE, socket", 0, 92, (long)sockets[1], 73L, 1L);
+	OK("F_GETNOSIGPIPE, socket", 1, 92, (long)sockets[1], 74L, 0L);
+	SYS(6, (long)sockets[0]);
+	FAIL("write to a closed socket", 32, 4, (long)sockets[1], P("a"), 1L);
+	SYS(6, (long)sockets[1]);
+}
+
 static void test_open_flags(void)
 {
 	char buf[4] = {};
@@ -3665,6 +3829,11 @@ static void run(const char *name, long (*fn)(long nr, ...))
 	test_mounts();
 	section("attributes");
 	test_attributes();
+	test_xattrs();
+	section("removal and quotas");
+	test_removal();
+	section("SIGPIPE");
+	test_no_sigpipe();
 	section("security modules");
 	test_mac();
 	section("groups");
