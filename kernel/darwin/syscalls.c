@@ -59,6 +59,12 @@ static s64 darwin_sys_vfork(struct darwin_call *call)
 	return darwin_arch_fork(true);
 }
 
+/* Newer architectures of Linux do not have this one */
+static s64 darwin_getpgrp(struct darwin_call *call)
+{
+	return task_pgrp_vnr(current);
+}
+
 static s64 darwin_execve(struct darwin_call *call)
 {
 	s64 ret = LINUX_CALL(call, execve);
@@ -1300,7 +1306,7 @@ static const struct darwin_sysent darwin_sysent[] = {
 	[78]	= LINUX("ppp", mincore),
 	[79]	= LINUX2("ip", getgroups32, getgroups),
 	[80]	= LINUX2("ip", setgroups32, setgroups),
-	[81]	= LINUX("", getpgrp),
+	[81]	= HANDLER("", darwin_getpgrp),
 	[82]	= LINUX("ii", setpgid),
 	[83]	= HANDLER("ipp", darwin_setitimer),
 	/* On x86_64, microseconds have 32 bits and are followed by a hole */
@@ -1583,7 +1589,7 @@ int darwin_mprotect(unsigned long start, size_t len, unsigned long prot)
 {
 	const u64 args[DARWIN_MAX_ARGS] = { start, len, prot };
 
-	if (IS_ENABLED(CONFIG_X86_64))
+	if (IS_ENABLED(CONFIG_64BIT))
 		return darwin_linux_syscall(false, DARWIN_NR64(mprotect), args);
 	return darwin_linux_syscall(true, DARWIN_NR32(mprotect), args);
 }
@@ -1604,7 +1610,7 @@ int darwin_abi_enable(void)
 	if (ret)
 		return ret;
 
-	set_syscall_work(DARWIN_ABI);
+	darwin_set_abi(true);
 	return 0;
 }
 EXPORT_SYMBOL_GPL(darwin_abi_enable);

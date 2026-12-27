@@ -8,6 +8,7 @@
 
 #include <linux/cache.h>
 #include <linux/compat.h>
+#include <linux/darwin.h>
 #include <linux/errno.h>
 #include <linux/irq-entry-common.h>
 #include <linux/kernel.h>
@@ -23,6 +24,7 @@
 #include <linux/pkeys.h>
 
 #include <asm/daifflags.h>
+#include <asm/darwin.h>
 #include <asm/debug-monitors.h>
 #include <asm/elf.h>
 #include <asm/exception.h>
@@ -1587,6 +1589,8 @@ static void handle_signal(struct ksignal *ksig, struct pt_regs *regs)
 			ret = compat_setup_rt_frame(usig, ksig, oldset, regs);
 		else
 			ret = compat_setup_frame(usig, ksig, oldset, regs);
+	} else if (darwin_abi_enabled()) {
+		ret = darwin_setup_frame(ksig, regs);
 	} else {
 		ret = setup_rt_frame(usig, ksig, oldset, regs);
 	}
@@ -1660,6 +1664,8 @@ void arch_do_signal_or_restart(struct pt_regs *regs)
 		     (retval == -ERESTARTSYS &&
 		      !(ksig.ka.sa.sa_flags & SA_RESTART)))) {
 			syscall_set_return_value(current, regs, -EINTR, 0);
+			if (darwin_abi_enabled())
+				darwin_interrupt_syscall(regs);
 			regs->pc = continue_addr;
 		}
 

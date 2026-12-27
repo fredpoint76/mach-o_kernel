@@ -26,6 +26,8 @@
 #include <linux/task_work.h>
 #include <linux/workqueue.h>
 
+#include <asm/darwin.h>
+
 #include "internal.h"
 
 #define GUARD_SIZE		PAGE_SIZE
@@ -792,7 +794,7 @@ static void terminate_work(struct callback_head *work)
 	if (work->next && !task_work_add(current, work, TWA_RESUME))
 		return;
 	kfree(work);
-	workq_thread_exit(!any_64bit_mode(task_pt_regs(current)));
+	workq_thread_exit(!darwin_task_is_64bit(current));
 	do_exit(0);
 }
 

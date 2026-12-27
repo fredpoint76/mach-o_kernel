@@ -10,6 +10,7 @@
 #include <linux/acpi.h>
 #include <linux/bitfield.h>
 #include <linux/bpf_defs.h>
+#include <linux/darwin.h>
 #include <linux/extable.h>
 #include <linux/kfence.h>
 #include <linux/signal.h>
@@ -835,6 +836,9 @@ bad_area:
 		/* Something tried to access memory that out of memory map */
 		if (si_code == SEGV_PKUERR)
 			arm64_force_sig_fault_pkey(far, inf->name, pkey);
+		else if (darwin_abi_enabled() && si_code == SEGV_ACCERR)
+			/* Only an unmapped address gives SIGSEGV on Darwin */
+			arm64_force_sig_fault(SIGBUS, BUS_ADRALN, far, inf->name);
 		else
 			arm64_force_sig_fault(SIGSEGV, si_code, far, inf->name);
 	}
