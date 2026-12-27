@@ -2109,16 +2109,11 @@ static void test_kevent(void)
 	check("port of the thread", port_type(event_name), 0);
 	check("pthread_kill, ended", UNIX(328, (long)event_name, 0L), 3);
 
-#ifdef __aarch64__
-	/* There are no work queues yet */
-	check("work queues", UNIX(367, 0L), 45);
-#else
-	UNIX(367, 0L);
+	check("work queues", UNIX(367, 0L), 0);
 	event_name = 0;
 	check("item", UNIX(368, 1L, (long)done, 0L, 0L), 0);
 	check("item runs", MACH(36, (long)done), 0);
 	check("port of the item", port_type(event_name), TYPE(SEND));
-#endif
 
 	check("destroy the set", RPC(task, 3205, set), 0);
 	check("destroyed set", UNIX(363, kq, 0L, 0L, P(&got), 1L, 0L), 1);
