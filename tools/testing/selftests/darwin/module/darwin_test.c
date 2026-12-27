@@ -10,6 +10,7 @@
 #include <linux/module.h>
 #include <linux/pid.h>
 #include <linux/proc_fs.h>
+#include <linux/ptrace.h>
 #include <linux/uaccess.h>
 
 #include <asm/syscall.h>
@@ -36,6 +37,12 @@ enum {
 
 static atomic_t last_child, releases, exit_port, exit_semaphore;
 
+#ifdef CONFIG_ARM64
+static long first_arg(struct pt_regs *regs)
+{
+	return regs->regs[0];
+}
+#else
 static long first_arg(struct pt_regs *regs)
 {
 #ifdef CONFIG_X86_64
@@ -48,6 +55,7 @@ static long first_arg(struct pt_regs *regs)
 		return 0;
 	return arg;
 }
+#endif
 
 static long test_trap(unsigned int nr, struct pt_regs *regs)
 {
