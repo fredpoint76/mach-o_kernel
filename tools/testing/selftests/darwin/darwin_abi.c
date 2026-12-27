@@ -25,6 +25,13 @@ static long (*trap)(long nr, ...);
 /* A 64-bit argument takes two slots, whatever its alignment */
 #define Q(x)		(long)(u32)(x), (long)((u64)(x) >> 32)
 #define CARG(x)		(long)(x)
+#elif defined(__aarch64__)
+long trap_svc(long nr, ...);
+static long (*trap)(long nr, ...);
+#define UNIX(nr)	(nr)
+#define MACH(nr)	(-(nr))
+#define Q(x)		(long)(x)
+#define CARG(x)		(long)(x)
 #else
 long trap_syscall(long nr, ...);
 static long (*trap)(long nr, ...);
@@ -35,6 +42,11 @@ static long (*trap)(long nr, ...);
 #define CARG(x)		(long)(x)
 #endif
 #define P(x)		((long)(x))
+#ifdef __aarch64__
+#define PAGE		16384
+#else
+#define PAGE		4096
+#endif
 
 #define SYS(nr, ...)	trap(UNIX(nr), ##__VA_ARGS__, 0L, 0L, 0L, 0L, 0L, 0L)
 
@@ -193,7 +205,7 @@ static void test_files(void)
 
 	/* SEEK_HOLE is 3 and SEEK_DATA 4 */
 	r = SYS(199, fd, Q(0), 4L);
-	check("SEEK_DATA", result64(r), big - 4096);
+	check("SEEK_DATA", result64(r), big - PAGE);
 	r = SYS(199, fd, Q(0), 3L);
 	check("SEEK_HOLE", result64(r), 0);
 
@@ -229,17 +241,17 @@ static void test_files(void)
 
 static void test_mmap(void)
 {
-	static u8 page[4096];
+	static u8 page[PAGE];
 	long fd, r;
 	u8 *p;
 
 	/* MAP_PRIVATE | MAP_ANON, with a VM tag instead of a descriptor */
-	r = SYS(197, 0L, 8192L, 3L, 0x1002L, 0x3c000000L, Q(0));
+	r = SYS(197, 0L, 2L * PAGE, 3L, 0x1002L, 0x3c000000L, Q(0));
 	check("mmap anon", trap_cf, 0);
 	p = (u8 *)r;
-	p[8191] = 7;
-	OK("mprotect", 0, 74, r, 4096L, 1L);
-	OK("munmap", 0, 73, r, 8192L);
+	p[2 * PAGE - 1] = 7;
+	OK("mprotect", 0, 74, r, (long)PAGE, 1L);
+	OK("munmap", 0, 73, r, 2L * PAGE);
 
 	/* i386 programs get low addresses, from the bottom */
 	p = (u8 *)SYS(197, 0L, 0x100000L, 3L, 0x1002L, -1L, Q(0));
@@ -251,7 +263,7 @@ static void test_mmap(void)
 	check("high address", P(p) >> 32 != 0 && r >> 32 != 0, 1);
 	check("below", r < P(p), 1);
 #endif
-	OK("fixed", P(p) + 0x1000, 197, P(p) + 0x1000, 4096L, 3L, 0x1012L, -1L, Q(0));
+	OK("fixed", P(p) + PAGE, 197, P(p) + PAGE, (long)PAGE, 3L, 0x1012L, -1L, Q(0));
 	OK("munmap", 0, 73, P(p), 0x100000L);
 	OK("munmap", 0, 73, r, 0x100000L);
 #ifdef __i386__
@@ -265,12 +277,12 @@ static void test_mmap(void)
 	fd = SYS(5, P("/m"), 0x602L, 0600L);
 	for (int i = 0; i < 3; i++) {
 		page[0] = 'a' + i;
-		SYS(4, fd, P(page), 4096L);
+		SYS(4, fd, P(page), (long)PAGE);
 	}
-	r = SYS(197, 0L, 4096L, 1L, 1L, fd, Q(8192));
+	r = SYS(197, 0L, (long)PAGE, 1L, 1L, fd, Q(2 * PAGE));
 	check("mmap file", trap_cf, 0);
 	check("mmap offset", *(u8 *)r, 'c');
-	FAIL("mmap unaligned", 22, 197, 0L, 4096L, 1L, 1L, fd, Q(100));
+	FAIL("mmap unaligned", 22, 197, 0L, (long)PAGE, 1L, 1L, fd, Q(100));
 	SYS(6, fd);
 	SYS(10, P("/m"));
 }
@@ -379,7 +391,11 @@ static void test_processes(void)
 	/* The kernel looks for SYSENTER when it gets an invalid instruction */
 	pid = do_fork();
 	if (!pid) {
+#ifdef __aarch64__
+		asm volatile("udf #0");
+#else
 		asm volatile("ud2");
+#endif
 		do_exit(1);
 	}
 	OK("wait4", pid, 7, CARG(pid), P(&status), 0L, 0L);
@@ -398,30 +414,41 @@ static void test_processes(void)
 	FAIL("execve ENOENT", 2, 59, P("/nope"), 0L, 0L);
 }
 
-/* The data of a thread, reached through GS */
+#ifdef __aarch64__
+/* The platform call has what it does in the fourth argument */
+#define PLATFORM(nr, a, b)	trap(-0x80000000L, a, b, 0L, nr)
+#define SET_DATA(value)		PLATFORM(2L, P(value), 0L)
+#define DATA_LONG(value)	asm volatile("mrs %0, tpidrro_el0; ldr %0, [%0]" : "=r" (value))
+#else
+#define SET_DATA(value)		MACHDEP(3, P(value))
+#define DATA_LONG(value)	asm volatile("mov %%gs:0, %0" : "=r" (value))
+#endif
+
+/* The data of a thread, reached through GS or TPIDRRO_EL0 */
 static void test_thread_data(void)
 {
 	static long data[2][2] = { { 0x1234, 0 }, { 0x5678, 0 } };
 	int pid, status;
 	long value;
 
-#define GS_LONG(value)	asm volatile("mov %%gs:0, %0" : "=r" (value))
+#ifndef __aarch64__
 	check("unknown machdep call", MACHDEP(99, 0L), 4);
+#endif
 	for (int i = 0; i < 2; i++) {
-		MACHDEP(3, P(data[i]));
-		GS_LONG(value);
+		SET_DATA(data[i]);
+		DATA_LONG(value);
 		check("thread data", value, data[i][0]);
 	}
 
 	/* The kernel keeps it across a context switch, and for the child */
 	pid = do_fork();
 	if (!pid) {
-		GS_LONG(value);
+		DATA_LONG(value);
 		do_exit(value == 0x5678 ? 0 : 1);
 	}
 	OK("wait4", pid, 7, (long)pid, P(&status), 0L, 0L);
 	check("thread data of the child", status, 0);
-	GS_LONG(value);
+	DATA_LONG(value);
 	check("thread data after a switch", value, 0x5678);
 }
 
@@ -450,7 +477,7 @@ static void test_mach(void)
 	OK("wait4", pid, 7, (long)pid, P(&status), 0L, 0L);
 	check("release on exec", trap(MACH(1001), 0L), before + 2);
 
-	page = SYS(197, 0L, 4096L, 3L, 0x1002L, -1L, Q(0));
+	page = SYS(197, 0L, (long)PAGE, 3L, 0x1002L, -1L, Q(0));
 	*(volatile char *)page = 1;
 	check("mprotect from a module", trap(MACH(1002), page), 0);
 #ifdef __i386__
@@ -459,7 +486,7 @@ static void test_mach(void)
 	check("int 0x81, result", trap_int81(MACH(1001), 0L), before + 2);
 	check("int 0x81, argument", trap_int81(MACH(1002), page), 0);
 	check("int 0x81, bad argument", trap_int81(MACH(1002), 1L), -22);
-#else
+#elif defined(__x86_64__)
 	pid = do_fork();
 	if (!pid) {
 		asm volatile("int $0x81" : : "a" (MACH(1001)));
@@ -476,7 +503,7 @@ static void test_mach(void)
 	OK("wait4", pid, 7, (long)pid, P(&status), 0L, 0L);
 	/* SIGBUS, SIGSEGV is for unmapped addresses */
 	check("page is read-only", status & 0x7f, 10);
-	OK("munmap", 0, 73, page, 4096L);
+	OK("munmap", 0, 73, page, (long)PAGE);
 }
 #endif
 
@@ -534,16 +561,24 @@ static void handler(int sig, void *info, long *uctx)
 	sig_number = sig;
 	sig_stack = P(&local);
 	__builtin_memcpy(&sig_info, info, sizeof(sig_info));
+#ifdef __aarch64__
+	asm volatile("movi v3.2d, #0" : : : "memory");
+#else
 	asm volatile("pxor %%xmm3, %%xmm3" : : : "memory");
+#endif
 }
 
-/* Skips the three byte instruction that has faulted */
+/* Skips the instruction that has faulted, of three bytes on x86 */
 static void fault_handler(int sig, void *info, long *uctx)
 {
 #ifdef __i386__
 	int *mctx = (int *)uctx[7];
 
 	mctx[13] += 3;
+#elif defined(__aarch64__)
+	long *mctx = (long *)uctx[6];
+
+	mctx[34] += 4;
 #else
 	long *mctx = (long *)uctx[6];
 
@@ -576,8 +611,20 @@ static void delay(void)
 
 static void store(long addr)
 {
+#ifdef __aarch64__
+	asm volatile("strb %w1, [%0]" : : "r" (addr), "r" (1) : "memory");
+#else
 	asm volatile("movb $1, (%0)" : : "a" (addr) : "memory");
+#endif
 }
+
+#ifdef __aarch64__
+#define SET_VECTOR(value)	asm volatile("fmov s3, %w0" : : "r" (value))
+#define GET_VECTOR(value)	asm volatile("fmov %w0, s3" : "=r" (value))
+#else
+#define SET_VECTOR(value)	asm volatile("movd %0, %%xmm3" : : "r" (value))
+#define GET_VECTOR(value)	asm volatile("movd %%xmm3, %0" : "=r" (value))
+#endif
 
 static void test_handlers(void)
 {
@@ -596,9 +643,9 @@ static void test_handlers(void)
 	check("handler mask", oact.mask, 1 << 14);
 	check("handler flags", oact.flags, 0x42);
 	sig_count = 0;
-	asm volatile("movd %0, %%xmm3" : : "r" (0x1234567));
+	SET_VECTOR(0x1234567);
 	r = SYS(37, (long)self, 30L);
-	asm volatile("movd %%xmm3, %0" : "=r" (xmm));
+	GET_VECTOR(xmm);
 	check("kill, with a handler", r | trap_cf, 0);
 	check("handler called", sig_count, 1);
 	check("handler signal", sig_number, 30);
@@ -616,13 +663,13 @@ static void test_handlers(void)
 	check("traditional style", sig_style, 1);
 
 	/* Faults, where the handler changes the context */
-	page = SYS(197, 0L, 4096L, 1L, 0x1002L, -1L, Q(0));
+	page = SYS(197, 0L, (long)PAGE, 1L, 0x1002L, -1L, Q(0));
 	set_handler(10, fault_handler, 0, 0x40);
 	set_handler(11, fault_handler, 0, 0x40);
 	store(page + 5);
 	check("read-only page: SIGBUS", sig_number, 10);
 	check("fault address", sig_info.addr, (unsigned long)page + 5);
-	OK("munmap", 0, 73, page, 4096L);
+	OK("munmap", 0, 73, page, (long)PAGE);
 	store(page + 6);
 	check("unmapped page: SIGSEGV", sig_number, 11);
 	check("fault code", sig_info.code, 1);
@@ -768,10 +815,10 @@ static void test_sysctl(void)
 	/* 64 bits by name, 32 by number, and what fits when asked by name */
 	size = 8;
 	check("hw.pagesize", sysctl_name("hw.pagesize", &mem, &size), 0);
-	check("pagesize", mem, 4096);
+	check("pagesize", mem, PAGE);
 	size = 4;
 	check("hw.pagesize int", sysctl_name("hw.pagesize", &value, &size), 0);
-	check("pagesize int", value, 4096);
+	check("pagesize int", value, PAGE);
 
 	/* The end of the stack, for pthread_init() */
 	mib[1] = sizeof(long) == 4 ? 35 : 59;
@@ -908,7 +955,7 @@ static void test_directories(void)
 	check("mntonname", same((char *)st + 119, "/tmp"), 1);
 #endif
 	OK("fstatfs64", 0, 346, fd, P(st));
-	check("bsize64", *(u32 *)st, 4096);
+	check("bsize64", *(u32 *)st, PAGE);
 	check("fstypename64", same((char *)st + 72, "tmpfs"), 1);
 	check("mntonname64", same((char *)st + 88, "/tmp"), 1);
 	OK("close", 0, 6, fd);
@@ -948,7 +995,7 @@ static void test_limits(void)
 #else
 	struct { s64 sec; int usec, pad; } tv = { 0, 2000, -1 };
 #endif
-	static u32 page[1024] __attribute__((aligned(4096)));
+	static u32 page[PAGE / 4] __attribute__((aligned(PAGE)));
 	long pid = SYS(20), r;
 
 	/* RLIMIT_NOFILE is 8 */
@@ -974,11 +1021,11 @@ static void test_limits(void)
 
 	/* MADV_DONTNEED keeps the contents */
 	page[0] = 42;
-	OK("madvise DONTNEED", 0, 75, P(page), 4096L, 4L);
+	OK("madvise DONTNEED", 0, 75, P(page), (long)PAGE, 4L);
 	check("contents", page[0], 42);
-	OK("madvise FREE", 0, 75, P(page), 4096L, 5L);
-	OK("madvise REUSE", 0, 75, P(page), 4096L, 8L);
-	FAIL("madvise EINVAL", 22, 75, P(page), 4096L, 6L);
+	OK("madvise FREE", 0, 75, P(page), (long)PAGE, 5L);
+	OK("madvise REUSE", 0, 75, P(page), (long)PAGE, 8L);
+	FAIL("madvise EINVAL", 22, 75, P(page), (long)PAGE, 6L);
 
 	OK("thread_selfid", pid, 372);
 	r = SYS(81);
@@ -992,6 +1039,40 @@ static void test_limits(void)
 	FAIL("pthread_canceled", 22, 333, 0L);
 }
 
+#ifdef __aarch64__
+#define COMMPAGE(offset)	(0xfffffc000UL + (offset))
+
+/* Only data: what the libraries of macOS 11 read */
+static void test_commpage(void)
+{
+	u64 caps = *(u64 *)COMMPAGE(0x10);
+	u64 before, after;
+
+	check("signature", same((char *)COMMPAGE(0), "commpage 64-bit"), 1);
+	check("version", *(u16 *)COMMPAGE(0x1e), 3);
+	check("NEON, TLS", caps & 0x580, 0x580);
+	check("low capabilities", *(u32 *)COMMPAGE(0x20), (u32)caps);
+	check("processors", caps >> 16 & 0xff, 1);
+	check("active processors", *(u8 *)COMMPAGE(0x34), 1);
+	check("page shift", *(u8 *)COMMPAGE(0x25), 14);
+	check("page shift of the kernel", *(u8 *)COMMPAGE(0x37), 14);
+	check("memory", *(u64 *)COMMPAGE(0x38) >> 20 > 200, 1);
+	check("line", *(u16 *)COMMPAGE(0x26) >= 32, 1);
+	/* The time has to be asked for */
+	check("no counter", *(u16 *)COMMPAGE(0x90), 0);
+	check("no time of day", *(u64 *)COMMPAGE(0x120), 0);
+	check("no approximate time", *(u8 *)COMMPAGE(0xc8), 0);
+
+	before = trap(-3L);
+	after = trap(-4L);
+	check("continuous time", after - before - *(u64 *)COMMPAGE(0x98) < 1000000000, 1);
+	check("absolute time", trap(-3L) - before < 1000000000, 1);
+}
+
+static void test_commpage_time(void)
+{
+}
+#else
 #ifdef __i386__
 #define COMMPAGE(offset)	(0xffff0000UL + (offset))
 #define COMMPAGE_SIGNATURE	"commpage 32-bit"
@@ -1181,6 +1262,8 @@ static void test_commpage(void)
 		check("memset pattern", bad, 0);
 	}
 }
+
+#endif /* !__aarch64__ */
 
 /*
  * kqueue() and kevent()
@@ -1413,8 +1496,16 @@ void thread_entry(void);
 void workq_entry(void);
 
 #define PTHREAD_SIZE	0x1000L
-#define GUARD		0x1000L
+#define GUARD		((long)PAGE)
 #define WORKQ_STACK	0x80000L
+/* What the kernel leaves above the stack pointer of a new thread */
+#ifdef __i386__
+#define SP_ROOM		16
+#elif defined(__aarch64__)
+#define SP_ROOM		0
+#else
+#define SP_ROOM		128
+#endif
 
 static volatile struct {
 	long self, port, func, arg, stack, flags, sp;
@@ -1466,7 +1557,12 @@ struct cond {
 #define SEQ(x)		((x) & ~0xffU)
 #define FIRST_FIT	0x80
 #define CAS(p, old, new) __sync_bool_compare_and_swap(p, old, new)
+#ifdef __aarch64__
+/* The common page has no system call for this */
+#define YIELD()		tsleep(1)
+#else
 #define YIELD()		thread_trap(0x7fff0001)
+#endif
 /* Two 32-bit values in a 64-bit argument */
 #define QQ(low, high)	Q((low) | (u64)(high) << 32)
 
@@ -1957,7 +2053,7 @@ static void test_threads(void)
 	check("thread arg", seen.arg, 5);
 	check("thread stack", seen.stack, 0x10000);
 	check("thread flags", seen.flags, 0x04000000);
-	check("thread sp", seen.sp, self - (sizeof(long) == 4 ? 16 : 128));
+	check("thread sp", seen.sp, self - SP_ROOM);
 	check("thread port", seen.port && seen.port != (int)trap(MACH(27), 0L), 1);
 	check("thread ends", wait_for(&thread_count, 1), 1);
 	/* A thread of the pool may still be ending too */
@@ -1965,7 +2061,7 @@ static void test_threads(void)
 		msleep(2);
 	check("exit port", port, seen.port);
 	check("exit semaphore", trap(MACH(1004), 0L), 77);
-	FAIL("stack freed", 12, 78, self - 0x1000, 0x1000L, P(vec));
+	FAIL("stack freed", 12, 78, self - PAGE, (long)PAGE, P(vec));
 
 	self = P(own_stack + 4096);
 	OK("create with a stack", self, 360, 2L, 3L, self, self, 0x01000000L);
@@ -2153,7 +2249,11 @@ void workq_c(long self, long port, long stack, long item, long reuse, long zero,
 		/* Each needs the others, without giving up the processor */
 		__atomic_add_fetch(&paired, 1, __ATOMIC_SEQ_CST);
 		while (paired < 3)
+#ifdef __aarch64__
+			asm volatile("yield");
+#else
 			asm volatile("pause");
+#endif
 		break;
 	}
 	if (item != ITEM_EXIT)
@@ -2178,7 +2278,7 @@ static void test_workq(void)
 	check("item runs", wait_for(&shown, 1), 1);
 	check("item", wseen.item, ITEM_SHOW);
 	check("item stack", wseen.self - wseen.stack, WORKQ_STACK);
-	check("item sp", wseen.sp, wseen.self - (sizeof(long) == 4 ? 16 : 128));
+	check("item sp", wseen.sp, wseen.self - SP_ROOM);
 	check("item port", wseen.port != 0, 1);
 	msleep(5);
 	OK("add", 0, 368, 1L, CARG(ITEM_SHOW), 0L, 0L);
@@ -3140,20 +3240,20 @@ static void test_shm(void)
 	check("shm_open", trap_cf, 0);
 	check("closed by exec", SYS(92, a, 1L, 0L), 1);
 	FAIL("shm_open, exists", 17, 266, P("com.apple/shared"), 0xa02L, 0600L);
-	OK("ftruncate", 0, 201, a, Q(4096));
+	OK("ftruncate", 0, 201, a, Q(PAGE));
 	b = SYS(266, P("com.apple/shared"), 2L, 0L);
 	check("shm_open, again", trap_cf, 0);
 	{
-		char *one = (char *)SYS(197, 0L, 4096L, 3L, 1L, a, Q(0));
+		char *one = (char *)SYS(197, 0L, (long)PAGE, 3L, 1L, a, Q(0));
 		char *two;
 
 		check("mmap", trap_cf, 0);
-		two = (char *)SYS(197, 0L, 4096L, 3L, 1L, b, Q(0));
+		two = (char *)SYS(197, 0L, (long)PAGE, 3L, 1L, b, Q(0));
 		check("mmap, again", trap_cf, 0);
 		one[5] = 'z';
 		check("shared", two[5], 'z');
-		SYS(73, P(one), 4096L);
-		SYS(73, P(two), 4096L);
+		SYS(73, P(one), (long)PAGE);
+		SYS(73, P(two), (long)PAGE);
 	}
 	FAIL("shm_open, another name", 2, 266, P("/com.apple/shared"), 2L, 0L);
 	FAIL("shm_open, long name", 63, 266, P("1234567890123456789012345678901"), 0x202L, 0600L);
@@ -3286,9 +3386,9 @@ static void test_attributes(void)
 	      .common = 0x9, .volume = 0x2302c }, 0), 0);
 	check("name", same(attr_string(1), "tmp"), 1);
 	check("type", attrs[3], 0);
-	check("blocks", attrs[4] % 4096 == 0 && (attrs[4] || attrs[5]), 1);
-	check("free", attrs[6] % 4096, 0);
-	check("block size", attrs[8], 4096);
+	check("blocks", attrs[4] % PAGE == 0 && (attrs[4] || attrs[5]), 1);
+	check("free", attrs[6] % PAGE, 0);
+	check("block size", attrs[8], PAGE);
 	check("mount point", same(attr_string(10), "/tmp"), 1);
 	check("name", same(attr_string(12), "tmp"), 1);
 	check("formats", attrs[14], 0x306);
@@ -3999,6 +4099,11 @@ static long linux_call(long nr, long a, long b, long c)
 #ifdef __i386__
 	asm volatile("int $0x80" : "=a" (ret)
 		     : "a" (nr), "b" (a), "c" (b), "d" (c) : "memory");
+#elif defined(__aarch64__)
+	register long x0 asm("x0") = a, x1 asm("x1") = b, x2 asm("x2") = c, x8 asm("x8") = nr;
+
+	asm volatile("svc #0" : "+r" (x0) : "r" (x1), "r" (x2), "r" (x8) : "memory");
+	ret = x0;
 #else
 	asm volatile("syscall" : "=a" (ret)
 		     : "a" (nr), "D" (a), "S" (b), "d" (c)
@@ -4016,6 +4121,11 @@ void start_c(void)
 
 	if (linux_call(4, fd, P("1"), 1) != 1)
 		linux_call(1, 2, 0, 0);
+#elif defined(__aarch64__)
+	long fd = linux_call(56, -100, P("/proc/darwin_test"), 1);
+
+	if (linux_call(64, fd, P("1"), 1) != 1)
+		linux_call(93, 2, 0, 0);
 #else
 	long fd = linux_call(2, P("/proc/darwin_test"), 1, 0);
 
@@ -4026,6 +4136,8 @@ void start_c(void)
 #ifdef __i386__
 	run("i386 int 0x80", trap_int80);
 	run("i386 sysenter", trap_sysenter);
+#elif defined(__aarch64__)
+	run("arm64 svc", trap_svc);
 #else
 	run("x86_64 syscall", trap_syscall);
 #endif

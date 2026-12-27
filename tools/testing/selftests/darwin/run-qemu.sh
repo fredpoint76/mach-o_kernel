@@ -36,7 +36,7 @@ cc="${CROSS_COMPILE}gcc"
 
 cflags="-O1 -Wall -ffreestanding -fno-stack-protector -fno-pic -no-pie -nostdlib -static"
 if [ "$ARCH" = arm64 ]; then
-	$cc $cflags -mgeneral-regs-only -o "$tmp/root/abi64" "$src/darwin_abi.c" "$src/trap.S"
+	$cc $cflags -mno-outline-atomics -o "$tmp/root/abi64" "$src/darwin_abi.c" "$src/trap.S"
 	$cc -c -o "$tmp/hello.o" "$src/hello_arm64.S"
 	${CROSS_COMPILE}objcopy -O binary -j .text "$tmp/hello.o" "$tmp/root/hello"
 	chmod +x "$tmp/root/hello"
