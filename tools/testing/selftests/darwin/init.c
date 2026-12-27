@@ -109,6 +109,9 @@ int main(int argc, char **argv)
 	/* Only the second one is visible */
 	mount("tmpfs", "/tmp", "tmpfs", 0, NULL);
 	mount("tmpfs", "/tmp", "tmpfs", 0, NULL);
+	/* The page cache of this one works as for a file system on a disk */
+	mkdir("/ram", 0755);
+	mount("ramfs", "/ram", "ramfs", 0, NULL);
 	mkdir("/dir", 0755);
 	mkdir("/dir/sub", 0755);
 	mount("proc", "/proc", "proc", 0, NULL);
