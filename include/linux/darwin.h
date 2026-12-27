@@ -138,6 +138,12 @@ void darwin_thread_wait_stop(struct pid *thread);
 int darwin_thread_state(struct pid *thread, u32 flavor, u32 *state, u32 *count);
 
 /*
+ * For a thread of the current process: the address of its data, which it gave to
+ * the kernel, and where it has the address of its current dispatch queue.
+ */
+void darwin_thread_handles(struct task_struct *task, u64 *data, u64 *queue);
+
+/*
  * Whether the current process may take control of @task, as with ptrace(). To be
  * called with the exec_update_lock of @task, as exec can change the answer.
  */

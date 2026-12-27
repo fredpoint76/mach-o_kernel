@@ -37,6 +37,7 @@ struct mach_port *mach_host_port;
 struct mach_port *mach_clock_ports[2];
 struct mach_port *mach_io_master_port;
 struct mach_port *mach_io_power_port;
+struct mach_port *mach_io_root_port;
 
 void mach_lock(void)
 {
@@ -1291,7 +1292,9 @@ int __init mach_port_init(void)
 	mach_host_port = mach_port_alloc(MACH_PORT_HOST);
 	mach_io_master_port = mach_port_alloc(MACH_PORT_IO_MASTER);
 	mach_io_power_port = mach_port_alloc(MACH_PORT_IO_POWER);
-	if (!mach_host_port || !mach_io_master_port || !mach_io_power_port) {
+	mach_io_root_port = mach_port_alloc(MACH_PORT_IO_ROOT);
+	if (!mach_host_port || !mach_io_master_port || !mach_io_power_port ||
+	    !mach_io_root_port) {
 		mach_port_exit();
 		return -ENOMEM;
 	}
@@ -1326,6 +1329,8 @@ void mach_port_exit(void)
 	for (i = 0; i < ARRAY_SIZE(mach_clock_ports); i++)
 		if (mach_clock_ports[i])
 			mach_port_put(mach_clock_ports[i]);
+	if (mach_io_root_port)
+		mach_port_put(mach_io_root_port);
 	if (mach_io_power_port)
 		mach_port_put(mach_io_power_port);
 	if (mach_io_master_port)

@@ -6,6 +6,8 @@
  * or private, so these are not enforced.
  */
 #include <linux/darwin.h>
+#include <linux/file.h>
+#include <linux/fs.h>
 #include <linux/mm.h>
 #include <linux/mman.h>
 #include <linux/overflow.h>
@@ -186,6 +188,77 @@ int mach_vm_copy(u64 from, u64 size, u64 to)
 	}
 	kvfree(buf);
 	return ret;
+}
+
+int mach_vm_read(u64 address, u64 size, void **copy)
+{
+	void *data;
+	u64 end;
+
+	*copy = NULL;
+	if (!size)
+		return KERN_SUCCESS;
+	if (size > U32_MAX || check_add_overflow(address, size, &end))
+		return KERN_INVALID_ARGUMENT;
+	if (size > MACH_MSG_OOL_MAX)
+		return KERN_RESOURCE_SHORTAGE;
+	data = kvmalloc(size, GFP_KERNEL_ACCOUNT);
+	if (!data)
+		return KERN_RESOURCE_SHORTAGE;
+	if (copy_from_user(data, (void __user *)(unsigned long)address, size)) {
+		kvfree(data);
+		return KERN_INVALID_ADDRESS;
+	}
+	*copy = data;
+	return KERN_SUCCESS;
+}
+
+/*
+ * Write changes to files, if the caller waits for it. Otherwise there is nothing
+ * to do: they will be written, and who reads the files sees them already.
+ */
+int mach_vm_msync(u64 address, u64 size, u32 flags)
+{
+	struct mm_struct *mm = current->mm;
+	unsigned long start, len, end, stop;
+	struct vm_area_struct *vma;
+	bool write, hole = false;
+	struct file *file;
+	loff_t offset;
+	int err = 0;
+
+	write = flags & VM_SYNC_SYNCHRONOUS &&
+		!(flags & (VM_SYNC_KILLPAGES | VM_SYNC_DEACTIVATE));
+	if (flags & VM_SYNC_ASYNCHRONOUS && flags & VM_SYNC_SYNCHRONOUS)
+		return KERN_INVALID_ARGUMENT;
+	if (!mach_page_range(address, size, &start, &len))
+		return KERN_INVALID_ARGUMENT;
+
+	for (end = start + len; start < end; start = stop) {
+		if (mmap_read_lock_killable(mm))
+			return KERN_ABORTED;
+		vma = find_vma(mm, start);
+		if (!vma || vma->vm_start > start)
+			hole = true;
+		if (!vma || vma->vm_start >= end) {
+			mmap_read_unlock(mm);
+			break;
+		}
+		start = max(start, vma->vm_start);
+		stop = min(end, vma->vm_end);
+		file = NULL;
+		if (write && vma->vm_flags & VM_SHARED && vma->vm_file)
+			file = get_file(vma->vm_file);
+		offset = ((loff_t)vma->vm_pgoff << PAGE_SHIFT) + start - vma->vm_start;
+		mmap_read_unlock(mm);
+		if (file) {
+			err = vfs_fsync_range(file, offset, offset + (stop - start) - 1, 1) ?: err;
+			fput(file);
+		}
+	}
+	if (hole && flags & VM_SYNC_CONTIGUOUS)
+		return KERN_INVALID_ADDRESS;
+	return err ? KERN_FAILURE : KERN_SUCCESS;
 }
 
 /*
