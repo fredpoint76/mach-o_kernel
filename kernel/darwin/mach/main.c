@@ -49,6 +49,29 @@ enum {
 };
 
 static const u8 trap_nr_args[] = {
+	[TRAP_VM_ALLOCATE]			= 4,
+	[TRAP_VM_PURGABLE_CONTROL]		= 4,
+	[TRAP_VM_DEALLOCATE]			= 3,
+	[TRAP_VM_PROTECT]			= 5,
+	[TRAP_VM_MAP]				= 6,
+	[TRAP_PORT_ALLOCATE]			= 3,
+	[TRAP_PORT_DEALLOCATE]			= 2,
+	[TRAP_PORT_MOD_REFS]			= 4,
+	[TRAP_PORT_MOVE_MEMBER]			= 3,
+	[TRAP_PORT_INSERT_RIGHT]		= 4,
+	[TRAP_PORT_INSERT_MEMBER]		= 3,
+	[TRAP_PORT_EXTRACT_MEMBER]		= 3,
+	[TRAP_PORT_CONSTRUCT]			= 4,
+	[TRAP_PORT_DESTRUCT]			= 4,
+	[TRAP_PORT_GET_ATTRIBUTES]		= 5,
+	[TRAP_PORT_GUARD]			= 4,
+	[TRAP_PORT_UNGUARD]			= 3,
+	[TRAP_GENERATE_ACTIVITY_ID]		= 3,
+	[TRAP_HOST_CREATE_VOUCHER]		= 4,
+	[TRAP_VOUCHER_EXTRACT_RECIPE]		= 4,
+	[TRAP_PORT_TYPE]			= 3,
+	[TRAP_PORT_REQUEST_NOTIFICATION]	= 7,
+	[TRAP_MK_TIMER_ARM_LEEWAY]		= 4,
 	[TRAP_MACH_MSG]				= 7,
 	[TRAP_MACH_MSG_OVERWRITE]		= 8,
 	[TRAP_SEMAPHORE_SIGNAL]			= 1,
@@ -69,19 +92,6 @@ static const u8 trap_nr_args[] = {
 	[TRAP_MK_TIMER_CANCEL]			= 2,
 };
 
-/* A name for one more right on a port that the kernel hands out */
-static u32 give_send(struct mach_space *space, struct mach_port *port)
-{
-	struct mach_right right = mach_make_send(port);
-	u32 name;
-
-	if (mach_right_insert(space, &right, &name)) {
-		mach_right_drop(&right);
-		return MACH_PORT_NULL;
-	}
-	return name;
-}
-
 static u32 self_trap(struct mach_space *space, unsigned int nr)
 {
 	struct mach_port *port;
@@ -97,11 +107,10 @@ static u32 self_trap(struct mach_space *space, unsigned int nr)
 		port = mach_host_port;
 		break;
 	}
-	return port ? give_send(space, port) : MACH_PORT_NULL;
+	return port ? mach_give_send(space, port) : MACH_PORT_NULL;
 }
 
-/* The space of the task that @name is for, or NULL */
-static struct mach_space *task_space(struct mach_space *space, u32 name)
+struct mach_space *mach_task_space(struct mach_space *space, u32 name)
 {
 	struct mach_entry *entry = mach_entry_find(space, name);
 
@@ -152,7 +161,7 @@ static u32 give_task_port(struct mach_space *space, struct task_struct *task, bo
 		port = target->task;
 	}
 	if (port)
-		name = give_send(space, port);
+		name = mach_give_send(space, port);
 	mach_unlock();
 	return name;
 }
@@ -212,7 +221,7 @@ static int task_for_pid(struct mach_space *space, u32 self, pid_t nr, u32 __user
 	bool valid;
 
 	mach_lock();
-	valid = task_space(space, self);
+	valid = mach_task_space(space, self);
 	mach_unlock();
 	if (valid && nr > 0) {
 		pid = find_get_pid(nr);
@@ -234,7 +243,7 @@ static int pid_for_task(struct mach_space *space, u32 name, s32 __user *to)
 	s32 pid = 0;
 
 	mach_lock();
-	target = task_space(space, name);
+	target = mach_task_space(space, name);
 	/* The process has not been reaped, as it still has its space */
 	if (target)
 		pid = pid_vnr(target->key->pids[PIDTYPE_TGID]);
@@ -281,6 +290,28 @@ static int thread_switch(u32 option, u32 ms)
 		return KERN_SUCCESS;
 	}
 	return KERN_INVALID_ARGUMENT;
+}
+
+/*
+ * What is not there. If the trap is newer than Mac OS X 10.7, the libraries may
+ * have a request to send instead: this is how they know.
+ */
+static u32 no_trap(unsigned int nr)
+{
+	pr_info_ratelimited("%s[%d]: trap %u is not implemented\n",
+			    current->comm, task_pid_nr(current), nr);
+	if (!mach_is_64bit())
+		return KERN_INVALID_ARGUMENT;
+	switch (nr) {
+	case 35:		/* semaphore_signal_thread */
+	case 48 ... 49:		/* macx_swapon... */
+	case 51 ... 53:
+	case 58:		/* pfz_exit */
+	case 62:		/* clock_sleep */
+	case 100:		/* iokit_user_client */
+		return KERN_INVALID_ARGUMENT;
+	}
+	return MACH_SEND_INVALID_DEST;
 }
 
 static long mach_trap(unsigned int nr, struct pt_regs *regs)
@@ -359,11 +390,21 @@ static long mach_trap(unsigned int nr, struct pt_regs *regs)
 		return mach_timer_arm(space, args[0], time_arg(&args[1]));
 	case TRAP_MK_TIMER_CANCEL:
 		return mach_timer_cancel(space, args[0], (void __user *)args[1]);
+	case TRAP_VM_ALLOCATE ... TRAP_VM_DEALLOCATE:
+	case TRAP_VM_PROTECT ... TRAP_PORT_ALLOCATE:
+	case TRAP_PORT_DEALLOCATE ... TRAP_PORT_DESTRUCT:
+	case TRAP_PORT_GET_ATTRIBUTES ... TRAP_GENERATE_ACTIVITY_ID:
+	case TRAP_THREAD_GET_SPECIAL_REPLY_PORT:
+	case TRAP_HOST_CREATE_VOUCHER:
+	case TRAP_VOUCHER_EXTRACT_RECIPE:
+	case TRAP_PORT_TYPE ... TRAP_PORT_REQUEST_NOTIFICATION:
+	case TRAP_MK_TIMER_ARM_LEEWAY:
+		/* The 32-bit programs that are supported are older than these */
+		if (mach_is_64bit())
+			return mach_fast_trap(space, nr, args);
+		break;
 	}
-
-	pr_info_ratelimited("%s[%d]: trap %u is not implemented\n",
-			    current->comm, task_pid_nr(current), nr);
-	return KERN_INVALID_ARGUMENT;
+	return no_trap(nr);
 }
 
 /* Of its rights, a new process only gets those kept in the task */
@@ -564,7 +605,7 @@ static int mach_file_port(struct file *file, u32 *name)
 		port = mach_port_alloc(MACH_PORT_FILE);
 	if (port) {
 		port->file = get_file(file);
-		*name = give_send(space, port);
+		*name = mach_give_send(space, port);
 		ret = *name ? 0 : -EINVAL;
 		mach_port_put(port);
 	}

@@ -17,6 +17,7 @@
 #define KERN_INVALID_ARGUMENT		4
 #define KERN_FAILURE			5
 #define KERN_RESOURCE_SHORTAGE		6
+#define KERN_MEMORY_ERROR		10
 #define KERN_ALREADY_IN_SET		11
 #define KERN_NOT_IN_SET			12
 #define KERN_NAME_EXISTS		13
@@ -32,9 +33,11 @@
 #define KERN_TERMINATED			37
 #define KERN_NOT_SUPPORTED		46
 #define KERN_OPERATION_TIMED_OUT	49
+#define KERN_DENIED			53
 
 #define MIG_BAD_ID			(-303)
 #define MIG_BAD_ARGUMENTS		(-304)
+#define MIG_ARRAY_TOO_LARGE		(-307)
 #define IO_RETURN_BAD_ARGUMENT		((int)0xe00002c2)
 #define IO_RETURN_UNSUPPORTED		((int)0xe00002c7)
 #define IO_RETURN_NOT_FOUND		((int)0xe00002f0)
@@ -47,6 +50,7 @@
 #define MACH_SEND_INVALID_DATA		0x10000002
 #define MACH_SEND_INVALID_DEST		0x10000003
 #define MACH_SEND_TIMED_OUT		0x10000004
+#define MACH_SEND_INVALID_VOUCHER	0x10000005
 #define MACH_SEND_INTERRUPTED		0x10000007
 #define MACH_SEND_MSG_TOO_SMALL		0x10000008
 #define MACH_SEND_INVALID_REPLY		0x10000009
@@ -69,9 +73,12 @@
 #define MACH_SEND_MSG			0x00000001
 #define MACH_RCV_MSG			0x00000002
 #define MACH_RCV_LARGE			0x00000004
+#define MACH_RCV_LARGE_IDENTITY		0x00000008
 #define MACH_SEND_TIMEOUT		0x00000010
 #define MACH_SEND_NOTIFY		0x00000080
 #define MACH_RCV_TIMEOUT		0x00000100
+#define MACH_RCV_VOUCHER		0x00000800
+#define MACH_RCV_GUARDED_DESC		0x00001000
 #define MACH_RCV_TRAILER_ELEMENTS(opt)	(((opt) >> 24) & 0xf)
 
 #define MACH_PORT_NULL			0
@@ -103,6 +110,43 @@
 #define MACH_PORT_RECEIVE_STATUS		2
 #define MACH_PORT_RECEIVE_STATUS_COUNT	10
 #define MACH_PORT_LIMITS_INFO		1
+/* The longest of them, in words */
+#define MACH_PORT_INFO_MAX		17U
+
+/* Flags of the status */
+#define MACH_PORT_STATUS_FLAG_GUARDED	0x02
+#define MACH_PORT_STATUS_FLAG_STRICT_GUARD 0x04
+#define MACH_PORT_STATUS_FLAG_GUARD_IMMOVABLE_RECEIVE 0x40
+
+/* A new port. The other flags are about priorities. */
+struct mach_port_options {
+	u32	flags;
+	u32	limit;		/* Of its queue */
+	u64	reserved[2];
+};
+
+#define MPO_CONTEXT_AS_GUARD		0x01
+#define MPO_QLIMIT			0x02
+#define MPO_INSERT_SEND_RIGHT		0x10
+#define MPO_STRICT			0x20
+#define MPO_IMMOVABLE_RECEIVE		0x80
+#define MPO_TG_BLOCK_TRACKING		0x200
+
+/* Flags of a guard */
+#define MPG_STRICT			0x01
+#define MPG_IMMOVABLE_RECEIVE		0x02
+
+/* Part of a voucher to create. What follows it has @size bytes. */
+struct mach_voucher_recipe {
+	u32	key;
+	u32	command;
+	u32	previous;	/* A voucher that it is taken from */
+	u32	size;
+};
+
+#define MACH_VOUCHER_RECIPES_MAX	5120
+
+#define MACH_ACTIVITY_ID_MAX		16
 
 /* mach_msg_type_name_t. A right that has been taken is one of the MOVE ones. */
 #define MACH_MSG_TYPE_MOVE_RECEIVE	16
@@ -117,20 +161,23 @@ struct mach_msg_header {
 	u32	size;
 	u32	remote_port;
 	u32	local_port;
-	u32	reserved;
+	u32	voucher;	/* A reserved field before OS X 10.10 */
 	u32	id;
 };
 
 #define MACH_MSGH_BITS_COMPLEX		0x80000000U
-#define MACH_MSGH_BITS_USER		0x8000ffffU
+#define MACH_MSGH_BITS_VOUCHER_MASK	0x001f0000U
+#define MACH_MSGH_BITS_USER		0x801fffffU
 #define MACH_MSGH_BITS(remote, local)	((remote) | (local) << 8)
 #define MACH_MSGH_BITS_REMOTE(bits)	((bits) & 0xff)
 #define MACH_MSGH_BITS_LOCAL(bits)	(((bits) >> 8) & 0xff)
+#define MACH_MSGH_BITS_VOUCHER(bits)	(((bits) >> 16) & 0x1f)
 
 #define MACH_MSG_PORT_DESCRIPTOR	0
 #define MACH_MSG_OOL_DESCRIPTOR		1
 #define MACH_MSG_OOL_PORTS_DESCRIPTOR	2
 #define MACH_MSG_OOL_VOLATILE_DESCRIPTOR 3
+#define MACH_MSG_GUARDED_PORT_DESCRIPTOR 4
 
 /*
  * In a complex message: a count after the header, then the descriptors. The type
@@ -148,6 +195,13 @@ struct mach_msg_descriptor64 {
 	u32	flags;
 	u32	size;
 };
+
+/*
+ * A receive right with a guard looks like memory in these: the address is the
+ * guard and the size is the name. These flags take the place of the first two.
+ */
+#define MACH_MSG_GUARD_FLAGS_IMMOVABLE_RECEIVE	1	/* It gets a guard again */
+#define MACH_MSG_GUARD_FLAGS_UNGUARDED_ON_SEND	2	/* It has none before */
 
 /* How memory is to be copied. The kernel does as it likes. */
 #define MACH_MSG_VIRTUAL_COPY		1

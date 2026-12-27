@@ -38,6 +38,7 @@ struct mach_port *mach_clock_ports[2];
 struct mach_port *mach_io_master_port;
 struct mach_port *mach_io_power_port;
 struct mach_port *mach_io_root_port;
+struct mach_port *mach_voucher_port;
 
 void mach_lock(void)
 {
@@ -63,6 +64,7 @@ static void free_dropped(void)
 		list_del(&msg->node);
 		mach_right_drop(&msg->dest);
 		mach_right_drop(&msg->reply);
+		mach_right_drop(&msg->voucher);
 		for (i = 0; i < msg->nr_descriptors; i++)
 			mach_descriptor_drop(&msg->descriptors[i]);
 		mach_message_free(msg);
@@ -147,6 +149,16 @@ static void member_remove(struct mach_member *member)
 	list_del(&member->in_port);
 	list_del(&member->in_set);
 	kfree(member);
+}
+
+/* Whoever gets the receive right next makes its own */
+static void clear_guard(struct mach_port *port)
+{
+	if (port->guarded)
+		port->context = 0;
+	port->guarded = false;
+	port->strict = false;
+	port->immovable = false;
 }
 
 static void leave_sets(struct mach_port *port)
@@ -265,6 +277,7 @@ static bool send_back(struct mach_port *port)
 		return false;
 
 	port->space = NULL;
+	clear_guard(port);
 	leave_sets(port);
 	wake_up_all(&port->receivers);
 
@@ -525,6 +538,7 @@ bool mach_right_can_take(const struct mach_entry *entry, unsigned int dispositio
 {
 	switch (disposition) {
 	case MACH_MSG_TYPE_MOVE_RECEIVE:
+		return entry->type & MACH_PORT_TYPE_RECEIVE && !entry->port->immovable;
 	case MACH_MSG_TYPE_MAKE_SEND:
 	case MACH_MSG_TYPE_MAKE_SEND_ONCE:
 		return entry->type & MACH_PORT_TYPE_RECEIVE;
@@ -563,6 +577,7 @@ struct mach_right mach_right_take(struct mach_space *space, struct mach_entry *e
 		right.port->space = NULL;
 		right.port->make_send_count = 0;
 		right.port->seqno = 0;
+		clear_guard(right.port);
 		leave_sets(right.port);
 		wake_up_all(&right.port->receivers);
 		if (entry->type & MACH_PORT_TYPE_SEND)
@@ -671,6 +686,31 @@ int mach_right_insert(struct mach_space *space, struct mach_right *right, u32 *n
 	return right_insert(space, right, MACH_PORT_NULL, name);
 }
 
+u32 mach_give_send(struct mach_space *space, struct mach_port *port)
+{
+	struct mach_right right = mach_make_send(port);
+	u32 name;
+
+	if (mach_right_insert(space, &right, &name)) {
+		mach_right_drop(&right);
+		return MACH_PORT_NULL;
+	}
+	return name;
+}
+
+int mach_right_copy_in(struct mach_space *space, u32 name, unsigned int disposition,
+		       struct mach_right *right)
+{
+	struct mach_entry *entry = mach_entry_find(space, name);
+
+	if (!entry)
+		return KERN_INVALID_NAME;
+	if (!mach_right_can_take(entry, disposition))
+		return KERN_INVALID_RIGHT;
+	*right = mach_right_take(space, entry, disposition);
+	return KERN_SUCCESS;
+}
+
 int mach_right_insert_at(struct mach_space *space, struct mach_right *right, u32 name)
 {
 	if (name == MACH_PORT_NULL || name == MACH_PORT_DEAD)
@@ -749,6 +789,8 @@ int mach_port_destroy(struct mach_space *space, u32 name)
 	entry = mach_entry_find(space, name);
 	if (!entry)
 		return KERN_INVALID_NAME;
+	if (entry->type & MACH_PORT_TYPE_RECEIVE && entry->port->guarded && entry->port->context)
+		return KERN_INVALID_RIGHT;
 	entry_destroy(space, entry);
 	return KERN_SUCCESS;
 }
@@ -848,6 +890,8 @@ int mach_port_mod_refs(struct mach_space *space, u32 name, u32 right, s32 delta)
 			entry_destroy(space, entry);
 			return KERN_SUCCESS;
 		}
+		if (entry->port->guarded)
+			return KERN_INVALID_RIGHT;
 		/* If there are send rights, the name becomes a dead one */
 		receive = mach_right_take(space, entry, MACH_MSG_TYPE_MOVE_RECEIVE);
 		mach_right_drop(&receive);
@@ -882,6 +926,172 @@ struct mach_port *mach_port_find_receive(struct mach_space *space, u32 name, int
 		return NULL;
 	*err = KERN_SUCCESS;
 	return entry->port;
+}
+
+int mach_port_get_attributes(struct mach_space *space, u32 name, u32 flavor, u32 *info,
+			     u32 *count)
+{
+	struct mach_port *port;
+	unsigned int needed;
+	int ret;
+
+	switch (flavor) {
+	case MACH_PORT_LIMITS_INFO:
+		needed = 1;
+		break;
+	case MACH_PORT_RECEIVE_STATUS:
+		needed = MACH_PORT_RECEIVE_STATUS_COUNT;
+		break;
+	default:
+		return KERN_INVALID_ARGUMENT;
+	}
+	if (*count < needed)
+		return KERN_FAILURE;
+	port = mach_port_find_receive(space, name, &ret);
+	if (!port)
+		return ret;
+	*count = needed;
+	if (flavor == MACH_PORT_LIMITS_INFO) {
+		*info = port->limit;
+		return KERN_SUCCESS;
+	}
+	*info++ = list_count_nodes(&port->sets);
+	*info++ = port->seqno;
+	*info++ = port->make_send_count;
+	*info++ = port->limit;
+	*info++ = port->nr_messages;
+	*info++ = port->nr_send_once;
+	*info++ = port->nr_send > 0;
+	*info++ = mach_right_valid(&port->destroyed);
+	*info++ = mach_right_valid(&port->no_senders);
+	*info = (port->guarded ? MACH_PORT_STATUS_FLAG_GUARDED : 0) |
+		(port->strict ? MACH_PORT_STATUS_FLAG_STRICT_GUARD : 0) |
+		(port->immovable ? MACH_PORT_STATUS_FLAG_GUARD_IMMOVABLE_RECEIVE : 0);
+	return KERN_SUCCESS;
+}
+
+/*
+ * Guards. Someone who does not know the guard cannot destroy the receive right.
+ * XNU can also end the process for trying: here it only gets an error.
+ */
+
+void mach_port_set_guard(struct mach_port *port, u64 guard, u64 flags)
+{
+	port->context = guard;
+	port->guarded = true;
+	port->strict = flags & MPG_STRICT;
+	/* It remains so without the guard */
+	port->immovable |= !!(flags & MPG_IMMOVABLE_RECEIVE);
+}
+
+static struct mach_port *find_guarded(struct mach_space *space, u32 name, int *err)
+{
+	struct mach_port *port = mach_port_find_receive(space, name, err);
+
+	if (name == MACH_PORT_NULL || name == MACH_PORT_DEAD)
+		*err = KERN_INVALID_NAME;
+	return port;
+}
+
+int mach_port_guard(struct mach_space *space, u32 name, u64 guard, u64 flags)
+{
+	struct mach_port *port;
+	int err;
+
+	port = find_guarded(space, name, &err);
+	if (!port)
+		return err;
+	if (port->context)
+		return KERN_INVALID_ARGUMENT;
+	mach_port_set_guard(port, guard, flags);
+	return KERN_SUCCESS;
+}
+
+int mach_port_unguard(struct mach_space *space, u32 name, u64 guard)
+{
+	struct mach_port *port;
+	int err;
+
+	port = find_guarded(space, name, &err);
+	if (!port)
+		return err;
+	if (!port->guarded || port->context != guard)
+		return KERN_INVALID_ARGUMENT;
+	port->context = 0;
+	port->guarded = false;
+	port->strict = false;
+	return KERN_SUCCESS;
+}
+
+int mach_port_swap_guard(struct mach_space *space, u32 name, u64 old, u64 guard)
+{
+	struct mach_port *port;
+	int err;
+
+	port = find_guarded(space, name, &err);
+	if (!port)
+		return err;
+	if (!port->guarded || port->strict || port->context != old)
+		return KERN_INVALID_ARGUMENT;
+	port->context = guard;
+	return KERN_SUCCESS;
+}
+
+int mach_port_construct(struct mach_space *space, const struct mach_port_options *options,
+			u64 context, u32 *name)
+{
+	struct mach_entry *entry;
+	struct mach_right send;
+	struct mach_port *port;
+	int ret;
+
+	if (options->flags & MPO_TG_BLOCK_TRACKING)
+		return KERN_DENIED;
+	if (options->flags & MPO_QLIMIT && options->limit > MACH_PORT_QLIMIT_MAX)
+		return KERN_INVALID_VALUE;
+	ret = mach_port_allocate(space, MACH_PORT_RIGHT_RECEIVE, name);
+	if (ret)
+		return ret;
+	entry = mach_entry_find(space, *name);
+	port = entry->port;
+	if (options->flags & MPO_INSERT_SEND_RIGHT) {
+		/* The name is there already: this can't fail */
+		send = mach_right_take(space, entry, MACH_MSG_TYPE_MAKE_SEND);
+		mach_right_insert(space, &send, name);
+	}
+	if (options->flags & MPO_QLIMIT)
+		port->limit = options->limit;
+	port->context = context;
+	if (options->flags & MPO_CONTEXT_AS_GUARD)
+		mach_port_set_guard(port, context,
+				    (options->flags & MPO_STRICT ? MPG_STRICT : 0) |
+				    (options->flags & MPO_IMMOVABLE_RECEIVE ?
+				     MPG_IMMOVABLE_RECEIVE : 0));
+	return KERN_SUCCESS;
+}
+
+/* Give up send rights and the receive right at once. @srdelta is 0 or less. */
+int mach_port_destruct(struct mach_space *space, u32 name, s32 srdelta, u64 guard)
+{
+	struct mach_entry *entry = mach_entry_find(space, name);
+	struct mach_right receive;
+
+	if (!entry)
+		return KERN_INVALID_NAME;
+	if (!(entry->type & MACH_PORT_TYPE_RECEIVE) ||
+	    (srdelta && !(entry->type & MACH_PORT_TYPE_SEND)))
+		return KERN_INVALID_RIGHT;
+	if (srdelta > 0)
+		return KERN_INVALID_VALUE;
+	if (entry->port->guarded && entry->port->context != guard)
+		return KERN_INVALID_ARGUMENT;
+	if ((s64)entry->urefs + srdelta < 0)
+		return KERN_INVALID_VALUE;
+	if (srdelta)
+		put_send(space, entry, -srdelta);
+	receive = mach_right_take(space, entry, MACH_MSG_TYPE_MOVE_RECEIVE);
+	mach_right_drop(&receive);
+	return KERN_SUCCESS;
 }
 
 /* For the death of a port, and for space in its queue if @send_possible */
@@ -1295,8 +1505,9 @@ int __init mach_port_init(void)
 	mach_io_master_port = mach_port_alloc(MACH_PORT_IO_MASTER);
 	mach_io_power_port = mach_port_alloc(MACH_PORT_IO_POWER);
 	mach_io_root_port = mach_port_alloc(MACH_PORT_IO_ROOT);
+	mach_voucher_port = mach_port_alloc(MACH_PORT_VOUCHER);
 	if (!mach_host_port || !mach_io_master_port || !mach_io_power_port ||
-	    !mach_io_root_port) {
+	    !mach_io_root_port || !mach_voucher_port) {
 		mach_port_exit();
 		return -ENOMEM;
 	}
@@ -1331,6 +1542,8 @@ void mach_port_exit(void)
 	for (i = 0; i < ARRAY_SIZE(mach_clock_ports); i++)
 		if (mach_clock_ports[i])
 			mach_port_put(mach_clock_ports[i]);
+	if (mach_voucher_port)
+		mach_port_put(mach_voucher_port);
 	if (mach_io_root_port)
 		mach_port_put(mach_io_root_port);
 	if (mach_io_power_port)

@@ -123,10 +123,14 @@ int mach_vm_deallocate(u64 address, u64 size)
 	return mach_vm_error(vm_munmap(start, len));
 }
 
-int mach_vm_protect(u64 address, u64 size, u32 prot)
+int mach_vm_protect(u64 address, u64 size, bool set_maximum, u32 prot)
 {
 	unsigned long start, len;
 	int ret;
+
+	/* Lowering the maximum: accepted, although nothing enforces it */
+	if (set_maximum)
+		return prot & ~VM_PROT_ALL ? KERN_INVALID_ARGUMENT : KERN_SUCCESS;
 
 	/* Private mappings are always copied on write */
 	prot &= ~VM_PROT_COPY;

@@ -273,7 +273,11 @@ static void test_self(void)
 	check("timebase numerator", info[0], 1);
 	check("timebase denominator", info[1], 1);
 	check("timebase, bad address", MACH(89, 1L), 5);
+#ifdef __i386__
 	check("unknown trap", MACH(120), 4);
+#else
+	check("unknown trap", MACH(120), 0x10000003);
+#endif
 }
 
 static void set_thread_data(unsigned long address)
@@ -2819,6 +2823,9 @@ static void test_random(void)
 		}
 #define DISPOSITION dispositions[rand(ARRAY_SIZE(dispositions))]
 		msg.bits = DISPOSITION | DISPOSITION << 8 | (rand(2) ? COMPLEX : 0);
+		if (!rand(4))
+			msg.bits |= (17 + rand(3)) << 16;
+		msg.reserved = words[rand(16)];
 		msg.remote = words[rand(16)];
 		msg.local = words[rand(16)];
 		msg.id = ids[rand(ARRAY_SIZE(ids))];
@@ -2832,6 +2839,8 @@ static void test_random(void)
 				msg.body[j] = P(&reply);
 				msg.body[j + 1] = rand(1000);
 				msg.body[j + 2] = (1 + rand(2)) << 24 | DISPOSITION << 16;
+				if (!rand(4))
+					msg.body[j + 2] = 4 << 24 | 16 << 16 | rand(4);
 			}
 		}
 		n = 24 + 4 * rand(20);
@@ -2843,6 +2852,366 @@ static void test_random(void)
 	}
 	do_exit(0);
 }
+
+/* What the libraries of OS X 10.8 and later expect. Older programs do not see it. */
+#ifdef __i386__
+static void test_fast(void)
+{
+	static const u8 newer[] = { 10, 11, 12, 14, 15, 16, 18, 19, 20, 21, 22, 23, 24, 25, 40,
+				    41, 42, 43, 50, 70, 72, 76, 77, 95, 120 };
+	u32 i;
+
+	for (i = 0; i < sizeof(newer); i++)
+		check("newer trap", MACH(newer[i], (long)task, 1L), 4);
+}
+#else
+enum { RCV_IDENTITY = 8, RCV_VOUCHER = 0x800, RCV_GUARDED = 0x1000 };
+enum { NO_FAST = 0x10000003 };
+
+struct port_options {
+	u32	flags, limit;
+	u64	reserved[2];
+};
+
+static u32 status_flags(u32 port)
+{
+	return RPC(task, 3217, port, 2, 10) ? ~0U : RESULT(10);
+}
+
+static void test_fast_memory(void)
+{
+	u64 address = 0, fixed;
+	u32 state = 0, host = MACH(29);
+
+	check("fast allocate", MACH(10, (long)task, P(&address), 0x4000L, 1L), 0);
+	check("fast allocate, zero", address && !*(u32 *)(address + 0x3000), 1);
+	fixed = address;
+	check("fast allocate, in use", MACH(10, (long)task, P(&fixed), 0x4000L, 0L), 3);
+	check("fast allocate, bad address", MACH(10, (long)task, 8L, 0x4000L, 1L), NO_FAST);
+	check("fast allocate, not a task", MACH(10, (long)host, P(&fixed), 0x4000L, 1L), NO_FAST);
+	check("fast protect", MACH(14, (long)task, (long)address, 0x1000L, 0L, 1L), 0);
+	check("fast protect, read only", UNIX(116, (long)address, 0L), 14);
+	check("fast protect, bad", MACH(14, (long)task, (long)address, 0x1000L, 0L, 0x40L), 4);
+	check("fast protect, maximum", MACH(14, (long)task, (long)address, 0x1000L, 1L, 7L), 0);
+	check("fast purgable", MACH(11, (long)task, (long)address + 0x1000, 1L, P(&state)), 0);
+	check("fast deallocate", MACH(12, (long)task, (long)address, 0x4000L), 0);
+	check("fast deallocate, gone", MACH(14, (long)task, (long)address, 0x1000L, 0L, 1L), 1);
+	address = 0;
+	check("fast map", trap_simple(MACH_NR(15), (long)task, P(&address), 0x4000L, 0xfffffL,
+	      1L, 3L), 0);
+	check("fast map, aligned", address && !(address & 0xfffff), 1);
+	*(u32 *)address = 1;
+	check("fast map, free", MACH(12, (long)task, (long)address, 0x4000L), 0);
+}
+
+static void test_fast_ports(void)
+{
+	u32 port = 0, set = 0, type = 0, info[17], count = 17, other, previous = 1, id[4] = {};
+	u64 activity = 0, next = 0;
+
+	check("fast port_allocate", MACH(16, (long)task, 1L, P(&port)), 0);
+	check("fast port_allocate, type", port_type(port), TYPE(RECEIVE));
+	check("fast port_allocate, bad right", MACH(16, (long)task, 9L, P(&set)), 18);
+	check("fast port_allocate, bad address", MACH(16, (long)task, 1L, 8L), 1);
+	check("fast insert_right", MACH(21, (long)task, (long)port, (long)port,
+	      (long)MAKE_SEND), 0);
+	check("fast insert_right, name", MACH(21, (long)task, (long)port, 0x7777L,
+	      (long)MAKE_SEND), 15);
+	check("fast insert_right, no right", MACH(21, (long)task, (long)port, (long)task,
+	      (long)MAKE_SEND), 17);
+	check("fast insert_right, other name", MACH(21, (long)task, 0x1207L, (long)port,
+	      (long)MAKE_SEND), 21);
+	check("fast port_type", MACH(76, (long)task, (long)port, P(&type)), 0);
+	check("fast port_type, both", type, TYPE(RECEIVE) | TYPE(SEND));
+	check("fast port_type, no port", MACH(76, (long)task, 0x7777L, P(&type)), 15);
+	check("fast mod_refs", MACH(19, (long)task, (long)port, (long)SEND, 2L), 0);
+	check("fast mod_refs, count", port_refs(port, SEND), 3);
+	check("fast mod_refs, less", MACH(19, (long)task, (long)port, (long)SEND, -1L), 0);
+	check("fast port_deallocate", MACH(18, (long)task, (long)port), 0);
+	check("fast port_deallocate, count", port_refs(port, SEND), 1);
+
+	check("fast set", MACH(16, (long)task, 3L, P(&set)), 0);
+	check("fast insert_member", MACH(22, (long)task, (long)port, (long)set), 0);
+	check("fast insert_member again", MACH(22, (long)task, (long)port, (long)set), 11);
+	check("send to a member", send_simple(port, MAKE_SEND, 5, 0, 0), 0);
+	check("large, which port", receive(set, RCV_LARGE | RCV_IDENTITY, 24, 0), 0x10004004);
+	check("large, port", in.local, port);
+	check("large, size", in.size, 28);
+	in.local = 0;
+	check("large, no identity", receive(set, RCV_LARGE, 24, 0), 0x10004004);
+	check("large, no port", in.local, 0);
+	check("receive from the set", receive(set, 0, sizeof(in), 0), 0);
+	check("fast extract_member", MACH(23, (long)task, (long)port, (long)set), 0);
+	check("fast extract_member again", MACH(23, (long)task, (long)port, (long)set), 12);
+	check("fast move_member", MACH(20, (long)task, (long)port, (long)set), 0);
+	check("fast move_member, out", MACH(20, (long)task, (long)port, 0L), 0);
+
+	check("fast attributes", MACH(40, (long)task, (long)port, 2L, P(info), P(&count)), 0);
+	check("fast attributes, count", count, 10);
+	check("fast attributes, limit", info[3], 5);
+	check("fast attributes, flags", info[9], 0);
+	count = 9;
+	check("fast attributes, short", MACH(40, (long)task, (long)port, 2L, P(info),
+	      P(&count)), 5);
+	check("fast attributes, bad count", MACH(40, (long)task, (long)port, 2L, P(info), 8L),
+	      0x10000002);
+
+	other = new_port();
+	check("fast notification", trap_simple(MACH_NR(77), (long)task, (long)port, 70L, 1000L,
+	      (long)other,
+					       (long)MAKE_SEND_ONCE, P(&previous)), 0);
+	check("fast notification, previous", previous, 0);
+	check("fast notification, replace", trap_simple(MACH_NR(77), (long)task, (long)port,
+	      70L, 0L, (long)other,
+							(long)MAKE_SEND_ONCE, P(&previous)), 0);
+	check("fast notification, previous type", port_type(previous), TYPE(SEND_ONCE));
+	RPC(task, 3205, previous);
+	receive(other, RCV_TIMEOUT, sizeof(in), 0);
+	check("fast notification, not send-once", trap_simple(MACH_NR(77), (long)task,
+	      (long)port, 70L, 0L,
+							      (long)other, (long)MAKE_SEND,
+							      P(&previous)), NO_FAST);
+	MACH(18, (long)task, (long)port);
+	check("fast notification, no senders", receive(other, RCV_TIMEOUT, sizeof(in), 1000), 0);
+	check("fast notification, id", in.id, 70);
+	RPC(task, 3205, other);
+	RPC(task, 3205, port);
+	RPC(task, 3205, set);
+
+	port = MACH(50);
+	check("special reply port", port_type(port), TYPE(RECEIVE) | TYPE(SEND));
+	check("special reply port, another", (u32)MACH(50) != port, 1);
+	check("reset link", RPC(task, 3236, port), 0);
+	check("reset link, not lost", RESULT(0), 0);
+	RPC(task, 3205, port);
+
+	check("activity", MACH(43, (long)task, 3L, P(&activity)), 0);
+	check("activity, next", MACH(43, (long)task, 1L, P(&next)), 0);
+	check("activity, different", next, activity + 3);
+	check("activity, too many", MACH(43, (long)task, 17L, P(&next)), 4);
+
+	port = MACH(91);
+	check("timer with leeway", MACH(95, (long)port, 0L, 1L, 1000L), 0);
+	check("timer with leeway, fires", receive(port, RCV_TIMEOUT, sizeof(in), 1000), 0);
+	MACH(92, (long)port);
+	check("no trap, no request", MACH(96, (long)task, 1L, P(id)), NO_FAST);
+	check("no trap, older", MACH(62), 4);
+}
+
+static void test_guards(void)
+{
+	struct port_options options = { .flags = 1 | 2 | 0x10, .limit = 9 };
+	u32 port = 0, dest = new_port(), count = 1, limit = 0;
+	const u64 guard = 0x123456789abcULL;
+	struct msg msg;
+
+	check("construct", MACH(24, (long)task, P(&options), (long)guard, P(&port)), 0);
+	check("construct, type", port_type(port), TYPE(RECEIVE) | TYPE(SEND));
+	check("construct, limit", MACH(40, (long)task, (long)port, 1L, P(&limit), P(&count)), 0);
+	check("construct, limit value", limit, 9);
+	check("construct, guarded", status_flags(port), 2);
+	check("context of a guarded port", RPC(task, 3228, port), 0);
+	check("context of a guarded port, value", result64(0) == guard, 1);
+	check("destroy a guarded port", RPC(task, 3205, port), 17);
+	check("mod_refs on a guarded port", MACH(19, (long)task, (long)port, (long)RECEIVE,
+	      -1L), 17);
+	check("destruct, wrong guard", MACH(25, (long)task, (long)port, -1L, 1L), 4);
+	check("destruct, too many", MACH(25, (long)task, (long)port, -2L, (long)guard), 18);
+	check("destruct, more", MACH(25, (long)task, (long)port, 1L, (long)guard), 18);
+	check("guard twice", MACH(41, (long)task, (long)port, 5L, 0L), 4);
+	check("swap guard, wrong", RPC(task, 3238, port, L64(5), L64(6)), 4);
+	check("swap guard", RPC(task, 3238, port, L64(guard), L64(6)), 0);
+	check("unguard, wrong", MACH(42, (long)task, (long)port, (long)guard), 4);
+	check("unguard", MACH(42, (long)task, (long)port, 6L), 0);
+	check("unguard again", MACH(42, (long)task, (long)port, 0L), 4);
+	check("unguarded", status_flags(port), 0);
+	check("strict guard", MACH(41, (long)task, (long)port, (long)guard, 1L), 0);
+	check("strict guard, flags", status_flags(port), 6);
+	RPC(task, 3228, port);
+	check("strict guard, secret", result64(0), 0);
+	check("strict guard, set context", RPC(task, 3229, port, L64(1)), 4);
+	check("strict guard, swap", RPC(task, 3238, port, L64(guard), L64(6)), 4);
+	check("destruct", MACH(25, (long)task, (long)port, -1L, (long)guard), 0);
+	check("destruct, gone", port_type(port), 0);
+	check("destruct again", MACH(25, (long)task, (long)port, 0L, (long)guard), 15);
+	options.limit = 5000;
+	check("construct, bad limit", MACH(24, (long)task, P(&options), 0L, P(&port)), 18);
+	options.flags = 0x200;
+	check("construct, denied", MACH(24, (long)task, P(&options), 0L, P(&port)), 53);
+
+	/* A port that stays there */
+	port = new_port();
+	check("immovable", RPC(task, 3237, port, L64(guard), L64(2)), 0);
+	check("immovable, flags", status_flags(port), 0x42);
+	msg = (struct msg){ .bits = MAKE_SEND | COMPLEX, .remote = dest, .id = 1,
+			    .body = { 1, port, 0, MOVE_RECEIVE << 16 } };
+	check("send an immovable port", mach_msg(&msg, SEND_MSG, 40, 0, 0, 0), 0x1000000a);
+	check("still there", port_type(port), TYPE(RECEIVE));
+	check("immovable, destruct", MACH(25, (long)task, (long)port, 0L, (long)guard), 0);
+
+	/* In a descriptor of its own: guard, flags, name */
+	port = new_port();
+#define GUARDED(guard, flags, name) L64(guard), (flags) | MOVE_RECEIVE << 16 | 4 << 24, name
+	msg = (struct msg){ .bits = MAKE_SEND | COMPLEX, .remote = dest, .id = 1,
+			    .body = { 1, GUARDED(0, 1, port), 0xabcd } };
+	check("guarded descriptor, no guard", mach_msg(&msg, SEND_MSG, 48, 0, 0, 0), 0x1000000a);
+	msg.body[3] = 4 | MOVE_RECEIVE << 16 | 4 << 24;
+	check("guarded descriptor, bad flags", mach_msg(&msg, SEND_MSG, 48, 0, 0, 0), 0x1000000f);
+	msg.body[3] = 3 | MOVE_RECEIVE << 16 | 4 << 24;
+	msg.body[1] = 1;
+	check("guarded descriptor, both", mach_msg(&msg, SEND_MSG, 48, 0, 0, 0), 0x1000000f);
+	msg.body[1] = 0;
+	msg.body[3] = 3 | MAKE_SEND << 16 | 4 << 24;
+	check("guarded descriptor, send right", mach_msg(&msg, SEND_MSG, 48, 0, 0, 0), 0x1000000f);
+	msg.body[3] = 3 | MOVE_RECEIVE << 16 | 4 << 24;
+	check("guarded descriptor", mach_msg(&msg, SEND_MSG, 48, 0, 0, 0), 0);
+	check("guarded descriptor, gone", port_type(port), 0);
+	check("receive guarded", receive(dest, RCV_GUARDED, sizeof(in), 0), 0);
+	check("receive guarded, size", in.size, 48);
+	check("receive guarded, flags", in.body[3], 1 | MOVE_RECEIVE << 16 | 4 << 24);
+	check("receive guarded, guard", GET64(&in.body[1]), P(&in));
+	check("receive guarded, data", in.body[5], 0xabcd);
+	port = in.body[4];
+	check("receive guarded, port", status_flags(port), 0x42);
+	check("receive guarded, destruct", MACH(25, (long)task, (long)port, 0L, P(&in)), 0);
+
+	/* With a guard, for a receiver who does not know these */
+	port = new_port();
+	RPC(task, 3237, port, L64(guard), L64(0));
+	msg.body[4] = port;
+	msg.body[3] = 1 | MOVE_RECEIVE << 16 | 4 << 24;
+	msg.body[1] = 5;
+	check("send guarded, wrong guard", mach_msg(&msg, SEND_MSG, 48, 0, 0, 0), 0x1000000a);
+	msg.body[1] = (u32)guard;
+	msg.body[2] = guard >> 32;
+	RPC_RIGHT(task, 3214, MAKE_SEND, port, port);
+	check("send guarded", mach_msg(&msg, SEND_MSG, 48, 0, 0, 0), 0);
+	check("receive as an old program", receive(dest, 0, sizeof(in), 0), 0);
+	check("old program, size", in.size, 44);
+	check("old program, no port", in.body[1], 0);
+	check("old program, descriptor", in.body[3], MOVE_RECEIVE << 16);
+	check("old program, data", in.body[4], 0xabcd);
+	check("old program, port is dead", port_type(port), TYPE(DEAD_NAME));
+	RPC(task, 3205, port);
+
+	/* Back to its sender, who can send it again */
+	port = new_port();
+	RPC(task, 3218, dest, 1, 1, 1);
+	send_simple(dest, MAKE_SEND, 5, 0, 0);
+	RPC_RIGHT(task, 3214, MAKE_SEND, dest, dest);
+	msg = (struct msg){ .bits = COPY_SEND | COMPLEX, .remote = dest, .id = 1,
+			    .body = { 1, GUARDED(0, 3, port) } };
+	check("guarded, full", mach_msg(&msg, SEND_MSG | SEND_TIMEOUT, 44, 0, 0, 0), 0x10000004);
+	check("guarded, back", port_type(msg.body[4]), TYPE(RECEIVE));
+	check("guarded, back with a guard", status_flags(msg.body[4]), 2);
+	receive(dest, 0, sizeof(in), 0);
+	msg.bits = COPY_SEND | COMPLEX;
+	check("guarded, send again", mach_msg(&msg, SEND_MSG | SEND_TIMEOUT, 44, 0, 0, 0), 0);
+	RPC(task, 3205, dest);
+}
+
+static void test_vouchers(void)
+{
+	/* key, command, previous, size: an empty bank voucher */
+	u32 recipe[] = { 3, 610, 0, 4, 0x1234 }, voucher = 0, again = 0, size = 64,
+		port = new_port(), host = MACH(29);
+	struct msg msg;
+
+	check("voucher", MACH(70, (long)host, P(recipe), (long)sizeof(recipe), P(&voucher)), 0);
+	check("voucher, type", port_type(voucher), TYPE(SEND));
+	recipe[2] = voucher;
+	check("voucher from another", MACH(70, (long)host, P(recipe), (long)sizeof(recipe),
+	      P(&again)), 0);
+	recipe[2] = port;
+	check("voucher, bad previous", MACH(70, (long)host, P(recipe), (long)sizeof(recipe),
+	      P(&again)), 20);
+	check("voucher, cut", MACH(70, (long)host, P(recipe), 19L, P(&again)), 4);
+	check("voucher, cut header", MACH(70, (long)host, P(recipe), 12L, P(&again)), 4);
+	check("voucher, bad memory", MACH(70, (long)host, 8L, 20L, P(&again)), 10);
+	check("voucher, too long", MACH(70, (long)host, P(recipe), 5121L, P(&again)), (u32)-307);
+	check("voucher, not the host", MACH(70, (long)task, P(recipe), 20L, P(&again)), NO_FAST);
+	check("voucher, empty", MACH(70, (long)host, P(recipe), 0L, P(&again)), 0);
+	check("voucher, null", again, 0);
+	check("voucher, recipe", MACH(72, (long)voucher, 3L, P(recipe), P(&size)), 0);
+	check("voucher, nothing in it", size, 0);
+	check("voucher, recipe of a port", MACH(72, (long)port, 3L, P(recipe), P(&size)), NO_FAST);
+	RPC(task, 3208, voucher, SEND, 3 - port_refs(voucher, SEND));
+
+	msg = (struct msg){ .bits = MAKE_SEND | COPY_SEND << 16, .remote = port,
+		.reserved = voucher, .id = 7 };
+	check("send a voucher", mach_msg(&msg, SEND_MSG, 24, 0, 0, 0), 0);
+	check("voucher copied", port_refs(voucher, SEND), 3);
+	check("receive a voucher", receive(port, RCV_VOUCHER, sizeof(in), 0), 0);
+	check("received voucher", in.reserved, voucher);
+	check("received voucher, bits", in.bits, MOVE_SEND << 8 | MOVE_SEND << 16);
+	check("received voucher, refs", port_refs(voucher, SEND), 4);
+	msg.bits = MAKE_SEND | MOVE_SEND << 16;
+	check("send away a voucher", mach_msg(&msg, SEND_MSG, 24, 0, 0, 0), 0);
+	check("voucher moved", port_refs(voucher, SEND), 3);
+	check("receive without the voucher", receive(port, 0, sizeof(in), 0), 0);
+	check("no voucher", in.reserved, 0);
+	check("no voucher, bits", in.bits, MOVE_SEND << 8);
+	check("no voucher, refs", port_refs(voucher, SEND), 3);
+	msg.reserved = 0;
+	check("null voucher", mach_msg(&msg, SEND_MSG, 24, 0, 0, 0), 0);
+	check("receive a null voucher", receive(port, RCV_VOUCHER, sizeof(in), 0), 0);
+	check("null voucher, name", in.reserved, 0);
+	check("null voucher, bits", in.bits, MOVE_SEND << 8 | MOVE_SEND << 16);
+	msg.reserved = task;
+	check("not a voucher", mach_msg(&msg, SEND_MSG, 24, 0, 0, 0), 0x10000005);
+	msg.reserved = -1;
+	check("dead voucher", mach_msg(&msg, SEND_MSG, 24, 0, 0, 0), 0x10000005);
+	msg.reserved = voucher;
+	msg.bits = MAKE_SEND | MAKE_SEND << 16;
+	check("make a voucher", mach_msg(&msg, SEND_MSG, 24, 0, 0, 0), 0x10000005);
+	msg.bits = MAKE_SEND | 0x00200000;
+	check("other bits", mach_msg(&msg, SEND_MSG, 24, 0, 0, 0), 0x10000010);
+
+	/* The request goes to the voucher itself, which does not know any */
+	msg = (struct msg){ .bits = MOVE_SEND | MAKE_SEND_ONCE << 8 | MOVE_SEND << 16,
+		.remote = voucher,
+			    .local = reply_port, .reserved = voucher, .id = 5400 };
+	check("request to a voucher", mach_msg(&msg, SEND_MSG | RCV_MSG, 24, sizeof(msg),
+	      reply_port, 0), 0);
+	check("request to a voucher, reply", msg.body[2], (u32)-303);
+	check("request to a voucher, refs", port_refs(voucher, SEND), 1);
+	msg = (struct msg){ .bits = COPY_SEND | MOVE_SEND << 16, .remote = voucher,
+		.reserved = voucher };
+	check("not enough references", mach_msg(&msg, SEND_MSG, 24, 0, 0, 0), 0x10000005);
+	/* With the last one, to the kernel: it goes away with the request */
+	msg = (struct msg){ .bits = COPY_SEND | MAKE_SEND_ONCE << 8 | MOVE_SEND << 16,
+		.remote = host,
+			    .local = reply_port, .reserved = voucher, .id = 202 };
+	check("request with a voucher", mach_msg(&msg, SEND_MSG | RCV_MSG, 24, sizeof(msg),
+	      reply_port, 0), 0);
+	check("request with a voucher, result", msg.body[3], 4096);
+	check("request with a voucher, gone", port_type(voucher), 0);
+
+	/* Full: it comes back with its voucher */
+	MACH(70, (long)host, P(recipe), 0L, P(&again));
+	recipe[2] = 0;
+	MACH(70, (long)host, P(recipe), (long)sizeof(recipe), P(&voucher));
+	RPC(task, 3218, port, 1, 1, 1);
+	send_simple(port, MAKE_SEND, 5, 0, 0);
+	msg = (struct msg){ .bits = MAKE_SEND | MOVE_SEND << 16, .remote = port,
+		.reserved = voucher };
+	check("voucher, full", mach_msg(&msg, SEND_MSG | SEND_TIMEOUT, 24, 0, 0, 0), 0x10000004);
+	check("voucher, back", port_type(msg.reserved), TYPE(SEND));
+	check("voucher, back in the header", msg.bits, MOVE_SEND | MOVE_SEND << 16);
+	/* The queue takes it along */
+	receive(port, 0, sizeof(in), 0);
+	check("voucher, send again", mach_msg(&msg, SEND_MSG | SEND_TIMEOUT, 24, 0, 0, 0), 0);
+	RPC(task, 3205, port);
+}
+
+static void test_fast(void)
+{
+	test_fast_memory();
+	test_fast_ports();
+	test_guards();
+	test_vouchers();
+}
+#endif
 
 static void run(const char *name, long (*how)(long nr, ...))
 {
@@ -2881,6 +3250,7 @@ static void run(const char *name, long (*how)(long nr, ...))
 	test_task_name();
 	test_fileports();
 	test_policies();
+	test_fast();
 	test_processes();
 	test_load();
 	test_random();

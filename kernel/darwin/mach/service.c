@@ -66,6 +66,11 @@ static void set_result(struct call *call, u32 value)
 	call->results[call->nr_results++] = value;
 }
 
+static u64 arg64(const struct call *call, unsigned int i)
+{
+	return call->args[i] | (u64)call->args[i + 1] << 32;
+}
+
 static void set_right(struct call *call, struct mach_port *port)
 {
 	call->reply = REPLY_RIGHT;
@@ -250,43 +255,14 @@ static int port_mod_refs(struct call *call)
 /* name, flavor, room for the information */
 static int port_get_attributes(struct call *call)
 {
-	struct mach_port *port;
-	unsigned int count;
+	u32 count = call->args[2];
 	int ret;
 
-	switch (call->args[1]) {
-	case MACH_PORT_LIMITS_INFO:
-		count = 1;
-		break;
-	case MACH_PORT_RECEIVE_STATUS:
-		count = MACH_PORT_RECEIVE_STATUS_COUNT;
-		break;
-	default:
-		return KERN_INVALID_ARGUMENT;
-	}
-	if (call->args[2] < count)
-		return KERN_FAILURE;
 	mach_lock();
-	port = mach_port_find_receive(call->space, call->args[0], &ret);
-	if (port) {
-		set_result(call, count);
-		if (count == 1) {
-			set_result(call, port->limit);
-		} else {
-			set_result(call, list_count_nodes(&port->sets));
-			set_result(call, port->seqno);
-			set_result(call, port->make_send_count);
-			set_result(call, port->limit);
-			set_result(call, port->nr_messages);
-			set_result(call, port->nr_send_once);
-			set_result(call, port->nr_send > 0);
-			set_result(call, mach_right_valid(&port->destroyed));
-			set_result(call, mach_right_valid(&port->no_senders));
-			set_result(call, 0);	/* Flags */
-		}
-	}
+	ret = mach_port_get_attributes(call->space, call->args[0], call->args[1],
+				       call->results + 1, &count);
 	mach_unlock();
-	return ret;
+	return set_info(call, count, ret);
 }
 
 /* name, flavor, size of the information, information */
@@ -315,13 +291,15 @@ static int port_set_attributes(struct call *call)
 static int port_get_context(struct call *call)
 {
 	struct mach_port *port;
+	u64 context;
 	int ret;
 
 	mach_lock();
 	port = mach_port_find_receive(call->space, call->args[0], &ret);
 	if (port) {
-		set_result(call, lower_32_bits(port->context));
-		set_result(call, upper_32_bits(port->context));
+		context = port->strict ? 0 : port->context;
+		set_result(call, lower_32_bits(context));
+		set_result(call, upper_32_bits(context));
 	}
 	mach_unlock();
 	return ret;
@@ -334,8 +312,44 @@ static int port_set_context(struct call *call)
 
 	mach_lock();
 	port = mach_port_find_receive(call->space, call->args[0], &ret);
-	if (port)
-		port->context = call->args[1] | (u64)call->args[2] << 32;
+	if (port && port->strict)
+		ret = KERN_INVALID_ARGUMENT;
+	else if (port)
+		port->context = arg64(call, 1);
+	mach_unlock();
+	return ret;
+}
+
+/* There is no other port that depends on it: this link is never lost */
+static int port_reset_link(struct call *call)
+{
+	int ret;
+
+	mach_lock();
+	mach_port_find_receive(call->space, call->args[0], &ret);
+	mach_unlock();
+	set_result(call, false);
+	return ret;
+}
+
+/* name, guard, flags */
+static int port_guard_with_flags(struct call *call)
+{
+	int ret;
+
+	mach_lock();
+	ret = mach_port_guard(call->space, call->args[0], arg64(call, 1), arg64(call, 3));
+	mach_unlock();
+	return ret;
+}
+
+/* name, old guard, new guard */
+static int port_swap_guard(struct call *call)
+{
+	int ret;
+
+	mach_lock();
+	ret = mach_port_swap_guard(call->space, call->args[0], arg64(call, 1), arg64(call, 3));
 	mach_unlock();
 	return ret;
 }
@@ -761,11 +775,6 @@ static int semaphore_destroy(struct call *call)
  * the mach_vm ones have 64-bit addresses and are for all.
  */
 
-static u64 arg64(const struct call *call, unsigned int i)
-{
-	return call->args[i] | (u64)call->args[i + 1] << 32;
-}
-
 static void set_result64(struct call *call, u64 value)
 {
 	set_result(call, lower_32_bits(value));
@@ -912,24 +921,16 @@ static int vm_deallocate64(struct call *call)
 	return mach_memory_deallocate(call->space, call->port, arg64(call, 0), arg64(call, 2));
 }
 
-static int protect(u64 address, u64 size, bool set_maximum, u32 prot)
-{
-	/* Lowering the maximum: accepted, although nothing enforces it */
-	if (set_maximum)
-		return prot & ~VM_PROT_ALL ? KERN_INVALID_ARGUMENT : KERN_SUCCESS;
-	return mach_vm_protect(address, size, prot);
-}
-
 static int vm_protect(struct call *call)
 {
 	const u32 *args = call->args;
 
-	return protect(args[0], args[1], args[2], args[3]);
+	return mach_vm_protect(args[0], args[1], args[2], args[3]);
 }
 
 static int vm_protect64(struct call *call)
 {
-	return protect(arg64(call, 0), arg64(call, 2), call->args[4], call->args[5]);
+	return mach_vm_protect(arg64(call, 0), arg64(call, 2), call->args[4], call->args[5]);
 }
 
 /* Arguments of vm_map after the first ones, @i is the index of the offset */
@@ -1293,6 +1294,9 @@ static const struct service services[] = {
 	{ 3227,	MACH_PORT_TASK,		NO_RIGHT,	2, .handler = set_extract_member },
 	{ 3228,	MACH_PORT_TASK,		NO_RIGHT,	1, .handler = port_get_context },
 	{ 3229,	MACH_PORT_TASK,		NO_RIGHT,	3, .handler = port_set_context },
+	{ 3236,	MACH_PORT_TASK,		NO_RIGHT,	1, .handler = port_reset_link },
+	{ 3237,	MACH_PORT_TASK,		NO_RIGHT,	5, .handler = port_guard_with_flags },
+	{ 3238,	MACH_PORT_TASK,		NO_RIGHT,	5, .handler = port_swap_guard },
 	{ 3402,	MACH_PORT_TASK,		NO_RIGHT,	0, .handler = task_threads },
 	{ 3403,	MACH_PORT_TASK,		RIGHTS,		1, .handler = ports_register },
 	{ 3404,	MACH_PORT_TASK,		NO_RIGHT,	0, .handler = ports_lookup },

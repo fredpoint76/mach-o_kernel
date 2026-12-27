@@ -65,6 +65,7 @@ enum mach_port_kind {
 	MACH_PORT_MEMORY,	/* A memory object, which never changes */
 	MACH_PORT_TASK_NAME,	/* Tells which task it is, without control of it */
 	MACH_PORT_FILE,		/* An open file, to be sent in a message */
+	MACH_PORT_VOUCHER,	/* On whose behalf something is done: see fast.c */
 	/* What there is of IOKit: the way in, the root of all and of power management */
 	MACH_PORT_IO_MASTER,
 	MACH_PORT_IO_ROOT,
@@ -102,6 +103,10 @@ struct mach_port {
 			u32			seqno;
 			/* For the receiver, who gets it in trailers */
 			u64			context;
+			/* The receive right is only for who knows the context */
+			bool			guarded;
+			bool			strict;		/* It is a secret */
+			bool			immovable;	/* It stays in the space */
 			wait_queue_head_t	senders;
 			struct list_head	sets;		/* struct mach_member */
 			struct mach_timer	*timer;
@@ -214,11 +219,18 @@ struct mach_descriptor {
 	u8			type;
 };
 
+/* A right in the descriptor itself */
+static inline bool mach_descriptor_is_port(const struct mach_descriptor *desc)
+{
+	return desc->type == MACH_MSG_PORT_DESCRIPTOR ||
+	       desc->type == MACH_MSG_GUARDED_PORT_DESCRIPTOR;
+}
+
 /* The rights in a descriptor, whatever its type is */
 static inline struct mach_right *mach_descriptor_rights(struct mach_descriptor *desc,
 							unsigned int *count)
 {
-	if (desc->type == MACH_MSG_PORT_DESCRIPTOR) {
+	if (mach_descriptor_is_port(desc)) {
 		*count = 1;
 		return &desc->right;
 	}
@@ -230,6 +242,7 @@ struct mach_message {
 	struct list_head	node;
 	struct mach_right	dest;
 	struct mach_right	reply;
+	struct mach_right	voucher;
 	/* Sender, if not the kernel */
 	struct pid		*pid;
 	kuid_t			uid, euid;
@@ -272,6 +285,7 @@ extern struct mach_port *mach_clock_ports[2];
 extern struct mach_port *mach_io_master_port;
 extern struct mach_port *mach_io_power_port;
 extern struct mach_port *mach_io_root_port;
+extern struct mach_port *mach_voucher_port;
 
 struct mach_port *mach_port_alloc(enum mach_port_kind kind);
 struct mach_port *mach_port_get(struct mach_port *port);
@@ -298,6 +312,11 @@ struct mach_entry *mach_entry_find(struct mach_space *space, u32 name);
 bool mach_right_can_take(const struct mach_entry *entry, unsigned int disposition);
 struct mach_right mach_right_take(struct mach_space *space, struct mach_entry *entry,
 				  unsigned int disposition);
+/* From the name and disposition of a program: no null or dead right */
+int mach_right_copy_in(struct mach_space *space, u32 name, unsigned int disposition,
+		       struct mach_right *right);
+/* A name for one more right on a port that the kernel hands out, or null */
+u32 mach_give_send(struct mach_space *space, struct mach_port *port);
 /* These consume the right only on success */
 int mach_right_insert(struct mach_space *space, struct mach_right *right, u32 *name);
 int mach_right_insert_at(struct mach_space *space, struct mach_right *right, u32 name);
@@ -323,6 +342,16 @@ int mach_port_request_notification(struct mach_space *space, u32 name, u32 id, u
 void mach_arm_send_possible(struct mach_entry *entry);
 void mach_notify_send_possible(struct mach_port *port);
 int mach_port_mod_refs(struct mach_space *space, u32 name, u32 right, s32 delta);
+int mach_port_construct(struct mach_space *space, const struct mach_port_options *options,
+			u64 context, u32 *name);
+int mach_port_destruct(struct mach_space *space, u32 name, s32 srdelta, u64 guard);
+void mach_port_set_guard(struct mach_port *port, u64 guard, u64 flags);
+int mach_port_guard(struct mach_space *space, u32 name, u64 guard, u64 flags);
+int mach_port_unguard(struct mach_space *space, u32 name, u64 guard);
+int mach_port_swap_guard(struct mach_space *space, u32 name, u64 old, u64 guard);
+/* @count is the room at @info in words, and then what is used */
+int mach_port_get_attributes(struct mach_space *space, u32 name, u32 flavor, u32 *info,
+			     u32 *count);
 
 /* message.c */
 bool mach_is_circular(struct mach_port *port, struct mach_port *dest);
@@ -336,7 +365,40 @@ void mach_message_queue(struct mach_message *msg);	/* Lock held */
 /* service.c: consumes the request */
 void mach_service(struct mach_space *space, struct mach_message *request);
 
-/* main.c: hold off exec in @task, if the current process can control it */
+/* fast.c */
+u32 mach_fast_trap(struct mach_space *space, unsigned int nr, const unsigned long *args);
+
+/* main.c */
+enum {
+	TRAP_VM_ALLOCATE		= 10,
+	TRAP_VM_PURGABLE_CONTROL	= 11,
+	TRAP_VM_DEALLOCATE		= 12,
+	TRAP_VM_PROTECT			= 14,
+	TRAP_VM_MAP			= 15,
+	TRAP_PORT_ALLOCATE		= 16,
+	TRAP_PORT_DEALLOCATE		= 18,
+	TRAP_PORT_MOD_REFS		= 19,
+	TRAP_PORT_MOVE_MEMBER		= 20,
+	TRAP_PORT_INSERT_RIGHT		= 21,
+	TRAP_PORT_INSERT_MEMBER		= 22,
+	TRAP_PORT_EXTRACT_MEMBER	= 23,
+	TRAP_PORT_CONSTRUCT		= 24,
+	TRAP_PORT_DESTRUCT		= 25,
+	TRAP_PORT_GET_ATTRIBUTES	= 40,
+	TRAP_PORT_GUARD			= 41,
+	TRAP_PORT_UNGUARD		= 42,
+	TRAP_GENERATE_ACTIVITY_ID	= 43,
+	TRAP_THREAD_GET_SPECIAL_REPLY_PORT = 50,
+	TRAP_HOST_CREATE_VOUCHER	= 70,
+	TRAP_VOUCHER_EXTRACT_RECIPE	= 72,
+	TRAP_PORT_TYPE			= 76,
+	TRAP_PORT_REQUEST_NOTIFICATION	= 77,
+	TRAP_MK_TIMER_ARM_LEEWAY	= 95,
+};
+
+/* The space of the task that @name is for, or NULL. Lock held. */
+struct mach_space *mach_task_space(struct mach_space *space, u32 name);
+/* Hold off exec in @task, if the current process can control it */
 bool mach_control_begin(struct task_struct *task);
 void mach_control_end(struct task_struct *task);
 
@@ -372,7 +434,7 @@ int mach_vm_msync(u64 address, u64 size, u32 flags);
 /* What is at @address or after it. @count is the room at @info, and then what is used. */
 int mach_vm_region(u64 *address, u64 *size, u32 flavor, u32 *info, u32 *count);
 int mach_vm_inherit(u64 address, u64 size, u32 inherit);
-int mach_vm_protect(u64 address, u64 size, u32 prot);
+int mach_vm_protect(u64 address, u64 size, bool set_maximum, u32 prot);
 /* Zeroes if @file is NULL */
 int mach_vm_map(u64 *address, u64 size, u64 mask, u32 flags, u32 prot, u32 inherit,
 		struct file *file, u64 offset, bool copy);

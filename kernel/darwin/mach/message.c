@@ -89,6 +89,10 @@ static bool decode_descriptor(struct mach_message *msg, struct mach_descriptor *
 		desc->address = user->address;
 		desc->size = user->size;
 	}
+	if (desc->type == MACH_MSG_GUARDED_PORT_DESCRIPTOR) {
+		desc->name = desc->size;
+		desc->size = 0;
+	}
 	msg->body += size / sizeof(u32);
 	msg->body_size -= size;
 	return true;
@@ -97,15 +101,16 @@ static bool decode_descriptor(struct mach_message *msg, struct mach_descriptor *
 static int put_descriptor(const struct mach_descriptor *desc, void __user *to)
 {
 	u32 flags = MACH_MSG_FLAGS(desc->deallocate, desc->copy, desc->disposition, desc->type);
+	u32 size = desc->type == MACH_MSG_GUARDED_PORT_DESCRIPTOR ? desc->name : desc->size;
 	struct mach_msg_descriptor user = {
 		.address = desc->type == MACH_MSG_PORT_DESCRIPTOR ? desc->name : desc->address,
-		.size = desc->size,
+		.size = size,
 		.flags = flags,
 	};
 	struct mach_msg_descriptor64 user64 = {
 		.address = { lower_32_bits(desc->address), upper_32_bits(desc->address) },
 		.flags = flags,
-		.size = desc->size,
+		.size = size,
 	};
 
 	if (user_descriptor_size(desc->type) == sizeof(user64))
@@ -122,6 +127,17 @@ static u32 out_of_line_size(const struct mach_descriptor *desc)
 }
 
 /* Sending */
+
+/* For now only receive rights can have a guard. The flags are 16 bits long. */
+static bool is_valid_guard(const struct mach_descriptor *desc)
+{
+	u32 flags = desc->deallocate | desc->copy << 8;
+
+	return flags && desc->disposition == MACH_MSG_TYPE_MOVE_RECEIVE &&
+	       !(flags & ~(MACH_MSG_GUARD_FLAGS_IMMOVABLE_RECEIVE |
+			   MACH_MSG_GUARD_FLAGS_UNGUARDED_ON_SEND)) &&
+	       !(flags & MACH_MSG_GUARD_FLAGS_UNGUARDED_ON_SEND && desc->address);
+}
 
 static u32 copy_in_descriptors(struct mach_message *msg)
 {
@@ -149,6 +165,10 @@ static u32 copy_in_descriptors(struct mach_message *msg)
 			return MACH_SEND_MSG_TOO_SMALL;
 		switch (desc->type) {
 		case MACH_MSG_PORT_DESCRIPTOR:
+			break;
+		case MACH_MSG_GUARDED_PORT_DESCRIPTOR:
+			if (!is_valid_guard(desc))
+				return MACH_SEND_INVALID_TYPE;
 			break;
 		case MACH_MSG_OOL_PORTS_DESCRIPTOR:
 			if (desc->size > MACH_MSG_PORTS_MAX)
@@ -192,13 +212,47 @@ static bool is_send_disposition(unsigned int disposition)
 	       disposition <= MACH_MSG_TYPE_MAKE_SEND_ONCE;
 }
 
+/*
+ * The name of the voucher of a message, or NULL if it has none. As all vouchers are
+ * the same port, it can also be the one of another right of the header, which is
+ * strange but not an error if there are enough references.
+ */
+static u32 find_voucher(struct mach_space *space, struct mach_message *msg,
+			const struct mach_entry *dest, const struct mach_entry *reply,
+			struct mach_entry **ret)
+{
+	unsigned int type = MACH_MSGH_BITS_VOUCHER(msg->header.bits), needed = 0;
+	u32 name = msg->header.voucher;
+	struct mach_entry *entry;
+
+	*ret = NULL;
+	if (!type)
+		return 0;
+	if (name == MACH_PORT_DEAD ||
+	    (type != MACH_MSG_TYPE_MOVE_SEND && type != MACH_MSG_TYPE_COPY_SEND))
+		return MACH_SEND_INVALID_VOUCHER;
+	if (name == MACH_PORT_NULL)
+		return 0;
+	entry = mach_entry_find(space, name);
+	if (!entry || !entry->port || entry->port->kind != MACH_PORT_VOUCHER)
+		return MACH_SEND_INVALID_VOUCHER;
+	/* One for each right, even if it is only copied: the name has to stay */
+	if (type == MACH_MSG_TYPE_MOVE_SEND && (entry == dest || entry == reply))
+		needed = 1 + (entry == dest) + (entry == reply);
+	if (entry->urefs < needed)
+		return MACH_SEND_INVALID_VOUCHER;
+	*ret = entry;
+	return 0;
+}
+
 /* Take the rights of the header. An error leaves them alone. */
 static u32 take_header_rights(struct mach_space *space, struct mach_message *msg, bool notify)
 {
 	unsigned int dest_type = MACH_MSGH_BITS_REMOTE(msg->header.bits);
 	unsigned int reply_type = MACH_MSGH_BITS_LOCAL(msg->header.bits);
 	u32 dest_name = msg->header.remote_port, reply_name = msg->header.local_port;
-	struct mach_entry *dest, *reply = NULL;
+	struct mach_entry *dest, *reply = NULL, *voucher;
+	u32 err;
 
 	if (!is_send_disposition(dest_type) ||
 	    (reply_type ? !is_send_disposition(reply_type) : reply_name != MACH_PORT_NULL))
@@ -218,6 +272,13 @@ static u32 take_header_rights(struct mach_space *space, struct mach_message *msg
 		if (reply == dest && dest->type & MACH_PORT_TYPE_SEND_ONCE)
 			return MACH_SEND_INVALID_REPLY;
 	}
+
+	err = find_voucher(space, msg, dest, reply, &voucher);
+	if (err)
+		return err;
+	if (voucher)
+		msg->voucher = mach_right_take(space, voucher,
+					       MACH_MSGH_BITS_VOUCHER(msg->header.bits));
 
 	if (notify && dest_type != MACH_MSG_TYPE_MOVE_SEND_ONCE &&
 	    dest_type != MACH_MSG_TYPE_MAKE_SEND_ONCE)
@@ -248,9 +309,21 @@ bool mach_is_circular(struct mach_port *port, struct mach_port *dest)
 	return false;
 }
 
-static u32 take_body_right(struct mach_space *space, struct mach_port *dest, u32 name,
-			   unsigned int type, struct mach_right *right)
+/* Whether the sender knows the guard of the port */
+static bool knows_guard(const struct mach_port *port, const struct mach_descriptor *desc)
 {
+	if (desc->type != MACH_MSG_GUARDED_PORT_DESCRIPTOR)
+		return true;
+	if (port->guarded)
+		return port->context == desc->address;
+	return desc->deallocate & MACH_MSG_GUARD_FLAGS_UNGUARDED_ON_SEND;
+}
+
+static u32 take_body_right(struct mach_space *space, struct mach_port *dest,
+			   const struct mach_descriptor *desc, u32 name,
+			   struct mach_right *right)
+{
+	unsigned int type = desc->disposition;
 	struct mach_entry *entry;
 
 	if (name == MACH_PORT_NULL || name == MACH_PORT_DEAD) {
@@ -259,7 +332,7 @@ static u32 take_body_right(struct mach_space *space, struct mach_port *dest, u32
 		return 0;
 	}
 	entry = mach_entry_find(space, name);
-	if (!entry || !mach_right_can_take(entry, type))
+	if (!entry || !mach_right_can_take(entry, type) || !knows_guard(entry->port, desc))
 		return MACH_SEND_INVALID_RIGHT;
 	if (type == MACH_MSG_TYPE_MOVE_RECEIVE && mach_is_circular(entry->port, dest))
 		return MACH_SEND_INVALID_RIGHT;
@@ -279,7 +352,7 @@ static u32 take_body_rights(struct mach_space *space, struct mach_message *msg)
 
 	for (i = 0; i < msg->nr_descriptors; i++) {
 		desc = &msg->descriptors[i];
-		if (desc->type != MACH_MSG_PORT_DESCRIPTOR &&
+		if (!mach_descriptor_is_port(desc) &&
 		    desc->type != MACH_MSG_OOL_PORTS_DESCRIPTOR)
 			continue;
 		type = desc->disposition;
@@ -288,7 +361,7 @@ static u32 take_body_rights(struct mach_space *space, struct mach_message *msg)
 		rights = mach_descriptor_rights(desc, &count);
 		names = desc->ports ? desc->data : &desc->name;
 		for (j = 0; j < count; j++) {
-			err = take_body_right(space, msg->dest.port, names[j], type, &rights[j]);
+			err = take_body_right(space, msg->dest.port, desc, names[j], &rights[j]);
 			if (err)
 				return err;
 			cond_resched();
@@ -343,7 +416,6 @@ static u32 copy_in(struct mach_space *space, void __user *user, u32 size, bool n
 	if (copy_from_user(&msg->header, user, sizeof(msg->header)) ||
 	    copy_from_user(msg->data, user + sizeof(msg->header), msg->body_size))
 		goto free;
-	msg->header.reserved = 0;
 	err = MACH_SEND_INVALID_HEADER;
 	if (msg->header.bits & ~MACH_MSGH_BITS_USER)
 		goto free;
@@ -454,24 +526,67 @@ static u32 queue_message(struct mach_message *msg, ktime_t *deadline)
 
 /* Receiving */
 
-/* Give the rights of a message to the receiver: names replace them */
-static u32 insert_rights(struct mach_space *space, struct mach_message *msg)
+/*
+ * A receiver that does not expect a guarded port loses it, and gets a null one in
+ * a descriptor that it knows
+ */
+static void drop_guarded_ports(struct mach_message *msg)
+{
+	struct mach_descriptor *desc;
+	unsigned int i;
+
+	for (i = 0; i < msg->nr_descriptors; i++) {
+		desc = &msg->descriptors[i];
+		if (desc->type != MACH_MSG_GUARDED_PORT_DESCRIPTOR)
+			continue;
+		mach_right_drop(&desc->right);
+		*desc = (struct mach_descriptor){
+			.type = MACH_MSG_PORT_DESCRIPTOR,
+			.right.type = MACH_MSG_TYPE_MOVE_RECEIVE,
+		};
+	}
+}
+
+/* The new guard is the address of the message, and goes in the descriptor */
+static void make_guard(struct mach_port *port, struct mach_descriptor *desc,
+		       const void __user *user, bool returned)
+{
+	desc->address = 0;
+	if (IS_ERR_OR_NULL(port) || !(desc->deallocate & MACH_MSG_GUARD_FLAGS_IMMOVABLE_RECEIVE))
+		return;
+	/* It can be sent again if it comes back to its sender */
+	mach_port_set_guard(port, (unsigned long)user, returned ? 0 : MPG_IMMOVABLE_RECEIVE);
+	desc->address = (unsigned long)user;
+	desc->deallocate &= ~MACH_MSG_GUARD_FLAGS_UNGUARDED_ON_SEND;
+}
+
+/*
+ * Give the rights of a message to the receiver: names replace them. This is also
+ * for a sender who gets a message @returned.
+ */
+static u32 insert_rights(struct mach_space *space, struct mach_message *msg,
+			 const void __user *user, bool returned)
 {
 	struct mach_descriptor *desc;
 	struct mach_right *rights;
 	unsigned int i, j, count;
+	struct mach_port *port;
 	u32 err = 0, *names;
 
 	for (i = 0; i < msg->nr_descriptors; i++) {
 		desc = &msg->descriptors[i];
 		rights = mach_descriptor_rights(desc, &count);
 		names = desc->ports ? desc->data : &desc->name;
-		if (desc->type == MACH_MSG_PORT_DESCRIPTOR)
+		if (mach_descriptor_is_port(desc))
 			desc->disposition = desc->right.type;
 		else if (desc->type == MACH_MSG_OOL_PORTS_DESCRIPTOR)
 			desc->disposition = taken_type(desc->disposition);
 		for (j = 0; j < count; j++) {
-			if (mach_right_insert(space, &rights[j], &names[j])) {
+			port = rights[j].port;
+			if (!mach_right_insert(space, &rights[j], &names[j])) {
+				if (desc->type == MACH_MSG_GUARDED_PORT_DESCRIPTOR)
+					make_guard(port, desc, user, returned);
+			} else {
 				mach_right_drop(&rights[j]);
 				names[j] = MACH_PORT_NULL;
 				err = MACH_RCV_BODY_ERROR | MACH_MSG_IPC_SPACE;
@@ -491,7 +606,7 @@ static u32 map_out_of_line(struct mach_message *msg)
 
 	for (i = 0; i < msg->nr_descriptors; i++) {
 		desc = &msg->descriptors[i];
-		if (desc->type == MACH_MSG_PORT_DESCRIPTOR)
+		if (mach_descriptor_is_port(desc))
 			continue;
 		address = 0;
 		size = out_of_line_size(desc);
@@ -587,6 +702,20 @@ static u32 copy_out(struct mach_message *msg, void __user *user,
 	return 0;
 }
 
+/* Whoever does not ask for the voucher does not see that there is one */
+static void give_voucher(struct mach_space *space, struct mach_message *msg)
+{
+	struct mach_msg_header *header = &msg->header;
+
+	header->voucher = MACH_PORT_NULL;
+	if (!MACH_MSGH_BITS_VOUCHER(header->bits))
+		return;
+	if (mach_right_insert(space, &msg->voucher, &header->voucher))
+		mach_right_drop(&msg->voucher);
+	header->bits = (header->bits & ~MACH_MSGH_BITS_VOUCHER_MASK) |
+		       MACH_MSG_TYPE_MOVE_SEND << 16;
+}
+
 /*
  * A message that could not be sent goes back to its sender, who can send it
  * again: the rights and the memory in it may have new names and addresses.
@@ -597,13 +726,14 @@ static void return_message(struct mach_space *space, struct mach_message *msg,
 	struct mach_msg_header *header = &msg->header;
 
 	mach_lock();
-	header->bits = (header->bits & MACH_MSGH_BITS_COMPLEX) |
+	header->bits = (header->bits & (MACH_MSGH_BITS_COMPLEX | MACH_MSGH_BITS_VOUCHER_MASK)) |
 		       MACH_MSGH_BITS(msg->dest.type, msg->reply.type);
 	if (mach_right_insert(space, &msg->dest, &header->remote_port))
 		header->remote_port = MACH_PORT_NULL;
 	if (mach_right_insert(space, &msg->reply, &header->local_port))
 		header->local_port = MACH_PORT_NULL;
-	insert_rights(space, msg);
+	give_voucher(space, msg);
+	insert_rights(space, msg, user, true);
 	mach_right_drop(&msg->dest);
 	mach_right_drop(&msg->reply);
 	mach_unlock();
@@ -632,9 +762,13 @@ static u32 send(struct mach_space *space, void __user *user, u32 size, bool noti
 	return err;
 }
 
-/* Wait for a message that fits. If it does not, *@size gets the size it needs. */
+/*
+ * Wait for a message that fits. If it does not, *@size gets the size it needs and
+ * *@from_name the port that has it.
+ */
 static u32 dequeue_message(struct mach_space *space, u32 name, u32 option, u32 *size,
-			   u32 trailer, ktime_t *deadline, struct mach_message **ret)
+			   u32 trailer, ktime_t *deadline, struct mach_message **ret,
+			   u32 *from_name)
 {
 	struct mach_port *port, *from;
 	struct mach_message *msg;
@@ -676,8 +810,10 @@ static u32 dequeue_message(struct mach_space *space, u32 name, u32 option, u32 *
 	}
 	finish_wait(&port->receivers, &wait);
 
-	if (!err)
+	if (!err) {
 		msg = list_first_entry(&from->messages, struct mach_message, node);
+		*from_name = from == port ? name : mach_port_name(space, from);
+	}
 	if (!err && (u64)user_size(msg) + trailer > *size) {
 		err = MACH_RCV_TOO_LARGE;
 		*size = user_size(msg);
@@ -687,7 +823,7 @@ static u32 dequeue_message(struct mach_space *space, u32 name, u32 option, u32 *
 		from->nr_messages--;
 		msg->seqno = from->seqno++;
 		msg->context = from->context;
-		msg->name = from == port ? name : mach_port_name(space, from);
+		msg->name = *from_name;
 		*ret = msg;
 		if (from != port)
 			mach_set_rotate(port, from);
@@ -714,19 +850,25 @@ static u32 receive(struct mach_space *space, void __user *user, u32 option, u32 
 	struct mach_message *msg = NULL;
 	struct mach_msg_trailer trailer;
 	struct mach_msg_header *header;
-	u32 err, err2, trailer_len = trailer_size(option), needed = size;
+	u32 err, err2, trailer_len = trailer_size(option), needed = size, from;
 
-	err = dequeue_message(space, name, option, &needed, trailer_len, deadline, &msg);
+	err = dequeue_message(space, name, option, &needed, trailer_len, deadline, &msg,
+			      &from);
 	if (!msg) {
+		struct mach_msg_header __user *to = user;
+
 		/* The message is still there, for a second try with more space */
 		if (err == MACH_RCV_TOO_LARGE &&
-		    put_user(needed, &((struct mach_msg_header __user *)user)->size))
+		    (put_user(needed, &to->size) ||
+		     (option & MACH_RCV_LARGE_IDENTITY && put_user(from, &to->local_port))))
 			return MACH_RCV_INVALID_DATA;
 		return err;
 	}
 
 	header = &msg->header;
-	header->bits = (header->bits & MACH_MSGH_BITS_COMPLEX) |
+	if (!(option & MACH_RCV_VOUCHER))
+		header->bits &= ~MACH_MSGH_BITS_VOUCHER_MASK;
+	header->bits = (header->bits & (MACH_MSGH_BITS_COMPLEX | MACH_MSGH_BITS_VOUCHER_MASK)) |
 		       MACH_MSGH_BITS(msg->reply.type, msg->dest.type);
 	header->local_port = msg->name;
 
@@ -754,7 +896,11 @@ static u32 receive(struct mach_space *space, void __user *user, u32 option, u32 
 		header->remote_port = MACH_PORT_NULL;
 		err = err ?: MACH_RCV_BODY_ERROR | MACH_MSG_IPC_SPACE;
 	}
-	err2 = insert_rights(space, msg);
+	give_voucher(space, msg);
+	mach_right_drop(&msg->voucher);
+	if (!(option & MACH_RCV_GUARDED_DESC))
+		drop_guarded_ports(msg);
+	err2 = insert_rights(space, msg, user, false);
 	err = err ?: err2;
 	mach_unlock();
 
