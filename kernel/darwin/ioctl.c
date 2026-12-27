@@ -10,6 +10,7 @@
 #include <linux/err.h>
 #include <linux/file.h>
 #include <linux/fs.h>
+#include <linux/major.h>
 #include <linux/sched/signal.h>
 #include <linux/security.h>
 #include <linux/sockios.h>
@@ -51,7 +52,6 @@ static const struct {
 	{ D_IO('t', 110),	TCXONC, TCOON },	/* TIOCSTART */
 	{ D_IO('t', 111),	TCXONC, TCOOFF },	/* TIOCSTOP */
 	{ D_IOW('t', 112, 4),	TIOCPKT },
-	{ D_IO('t', 113),	TIOCNOTTY },
 	{ D_IOW('t', 114, 1),	TIOCSTI },
 	{ D_IOR('t', 115, 4),	TIOCOUTQ },
 	{ D_IOW('t', 118, 4),	TIOCSPGRP },
@@ -63,6 +63,11 @@ static const struct {
 #define D_TIOCFLUSH		D_IOW('t', 16, 4)
 #define D_FREAD			1
 #define D_FWRITE		2
+
+#define D_TIOCNOTTY		D_IO('t', 113)
+#define D_TIOCPTYUNLK		D_IO('t', 82)
+#define D_TIOCPTYGNAME		D_IOR('t', 83, 128)
+#define D_TIOCPTYGRANT		D_IO('t', 84)
 
 #define D_TIOCGETA		19
 #define D_TIOCSETA		20
@@ -166,6 +171,79 @@ static s64 set_termios(struct tty_struct *tty, struct darwin_call *call, int nr)
 	return tty_set_termios(tty, &kterm);
 }
 
+/* The terminal of an open file, or NULL */
+static struct tty_struct *file_tty_struct(struct file *file)
+{
+	if (!IS_ENABLED(CONFIG_TTY) || file->f_op->unlocked_ioctl != tty_ioctl)
+		return NULL;
+	return ((struct tty_file_private *)file->private_data)->tty;
+}
+
+/* Whether this is what opening /dev/ptmx gives */
+static bool is_ptmx(const struct tty_struct *tty)
+{
+	return tty && tty->driver->type == TTY_DRIVER_TYPE_PTY &&
+	       tty->driver->major == UNIX98_PTY_MASTER_MAJOR;
+}
+
+/*
+ * grantpt(), unlockpt() and ptsname(), on the master of a pseudo-terminal.
+ *
+ * The slaves are /dev/ttysNNN in XNU, and those of devpts here.
+ */
+static s64 ptmx_ioctl(struct darwin_call *call, u32 cmd)
+{
+	struct tty_struct *tty;
+	char name[128] = {};
+
+	CLASS(fd, f)(call->args[0]);
+	if (fd_empty(f))
+		return -EBADF;
+	tty = file_tty_struct(fd_file(f));
+	if (!is_ptmx(tty))
+		return -ENOTTY;
+
+	switch (cmd) {
+	case D_TIOCPTYGRANT:
+		/* devpts has given the slave to who opened the master */
+		return 0;
+	case D_TIOCPTYUNLK:
+		clear_bit(TTY_PTY_LOCK, &tty->flags);
+		return 0;
+	default:
+		snprintf(name, sizeof(name), "/dev/pts/%d", tty->index);
+		return copy_to_user((void __user *)(unsigned long)call->args[2],
+				    name, sizeof(name)) ? -EFAULT : 0;
+	}
+}
+
+/*
+ * Whether a read() that fails with EIO is at the end of what a pseudo-terminal
+ * had to say, because its slave is closed. XNU returns 0 there.
+ */
+bool darwin_pty_ended(int fd)
+{
+	struct tty_struct *tty;
+
+	CLASS(fd, f)(fd);
+	if (fd_empty(f))
+		return false;
+	tty = file_tty_struct(fd_file(f));
+	return is_ptmx(tty) && test_bit(TTY_OTHER_CLOSED, &tty->flags);
+}
+
+/* The leader of a session cannot give up its terminal */
+static s64 give_up_tty(struct darwin_call *call)
+{
+	if (current->signal->leader) {
+		CLASS(fd, f)(call->args[0]);
+
+		if (!fd_empty(f) && file_tty_struct(fd_file(f)))
+			return -EINVAL;
+	}
+	return linux_ioctl(call, TIOCNOTTY, 0);
+}
+
 /* Libc uses the first of these for isatty() */
 static s64 termios_ioctl(struct darwin_call *call, int nr)
 {
@@ -183,9 +261,9 @@ static s64 termios_ioctl(struct darwin_call *call, int nr)
 	if (ret)
 		return ret;
 
-	if (!IS_ENABLED(CONFIG_TTY) || file->f_op->unlocked_ioctl != tty_ioctl)
+	tty = file_tty_struct(file);
+	if (!tty)
 		return -ENOTTY;
-	tty = ((struct tty_file_private *)file->private_data)->tty;
 	if (tty->driver->type == TTY_DRIVER_TYPE_PTY &&
 	    tty->driver->subtype == PTY_TYPE_MASTER)
 		tty = tty->link;
@@ -207,8 +285,16 @@ s64 darwin_ioctl(struct darwin_call *call)
 		return linux_ioctl(call, same_arg[i].native, call->args[2]);
 	}
 
-	if (cmd == D_TIOCFLUSH)
+	switch (cmd) {
+	case D_TIOCFLUSH:
 		return tty_flush(call);
+	case D_TIOCNOTTY:
+		return give_up_tty(call);
+	case D_TIOCPTYGRANT:
+	case D_TIOCPTYUNLK:
+	case D_TIOCPTYGNAME:
+		return ptmx_ioctl(call, cmd);
+	}
 	if (cmd == D_IOR('t', D_TIOCGETA, termios_size))
 		return termios_ioctl(call, D_TIOCGETA);
 	for (int nr = D_TIOCSETA; nr <= D_TIOCSETAF; nr++)

@@ -370,6 +370,20 @@ static s64 linux_fcntl(struct darwin_call *call, int cmd, u64 arg)
 	return darwin_linux_syscall(false, DARWIN_NR64(fcntl), call->args);
 }
 
+static s64 darwin_read(struct darwin_call *call)
+{
+	s64 ret = LINUX_CALL(call, read);
+
+	return ret == -EIO && darwin_pty_ended(call->args[0]) ? 0 : ret;
+}
+
+static s64 darwin_readv(struct darwin_call *call)
+{
+	s64 ret = LINUX_CALL(call, readv);
+
+	return ret == -EIO && darwin_pty_ended(call->args[0]) ? 0 : ret;
+}
+
 /* Whether a write to a pipe without readers only fails, for this open file */
 static void assign_no_sigpipe(struct file *file, bool val)
 {
@@ -1220,7 +1234,7 @@ static s64 darwin_csops(struct darwin_call *call)
 static const struct darwin_sysent darwin_sysent[] = {
 	[1]	= LINUX("i", exit_group),
 	[2]	= HANDLER("", darwin_sys_fork),
-	[3]	= LINUX("ipp", read),
+	[3]	= HANDLER("ipp", darwin_read),
 	[4]	= LINUX("ipp", write),
 	[5]	= HANDLER("pii", darwin_open),
 	[6]	= HANDLER("i", darwin_close),
@@ -1301,7 +1315,7 @@ static const struct darwin_sysent darwin_sysent[] = {
 	[111]	= HANDLER("i", darwin_sigsuspend),
 	[116]	= HANDLER("pp", darwin_gettimeofday),
 	[117]	= HANDLER("ip", darwin_getrusage),
-	[120]	= LINUX("ipi", readv),
+	[120]	= HANDLER("ipi", darwin_readv),
 	[121]	= LINUX("ipi", writev),
 	[123]	= LINUX2("iii", fchown32, fchown),
 	[124]	= LINUX("ii", fchmod),
@@ -1404,7 +1418,7 @@ static const struct darwin_sysent darwin_sysent[] = {
 	[372]	= LINUX("", gettid),
 	[381]	= HANDLER("pip", darwin_mac_syscall),
 	/* The _nocancel variants only differ by pthread cancellation */
-	[396]	= LINUX("ipp", read),
+	[396]	= HANDLER("ipp", darwin_read),
 	[397]	= LINUX("ipp", write),
 	[398]	= HANDLER("pii", darwin_open),
 	[399]	= HANDLER("i", darwin_close),
@@ -1414,7 +1428,7 @@ static const struct darwin_sysent darwin_sysent[] = {
 	[407]	= HANDLER("ipppp", darwin_select),
 	[408]	= LINUX("i", fsync),
 	[410]	= HANDLER("i", darwin_sigsuspend),
-	[411]	= LINUX("ipi", readv),
+	[411]	= HANDLER("ipi", darwin_readv),
 	[412]	= LINUX("ipi", writev),
 	[414]	= HANDLER("ippq", darwin_pread),
 	[415]	= HANDLER("ippq", darwin_pwrite),

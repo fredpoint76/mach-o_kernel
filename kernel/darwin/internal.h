@@ -225,6 +225,7 @@ s64 darwin_sysctl(struct darwin_call *call);
 s64 darwin_gethostuuid(struct darwin_call *call);
 int darwin_sysctl_result(struct darwin_call *call, const void *data, size_t size);
 s64 darwin_ioctl(struct darwin_call *call);
+bool darwin_pty_ended(int fd);
 s64 darwin_getdirentries(struct darwin_call *call);
 s64 darwin_getdirentries64(struct darwin_call *call);
 s64 darwin_statfs(struct darwin_call *call);
