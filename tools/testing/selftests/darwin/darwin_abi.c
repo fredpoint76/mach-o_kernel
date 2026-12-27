@@ -424,7 +424,9 @@ static void test_processes(void)
 /* The platform call has what it does in the fourth argument */
 #define PLATFORM(nr, a, b)	trap(-0x80000000L, a, b, 0L, nr)
 #define SET_DATA(value)		PLATFORM(2L, P(value), 0L)
-#define DATA_LONG(value)	asm volatile("mrs %0, tpidrro_el0; ldr %0, [%0]" : "=r" (value))
+/* The low bits are the processor */
+#define DATA_LONG(value)	asm volatile("mrs %0, tpidrro_el0; and %0, %0, #~7;" \
+					     "ldr %0, [%0]" : "=r" (value))
 #else
 #define SET_DATA(value)		MACHDEP(3, P(value))
 #define DATA_LONG(value)	asm volatile("mov %%gs:0, %0" : "=r" (value))
@@ -785,6 +787,15 @@ static long sysctl_name(const char *name, void *old, long *oldlen)
 	return trap_cf ? -ret : 0;
 }
 
+static int processors(void)
+{
+	long size = 4;
+	int value = 0;
+
+	sysctl_name("hw.ncpu", &value, &size);
+	return value;
+}
+
 static void test_sysctl(void)
 {
 	static char buf[256];
@@ -1058,8 +1069,8 @@ static void test_commpage(void)
 	check("version", *(u16 *)COMMPAGE(0x1e), 3);
 	check("NEON, TLS", caps & 0x580, 0x580);
 	check("low capabilities", *(u32 *)COMMPAGE(0x20), (u32)caps);
-	check("processors", caps >> 16 & 0xff, 1);
-	check("active processors", *(u8 *)COMMPAGE(0x34), 1);
+	check("processors", caps >> 16 & 0xff, processors());
+	check("active processors", *(u8 *)COMMPAGE(0x34), processors());
 	check("page shift", *(u8 *)COMMPAGE(0x25), 14);
 	check("page shift of the kernel", *(u8 *)COMMPAGE(0x37), 14);
 	check("memory", *(u64 *)COMMPAGE(0x38) >> 20 > 200, 1);
@@ -1203,8 +1214,8 @@ static void test_commpage(void)
 	check("signature", same((char *)COMMPAGE(0), COMMPAGE_SIGNATURE), 1);
 	check("version", *(u16 *)COMMPAGE(0x1e), 11);
 	check("SSE2", caps & 4, 4);
-	check("processors", caps >> 16 & 0xff, 1);
-	check("active processors", *(u8 *)COMMPAGE(0x34), 1);
+	check("processors", caps >> 16 & 0xff, processors());
+	check("active processors", *(u8 *)COMMPAGE(0x34), processors());
 	check("memory", *(u64 *)COMMPAGE(0x38) >> 20 > 200, 1);
 	check("line", *(u16 *)COMMPAGE(0x26) >= 32, 1);
 
