@@ -301,6 +301,8 @@ int darwin_get_path(int fd, u64 uaddr);
 #define DARWIN_F_FULLFSYNC	51
 #define DARWIN_F_ADDSIGS	59
 #define DARWIN_F_ADDFILESIGS	61
+#define DARWIN_F_SETNOSIGPIPE	73
+#define DARWIN_F_GETNOSIGPIPE	74
 #define DARWIN_F_DUPFD_CLOEXEC	67
 
 #define DARWIN_F_RDLCK		1
