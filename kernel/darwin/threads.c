@@ -55,10 +55,13 @@
 #define FEATURE_CTL		0x04		/* bsdthread_ctl() */
 #define FEATURE_SET_SELF	0x08		/* and its CTL_SET_SELF */
 #define FEATURE_MAINTENANCE	0x10		/* that quality of service */
+#define FEATURE_KEVENT		0x40		/* threads that come with events */
+#define FEATURE_WORKLOOP	0x80
 #define FEATURE_DEFAULT_QOS	0x40000000
 
 #define FEATURES		(FEATURE_DISPATCH | FEATURE_FINE_PRIORITY | FEATURE_CTL | \
-				 FEATURE_SET_SELF | FEATURE_MAINTENANCE | FEATURE_DEFAULT_QOS)
+				 FEATURE_SET_SELF | FEATURE_MAINTENANCE | FEATURE_KEVENT | \
+				 FEATURE_WORKLOOP | FEATURE_DEFAULT_QOS)
 
 /* Commands of bsdthread_ctl() */
 #define CTL_OVERRIDE_START	0x40
@@ -109,7 +112,9 @@ enum qos {
 #define WORKQ_SETCONC		8
 #define WORKQ_NEW_INTERFACE	0x10
 #define WORKQ_REQUEST_THREADS	0x20
+#define WORKQ_KEVENT_RETURN	0x40
 #define WORKQ_MANAGER_PRIORITY	0x80
+#define WORKQ_WORKLOOP_RETURN	0x100
 #define WORKQ_SHOULD_NARROW	0x200
 #define WORKQ_SETUP_DISPATCH	0x400
 
@@ -202,6 +207,26 @@ static enum qos priority_qos(u32 priority)
 static u32 qos_priority(enum qos qos)
 {
 	return 1U << (PRIORITY_QOS_SHIFT + qos - 1) | 0xff;
+}
+
+int darwin_priority_queue(u32 priority)
+{
+	enum qos qos = priority_qos(priority);
+
+	return qos ? QOS_USER_INTERACTIVE - qos : -1;
+}
+
+bool darwin_priority_overcommit(u32 priority)
+{
+	return priority & PRIORITY_OVERCOMMIT;
+}
+
+/* Without how far below the quality of service it is */
+u32 darwin_priority_normalize(u32 priority)
+{
+	enum qos qos = priority_qos(priority);
+
+	return qos ? qos_priority(qos) | (priority & PRIORITY_OVERCOMMIT) : 0;
 }
 
 /*
@@ -465,11 +490,13 @@ struct workq_thread {
 	struct task_struct	*task;
 	unsigned long		base;		/* guard page */
 	u64			item;
+	struct darwin_thread_request *request;	/* if a queue of events needs it */
 	u32			port;
 	bool			active;
 	bool			overcommit;	/* item not counted in nr_active */
 	bool			arrived;	/* it has asked for its first item */
 	bool			reused;		/* it has already run an item */
+	bool			restarted;	/* a return whose changes have been made */
 	unsigned long		switches;	/* at the last workq_check() */
 	u64			runtime;
 };
@@ -493,6 +520,8 @@ static void workq_init(struct darwin_workq *wq)
 {
 	spin_lock_init(&wq->lock);
 	INIT_LIST_HEAD(&wq->idle);
+	INIT_LIST_HEAD(&wq->events);
+	INIT_LIST_HEAD(&wq->overcommit_events);
 	hash_init(wq->threads);
 	INIT_DELAYED_WORK(&wq->check, workq_check);
 	for (int i = 0; i < WORKQ_QUEUES; i++)
@@ -535,6 +564,12 @@ static unsigned int workq_limit(struct darwin_workq *wq)
 		if (wq->items[i].count)
 			limit = max(limit, wq->concurrency[i]);
 	}
+	if (!list_empty(&wq->events)) {
+		struct darwin_thread_request *request =
+			list_first_entry(&wq->events, struct darwin_thread_request, link);
+
+		limit = max(limit, wq->concurrency[request->queue]);
+	}
 	return limit;
 }
 
@@ -546,12 +581,46 @@ static unsigned int workq_room(struct darwin_workq *wq)
 	return limit > wq->nr_active ? limit - wq->nr_active : 0;
 }
 
+/* Whether something can run now, if it had a thread */
+static bool workq_can_run(struct darwin_workq *wq)
+{
+	return wq->nr_overcommit || (wq->nr_items && workq_room(wq));
+}
+
+static void workq_bind(struct workq_thread *t, struct darwin_thread_request *request)
+{
+	list_del_init(&request->link);
+	request->thread = t;
+	t->request = request;
+	t->item = request_item(request->queue) | request->upcall;
+	if (request->overcommit && !(request->upcall & DARWIN_UPCALL_MANAGER))
+		t->item |= UPCALL_OVERCOMMIT;
+	t->active = true;
+	t->overcommit = request->overcommit;
+}
+
 /* Give the next item to a thread that is not active */
 static void workq_take(struct darwin_workq *wq, struct workq_thread *t)
 {
+	struct darwin_thread_request *request;
+
+	request = list_first_entry_or_null(&wq->overcommit_events, struct darwin_thread_request, link);
+	if (request) {
+		wq->nr_overcommit--;
+		workq_bind(t, request);
+		return;
+	}
+	request = list_first_entry_or_null(&wq->events, struct darwin_thread_request, link);
+
 	for (int i = 0; i < WORKQ_QUEUES; i++) {
 		struct darwin_workq_items *items = &wq->items[i];
 
+		if (request && request->queue <= i) {
+			wq->nr_items--;
+			wq->nr_active++;
+			workq_bind(t, request);
+			return;
+		}
 		if (!items->count)
 			continue;
 		if (wq->requests) {
@@ -579,6 +648,20 @@ static struct workq_thread *workq_pop_idle(struct darwin_workq *wq)
 		wq->nr_idle--;
 	}
 	return t;
+}
+
+/* Give what can run to idle threads. They have to do the rest themselves. */
+static void workq_wake_idle(struct darwin_workq *wq)
+{
+	struct workq_thread *t;
+
+	while (workq_can_run(wq)) {
+		t = workq_pop_idle(wq);
+		if (!t)
+			break;
+		workq_take(wq, t);
+		wake_up_process(t->task);
+	}
 }
 
 static void workq_stop_active(struct darwin_workq *wq, struct workq_thread *t)
@@ -612,7 +695,7 @@ static void workq_check(struct work_struct *work)
 	struct workq_thread *t;
 	int bucket;
 
-	guard(spinlock)(&wq->lock);
+	guard(spinlock_irq)(&wq->lock);
 	if (!wq->nr_items)
 		return;
 
@@ -666,7 +749,7 @@ static int workq_create(struct darwin_process *process, bool abi32, const u64 *i
 	/* It asks for an item with a system call, as this one can be restarted */
 	darwin_arch_start_workq(t->task, abi32);
 
-	scoped_guard(spinlock, &wq->lock)
+	scoped_guard(spinlock_irq, &wq->lock)
 		hash_add(wq->threads, &t->hash, (unsigned long)t->task);
 	wake_up_new_task(t->task);
 	return 0;
@@ -674,7 +757,7 @@ static int workq_create(struct darwin_process *process, bool abi32, const u64 *i
 err_free:
 	kfree(t);
 err_count:
-	scoped_guard(spinlock, &wq->lock) {
+	scoped_guard(spinlock_irq, &wq->lock) {
 		wq->nr_threads--;
 		if (!item)
 			wq->nr_starting--;
@@ -682,31 +765,29 @@ err_count:
 	return ret;
 }
 
-/* Get the items that wait running, as far as possible */
+/*
+ * Get the items that wait running, as far as possible. An event can come when no
+ * thread of the process is there to create one, so one is kept for the next.
+ */
 static int workq_run(struct darwin_process *process, bool abi32)
 {
 	struct darwin_workq *wq = &process->workq;
-	struct workq_thread *t;
 	int ret;
 
 	for (;;) {
-		scoped_guard(spinlock, &wq->lock) {
-			unsigned int room, want;
+		scoped_guard(spinlock_irq, &wq->lock) {
+			unsigned int want;
 
-			while (wq->nr_items && workq_room(wq)) {
-				t = workq_pop_idle(wq);
-				if (!t)
-					break;
-				workq_take(wq, t);
-				wake_up_process(t->task);
+			workq_wake_idle(wq);
+			want = wq->nr_overcommit + wq->has_events;
+			if (wq->nr_items) {
+				schedule_delayed_work(&wq->check,
+						      msecs_to_jiffies(WORKQ_CHECK_MS));
+				/* If not all of them can run, one more, for workq_check() */
+				want += min(wq->nr_items, workq_room(wq) + 1);
 			}
-			if (!wq->nr_items)
+			if (!want)
 				return 0;
-
-			schedule_delayed_work(&wq->check, msecs_to_jiffies(WORKQ_CHECK_MS));
-			/* If not all of them can run, one more, for workq_check() */
-			room = workq_room(wq);
-			want = min(wq->nr_items, room + 1);
 			if (wq->nr_idle + wq->nr_starting >= want ||
 			    wq->nr_threads >= DARWIN_WORKQ_MAX_THREADS)
 				return 0;
@@ -725,7 +806,7 @@ static int workq_overcommit(struct darwin_process *process, bool abi32, u64 item
 	struct darwin_workq *wq = &process->workq;
 	struct workq_thread *t;
 
-	scoped_guard(spinlock, &wq->lock) {
+	scoped_guard(spinlock_irq, &wq->lock) {
 		t = workq_pop_idle(wq);
 		if (t) {
 			t->item = item;
@@ -758,7 +839,7 @@ static int workq_add(struct darwin_process *process, bool abi32, u64 item,
 			return ret;
 	}
 
-	scoped_guard(spinlock, &wq->lock) {
+	scoped_guard(spinlock_irq, &wq->lock) {
 		items = &wq->items[priority];
 		if (items->count == WORKQ_MAX_ITEMS)
 			return -ENOMEM;
@@ -775,7 +856,7 @@ static int workq_add(struct darwin_process *process, bool abi32, u64 item,
 	 * there are any. Otherwise take it back, unless a later call has added
 	 * another one and now has to deal with this.
 	 */
-	guard(spinlock)(&wq->lock);
+	guard(spinlock_irq)(&wq->lock);
 	if (wq->nr_threads && ret != -ERESTARTNOINTR)
 		return 0;
 	if (!items->count ||
@@ -810,7 +891,7 @@ static int workq_request(struct darwin_process *process, u32 count, u32 priority
 	}
 	if (!count)
 		return 0;
-	scoped_guard(spinlock, &wq->lock) {
+	scoped_guard(spinlock_irq, &wq->lock) {
 		wq->items[queue].count += count;
 		wq->nr_items += count;
 	}
@@ -819,12 +900,112 @@ static int workq_request(struct darwin_process *process, u32 count, u32 priority
 		return 0;
 
 	/* A signal comes first. If no thread remains to see the request, do it again. */
-	guard(spinlock)(&wq->lock);
+	guard(spinlock_irq)(&wq->lock);
 	if (wq->nr_threads || wq->items[queue].count < count)
 		return 0;
 	wq->items[queue].count -= count;
 	wq->nr_items -= count;
 	return ret;
+}
+
+/*
+ * Requests of queues of events
+ */
+
+/* The current process has events for its pool from now on */
+int darwin_workq_use_events(struct darwin_process *process)
+{
+	struct darwin_workq *wq = &process->workq;
+	int ret;
+
+	if (!process->workq_start)
+		return -EINVAL;
+	WRITE_ONCE(wq->open, true);
+	WRITE_ONCE(wq->requests, true);
+	WRITE_ONCE(wq->has_events, true);
+	/* A signal comes first, and there may be no thread later */
+	ret = workq_run(process, false);
+	return ret == -ERESTARTNOINTR || !READ_ONCE(wq->nr_threads) ? ret : 0;
+}
+
+static void workq_unlist(struct darwin_workq *wq, struct darwin_thread_request *request)
+{
+	list_del_init(&request->link);
+	if (request->overcommit)
+		wq->nr_overcommit--;
+	else
+		wq->nr_items--;
+}
+
+/*
+ * A queue needs a thread, unless it already has one. It can ask again, with other
+ * values, as long as it waits. Can be called from any context.
+ */
+void darwin_workq_request(struct darwin_process *process, struct darwin_thread_request *request,
+			  unsigned int queue, bool overcommit)
+{
+	struct darwin_workq *wq = &process->workq;
+	struct darwin_thread_request *next;
+	struct list_head *head;
+
+	guard(spinlock_irqsave)(&wq->lock);
+	if (request->thread)
+		return;
+	if (!list_empty(&request->link)) {
+		if (request->queue == queue && request->overcommit == overcommit)
+			return;
+		workq_unlist(wq, request);
+	}
+	request->queue = queue;
+	request->overcommit = overcommit;
+
+	head = overcommit ? &wq->overcommit_events : &wq->events;
+	list_for_each_entry(next, head, link) {
+		if (next->queue > queue)
+			break;
+	}
+	list_add_tail(&request->link, &next->link);
+	if (overcommit)
+		wq->nr_overcommit++;
+	else
+		wq->nr_items++;
+
+	workq_wake_idle(wq);
+	if (wq->nr_items)
+		schedule_delayed_work(&wq->check, msecs_to_jiffies(WORKQ_CHECK_MS));
+}
+
+/* The queue no longer waits for a thread. This does not matter to one it has. */
+void darwin_workq_withdraw(struct darwin_process *process, struct darwin_thread_request *request)
+{
+	guard(spinlock_irqsave)(&process->workq.lock);
+	if (!list_empty(&request->link))
+		workq_unlist(&process->workq, request);
+}
+
+/* The thread that the queue has no longer is for it */
+void darwin_workq_unbind(struct darwin_process *process, struct darwin_thread_request *request)
+{
+	guard(spinlock_irqsave)(&process->workq.lock);
+	request->thread->request = NULL;
+	request->thread = NULL;
+}
+
+bool darwin_workq_serves(struct darwin_process *process, struct darwin_thread_request *request,
+			 struct pid *thread)
+{
+	guard(spinlock_irqsave)(&process->workq.lock);
+	return request->thread && task_pid(request->thread->task) == thread;
+}
+
+/* The request that the current thread is for, or NULL */
+struct darwin_thread_request *darwin_workq_bound(struct darwin_process *process)
+{
+	struct workq_thread *t;
+
+	guard(spinlock_irq)(&process->workq.lock);
+	t = workq_current(&process->workq);
+	return t ? t->request : NULL;
 }
 
 /* Whether more threads run than there should be, for one that could stop */
@@ -833,7 +1014,7 @@ static int workq_should_narrow(struct darwin_workq *wq, u32 priority)
 	enum qos qos = priority_qos(priority);
 	struct workq_thread *t;
 
-	guard(spinlock)(&wq->lock);
+	guard(spinlock_irq)(&wq->lock);
 	t = workq_current(wq);
 	if (!t || t->overcommit || !qos)
 		return -EINVAL;
@@ -863,28 +1044,58 @@ static void workq_block_signals(void)
 	set_current_blocked(&set);
 }
 
-/*
- * The current thread of the pool wants an item. Returns to the function of Libc
- * with one, or to the caller with 0 if there is none for a while: Libc ends the
- * thread then.
- */
-static s64 workq_next(struct darwin_call *call)
+static unsigned long workq_stack_top(struct workq_thread *t)
 {
-	struct darwin_process *process = registered_process();
+	return t->base + GUARD_SIZE + WORKQ_STACK_SIZE;
+}
+
+/* Where a thread finds its events: at the top of its stack */
+static unsigned long workq_event_list(struct workq_thread *t)
+{
+	return workq_stack_top(t) - DARWIN_KEVENT_LIST * sizeof(struct darwin_kevent_qos);
+}
+
+/* Go to the function of Libc, with an item. @count is a number of events, or UPCALL_EXIT. */
+static void workq_upcall(struct darwin_call *call, struct darwin_process *process,
+			 struct workq_thread *t, int count)
+{
+	bool requests = process->workq.requests, reused = t->reused;
 	struct darwin_thread_regs regs = {};
+
+	t->reused = true;
+	if (!reused)
+		t->port = darwin_mach_trap(MACH_THREAD_SELF, current_pt_regs());
+
+	regs.ip = process->workq_start;
+	regs.sp = workq_stack_top(t);
+	regs.args[0] = regs.sp;
+	regs.args[1] = t->port;
+	regs.args[2] = t->base + GUARD_SIZE;
+	regs.args[3] = requests ? 0 : t->item;
+	regs.args[4] = requests ? t->item | (reused ? UPCALL_REUSE : 0) : reused;
+	regs.args[5] = count;
+	if (requests && !reused && process->tsd_offset) {
+		regs.data = regs.args[0] + process->tsd_offset;
+		regs.args[4] |= UPCALL_DATA_SET;
+	}
+	if (t->request) {
+		regs.args[3] = workq_event_list(t);
+		/* The identifier of a workloop comes just before the events */
+		regs.sp = round_down(regs.args[3] - sizeof(u64), 16);
+	}
+	darwin_arch_start_thread(&regs, call->abi32);
+	call->keep_regs = true;
+}
+
+/*
+ * The current thread of the pool waits for an item. Returns 1 with one, 2 if
+ * Libc has to end the thread, and 0 if it has never heard of it.
+ */
+static int workq_wait(struct darwin_workq *wq, struct workq_thread *t)
+{
 	ktime_t timeout = WORKQ_IDLE_NS;
-	struct darwin_workq *wq;
-	struct workq_thread *t;
-	bool more, reused, ends = false;
 
-	if (!process)
-		return -EINVAL;
-	wq = &process->workq;
-
-	scoped_guard(spinlock, &wq->lock) {
-		t = workq_current(wq);
-		if (!t)
-			return -EINVAL;
+	scoped_guard(spinlock_irq, &wq->lock) {
 		if (t->arrived) {
 			workq_stop_active(wq, t);
 		} else {
@@ -892,14 +1103,13 @@ static s64 workq_next(struct darwin_call *call)
 			if (!t->active)
 				wq->nr_starting--;
 		}
-		if (!t->active && wq->nr_items && workq_room(wq))
+		if (!t->active && workq_can_run(wq))
 			workq_take(wq, t);
 		if (!t->active) {
 			list_add(&t->idle, &wq->idle);
 			wq->nr_idle++;
 		}
 	}
-	workq_block_signals();
 
 	for (;;) {
 		bool expired = false;
@@ -909,9 +1119,9 @@ static s64 workq_next(struct darwin_call *call)
 			expired = !schedule_hrtimeout(&timeout, HRTIMER_MODE_REL);
 		__set_current_state(TASK_RUNNING);
 
-		guard(spinlock)(&wq->lock);
+		guard(spinlock_irq)(&wq->lock);
 		if (t->active)
-			break;
+			return 1;
 		if (signal_pending(current)) {
 			list_del_init(&t->idle);
 			wq->nr_idle--;
@@ -919,49 +1129,101 @@ static s64 workq_next(struct darwin_call *call)
 		}
 		if (expired) {
 			timeout = WORKQ_IDLE_NS;
-			/* workq_check() may need it */
-			if (wq->nr_items && wq->nr_idle == 1)
+			/* workq_check() may need it, or an event */
+			if ((wq->nr_items || wq->has_events) && wq->nr_idle == 1)
 				continue;
 			list_del_init(&t->idle);
 			wq->nr_idle--;
 			if (!wq->requests || !t->reused)
 				return 0;
 			/* Libc no longer expects to return from the call */
-			ends = true;
 			t->item = request_item(qos_queue(QOS_DEFAULT));
+			return 2;
+		}
+	}
+}
+
+/*
+ * The current thread of the pool wants an item. Returns to the function of Libc
+ * with one, or to the caller with 0 if there is none for a while: Libc ends the
+ * thread then.
+ */
+static s64 workq_next(struct darwin_call *call)
+{
+	struct darwin_process *process = registered_process();
+	struct darwin_workq *wq;
+	struct workq_thread *t;
+	int ret;
+
+	if (!process)
+		return -EINVAL;
+	wq = &process->workq;
+	scoped_guard(spinlock_irq, &wq->lock)
+		t = workq_current(wq);
+	if (!t)
+		return -EINVAL;
+	workq_block_signals();
+
+	do {
+		ret = workq_wait(wq, t);
+		if (ret <= 0)
+			return ret;
+		if (ret == 2) {
+			workq_upcall(call, process, t, UPCALL_EXIT);
+			return 0;
+		}
+		if (READ_ONCE(wq->nr_items) || READ_ONCE(wq->has_events))
+			workq_run(process, call->abi32);
+		if (!DARWIN_MACOS11 || !t->request)
 			break;
-		}
-	}
+		/* Some other thread may have dealt with the events in between */
+		ret = darwin_kqueue_deliver(process, t->request, 0, 0, workq_event_list(t));
+		if (ret < 0)
+			return ret;
+	} while (!ret);
 
-	scoped_guard(spinlock, &wq->lock) {
-		more = wq->nr_items;
-		reused = t->reused;
-		t->reused = true;
-	}
-	if (more && !ends)
-		workq_run(process, call->abi32);
-	if (!reused)
-		t->port = darwin_mach_trap(MACH_THREAD_SELF, current_pt_regs());
-
-	regs.ip = process->workq_start;
-	regs.sp = t->base + GUARD_SIZE + WORKQ_STACK_SIZE;
-	regs.args[0] = regs.sp;
-	regs.args[1] = t->port;
-	regs.args[2] = t->base + GUARD_SIZE;
-	regs.args[3] = t->item;
-	regs.args[4] = reused;
-	if (wq->requests) {
-		regs.args[3] = 0;
-		regs.args[4] = t->item | (reused ? UPCALL_REUSE : 0);
-		regs.args[5] = ends ? UPCALL_EXIT : 0;
-		if (!reused && process->tsd_offset) {
-			regs.data = regs.args[0] + process->tsd_offset;
-			regs.args[4] |= UPCALL_DATA_SET;
-		}
-	}
-	darwin_arch_start_thread(&regs, call->abi32);
-	call->keep_regs = true;
+	workq_upcall(call, process, t, t->request ? ret : 0);
 	return 0;
+}
+
+/*
+ * The current thread of the pool is done with what it had. If it is for a queue
+ * of events, it gives changes for it, and goes on with the next events.
+ */
+static s64 workq_return(struct darwin_call *call)
+{
+	struct darwin_process *process = registered_process();
+	u64 changes = call->args[1];
+	int nr_changes = call->args[2], ret;
+	struct darwin_workq *wq;
+	struct workq_thread *t;
+
+	if (!process)
+		return -EINVAL;
+	wq = &process->workq;
+	scoped_guard(spinlock_irq, &wq->lock)
+		t = workq_current(wq);
+	if (!t)
+		return -EINVAL;
+	if (t->restarted)
+		nr_changes = 0;
+	t->restarted = false;
+	if (changes && nr_changes && !t->request)
+		return -EINVAL;
+	if (t->request) {
+		ret = darwin_kqueue_deliver(process, t->request, changes, changes ? nr_changes : 0,
+					    workq_event_list(t));
+		if (ret < 0)
+			return ret;
+		if (ret) {
+			workq_block_signals();
+			workq_upcall(call, process, t, ret);
+			return 0;
+		}
+	}
+	ret = workq_next(call);
+	t->restarted = ret == -ERESTARTNOINTR;
+	return ret;
 }
 
 /* The current thread exits, and leaves the pool if it belongs to one */
@@ -974,13 +1236,17 @@ static void workq_thread_exit(bool abi32)
 	if (!process)
 		return;
 	wq = &process->workq;
-	scoped_guard(spinlock, &wq->lock) {
+	scoped_guard(spinlock_irq, &wq->lock) {
 		t = workq_current(wq);
 		if (!t)
 			return;
 		/* Ended by another thread before it asked for an item */
 		if (!t->arrived && !t->active)
 			wq->nr_starting--;
+	}
+	if (DARWIN_MACOS11 && t->request)
+		darwin_kqueue_unbind(process, t->request);
+	scoped_guard(spinlock_irq, &wq->lock) {
 		workq_stop_active(wq, t);
 		hash_del(&t->hash);
 		wq->nr_threads--;
@@ -1005,7 +1271,7 @@ s64 darwin_workq_start(struct darwin_call *call)
 		return ret;
 
 	/* There was nothing to do: Libc has never heard of this thread */
-	scoped_guard(spinlock, &process->workq.lock)
+	scoped_guard(spinlock_irq, &process->workq.lock)
 		base = workq_current(&process->workq)->base;
 	workq_thread_exit(call->abi32);
 	vm_munmap(base, GUARD_SIZE + WORKQ_STACK_SIZE + process->pthread_size);
@@ -1057,12 +1323,12 @@ s64 darwin_workq_kernreturn(struct darwin_call *call)
 				 priority & ~WORKQ_OVERCOMMIT,
 				 priority & WORKQ_OVERCOMMIT);
 	case WORKQ_RETURN:
-		return workq_next(call);
+		return DARWIN_MACOS11 ? workq_return(call) : workq_next(call);
 	case WORKQ_SETCONC:
 		if (priority > WORKQ_ALL_PRIORITIES)
 			return -EINVAL;
 		count = clamp(count, 1U, min(num_online_cpus(), DARWIN_WORKQ_MAX_ACTIVE));
-		scoped_guard(spinlock, &wq->lock) {
+		scoped_guard(spinlock_irq, &wq->lock) {
 			for (int i = 0; i < WORKQ_PRIORITIES; i++) {
 				if (i == priority || priority == WORKQ_ALL_PRIORITIES)
 					wq->concurrency[i] = count;
@@ -1074,6 +1340,9 @@ s64 darwin_workq_kernreturn(struct darwin_call *call)
 		return -EINVAL;
 
 	switch ((int)call->args[0]) {
+	case WORKQ_KEVENT_RETURN:
+	case WORKQ_WORKLOOP_RETURN:
+		return workq_return(call);
 	case WORKQ_REQUEST_THREADS:
 		return workq_request(process, count, priority);
 	case WORKQ_MANAGER_PRIORITY:
@@ -1115,7 +1384,7 @@ static bool is_workq_thread(void)
 
 	if (!process)
 		return false;
-	guard(spinlock)(&process->workq.lock);
+	guard(spinlock_irq)(&process->workq.lock);
 	return workq_current(&process->workq);
 }
 
@@ -1126,7 +1395,7 @@ static void workq_set_overcommit(bool overcommit)
 	struct darwin_workq *wq = &process->workq;
 	struct workq_thread *t;
 
-	scoped_guard(spinlock, &wq->lock) {
+	scoped_guard(spinlock_irq, &wq->lock) {
 		t = workq_current(wq);
 		if (!t->active || t->overcommit == overcommit)
 			return;
@@ -1137,6 +1406,20 @@ static void workq_set_overcommit(bool overcommit)
 		workq_run(process, false);
 }
 
+/* The current thread of the pool has its events, and lets another one have the next */
+static int thread_unbind(void)
+{
+	struct darwin_process *process = registered_process();
+	struct darwin_thread_request *request = darwin_workq_bound(process);
+
+	if (!DARWIN_MACOS11 || !request)
+		return -EALREADY;
+	if (request->upcall & (DARWIN_UPCALL_MANAGER | DARWIN_UPCALL_WORKLOOP))
+		return -EINVAL;
+	darwin_kqueue_unbind(process, request);
+	return 0;
+}
+
 /*
  * What a thread says about itself. Nothing comes from the quality of service: a
  * normal user could lower the priority of a thread, but not raise it again.
@@ -1145,16 +1428,17 @@ static void workq_set_overcommit(bool overcommit)
 static int thread_set_self(u32 priority, u32 flags)
 {
 	bool workq = is_workq_thread();
+	int ret = 0;
 
 	if (flags & SELF_KEVENT_UNBIND)
-		return workq ? -EALREADY : -EINVAL;
+		ret = workq ? thread_unbind() : -EINVAL;
 	if ((flags & SELF_QOS) && !priority_qos(priority))
 		return -EINVAL;
 	if ((flags & SELF_QOS) && workq)
 		workq_set_overcommit(priority & PRIORITY_OVERCOMMIT);
 	if ((flags & (SELF_FIXED_PRIORITY | SELF_TIMESHARE)) && workq)
 		return -EOPNOTSUPP;
-	return 0;
+	return ret;
 }
 
 /* The overrides lend a priority to a thread that others wait for */

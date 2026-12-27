@@ -20,8 +20,6 @@
 #include <linux/darwin.h>
 #include <linux/file.h>
 #include <linux/fs.h>
-#include <linux/hashtable.h>
-#include <linux/hrtimer.h>
 #include <linux/module.h>
 #include <linux/net.h>
 #include <linux/pid.h>
@@ -34,91 +32,21 @@
 
 #include <asm/ioctls.h>
 
-#include "internal.h"
-
-struct kqueue {
-	struct darwin_process	*process;
-	struct list_head	link;		/* in process->kqueues */
-	struct mutex		mutex;		/* protects the knotes */
-	DECLARE_HASHTABLE(knotes, 6);
-	spinlock_t		lock;		/* protects the ready list */
-	struct list_head	ready;
-	wait_queue_head_t	wait;
-};
-
-struct knote;
-
-struct filter {
-	bool	is_fd;
-	int	(*attach)(struct knote *kn);
-	void	(*detach)(struct knote *kn);
-	/* The knote exists already and has new values. Optional. */
-	int	(*touch)(struct knote *kn, const struct darwin_kevent *change);
-	/*
-	 * Complete @ev and return 1 if there is an event, 0 if not. @scratch is
-	 * a place for an int in user memory, or NULL to only have the answer,
-	 * which must leave the state as it is.
-	 */
-	int	(*event)(struct knote *kn, struct darwin_kevent *ev,
-			 int __user *scratch);
-	/* The event has been reported */
-	void	(*done)(struct knote *kn);
-};
-
-struct knote {
-	struct hlist_node	hash;
-	struct list_head	ready;
-	struct kqueue		*kq;
-	const struct filter	*filter;
-	/* The values given by the program */
-	struct darwin_kevent	want;
-	bool			disabled;
-	union {
-		struct {
-			struct file		*file;
-			struct list_head	waits;
-			__poll_t		mask;
-			bool			failed;
-		} fd;
-		struct {
-			struct hrtimer		timer;
-			ktime_t			period;
-			bool			expired;
-		} timer;
-		struct {
-			struct pid		*pid;
-			struct wait_queue_entry	wait;
-			int			status;
-			bool			exited;
-			atomic_t		notes;
-			u32			reported;
-		} proc;
-		struct {
-			struct pid		*pid;
-			struct wait_queue_entry	wait;
-			u32			sig;	/* Linux number */
-			atomic_t		count;
-			int			reported;
-		} signal;
-		struct {
-			const struct darwin_mach_ops *ops;
-			void			*set;
-			struct wait_queue_entry	wait;
-		} mach;
-		struct {
-			bool			triggered;
-		} user;
-	};
-};
+#include "kqueue.h"
 
 /* Can be called from any context */
-static void knote_activate(struct knote *kn)
+void knote_activate(struct knote *kn)
 {
 	struct kqueue *kq = kn->kq;
 
 	scoped_guard(spinlock_irqsave, &kq->lock) {
+		/* Its source is looked at once it is enabled */
+		if (kn->disabled)
+			return;
 		if (list_empty(&kn->ready))
-			list_add_tail(&kn->ready, &kq->ready);
+			list_add_tail(&kn->ready, &kn->bucket->ready);
+		if (DARWIN_MACOS11 && kq->kind != KQUEUE_FILE)
+			kqueue_request_thread(kn->bucket);
 	}
 	wake_up_poll(&kq->wait, EPOLLIN | EPOLLRDNORM);
 }
@@ -328,10 +256,17 @@ static enum hrtimer_restart timer_fire(struct hrtimer *timer)
 
 static int timer_start(struct knote *kn)
 {
-	u64 unit, ns;
+	u32 flags = kn->want.fflags;
+	clockid_t clock = CLOCK_MONOTONIC;
+	u64 unit, ns, leeway = 0;
 
-	switch (kn->want.fflags & (DARWIN_NOTE_SECONDS | DARWIN_NOTE_USECONDS |
-				   DARWIN_NOTE_NSECONDS)) {
+	if (!DARWIN_MACOS11)
+		flags &= ~DARWIN_NOTE_MACHTIME;
+	else if (flags & DARWIN_NOTE_CONTINUOUS)
+		clock = CLOCK_BOOTTIME;
+
+	switch (flags & (DARWIN_NOTE_SECONDS | DARWIN_NOTE_USECONDS |
+			 DARWIN_NOTE_NSECONDS | DARWIN_NOTE_MACHTIME)) {
 	case 0:
 		unit = NSEC_PER_MSEC;
 		break;
@@ -342,6 +277,7 @@ static int timer_start(struct knote *kn)
 		unit = NSEC_PER_USEC;
 		break;
 	case DARWIN_NOTE_NSECONDS:
+	case DARWIN_NOTE_MACHTIME:	/* the unit is what mach_timebase_info() says */
 		unit = 1;
 		break;
 	default:
@@ -352,22 +288,29 @@ static int timer_start(struct knote *kn)
 
 	kn->timer.period = 0;
 	kn->timer.expired = false;
-	if (kn->want.fflags & DARWIN_NOTE_ABSOLUTE) {
+	if (flags & DARWIN_NOTE_ABSOLUTE) {
 		/* A date, but later changes of the clock do not count */
 		u64 now = ktime_get_real_ns();
 
+		if (flags & DARWIN_NOTE_MACHTIME)
+			now = clock == CLOCK_BOOTTIME ? ktime_get_boottime_ns() : ktime_get_ns();
 		ns = ns > now ? ns - now : 0;
+	} else if (DARWIN_MACOS11 && kn->want.data < 0) {
+		ns = 0;		/* at once, and only then */
 	} else if (!(kn->want.flags & DARWIN_EV_ONESHOT)) {
 		kn->timer.period = ns;
 	}
-	hrtimer_start(&kn->timer.timer, ns, HRTIMER_MODE_REL);
+	if (DARWIN_MACOS11 && (flags & DARWIN_NOTE_LEEWAY) &&
+	    check_mul_overflow(kn->want.ext[1], unit, &leeway))
+		leeway = 0;
+	hrtimer_setup(&kn->timer.timer, timer_fire, clock, HRTIMER_MODE_REL);
+	hrtimer_start_range_ns(&kn->timer.timer, ns, min(leeway, NSEC_PER_SEC), HRTIMER_MODE_REL);
 	return 0;
 }
 
 static int timer_attach(struct knote *kn)
 {
 	kn->want.flags |= DARWIN_EV_CLEAR;
-	hrtimer_setup(&kn->timer.timer, timer_fire, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
 	return timer_start(kn);
 }
 
@@ -381,6 +324,7 @@ static int timer_touch(struct knote *kn, const struct darwin_kevent *change)
 	hrtimer_cancel(&kn->timer.timer);
 	kn->want.fflags = change->fflags;
 	kn->want.data = change->data;
+	kn->want.ext[1] = change->ext[1];
 	return timer_start(kn);
 }
 
@@ -391,9 +335,10 @@ static int timer_event(struct knote *kn, struct darwin_kevent *ev,
 		return 0;
 
 	/* How many times it has expired */
+	ev->ext[0] = 0;
 	ev->data = 1;
 	if (kn->timer.period) {
-		ktime_t late = ktime_sub(ktime_get(),
+		ktime_t late = ktime_sub(hrtimer_cb_get_time(&kn->timer.timer),
 					 hrtimer_get_expires(&kn->timer.timer));
 
 		ev->data += max_t(s64, ktime_divns(late, kn->timer.period), 0);
@@ -674,8 +619,11 @@ static const struct filter signal_filter = {
 };
 
 /*
- * EVFILT_MACHPORT: a port set that has a message
+ * EVFILT_MACHPORT: a port set that has a message, or for macOS 11 a port
  */
+
+#define MACH_RCV_MSG		0x00000002
+#define MACH_RCV_TOO_LARGE	0x10004004
 
 static int mach_wake(struct wait_queue_entry *entry, unsigned int mode, int sync,
 		     void *key)
@@ -709,15 +657,30 @@ static void mach_detach(struct knote *kn)
 static int mach_event(struct knote *kn, struct darwin_kevent *ev,
 		      int __user *scratch)
 {
-	u32 port = 0;
-	int ret = kn->mach.ops->set_ready(kn->mach.set, kn->want.ident, &port);
+	u32 port = 0, size = 0;
+	int ret = kn->mach.ops->set_ready(kn->mach.set, kn->want.ident, &port, &size);
 
 	if (ret < 0) {
 		/* The set is gone */
+		if (DARWIN_MACOS11 && kn->tell_vanished) {
+			kn->last = DARWIN_EV_VANISHED;
+			ev->flags = DARWIN_EV_DISPATCH2 | DARWIN_EV_ONESHOT | kn->last;
+			return 1;
+		}
 		ev->flags |= DARWIN_EV_EOF | DARWIN_EV_ONESHOT;
 		return 1;
 	}
 	ev->data = port;
+	/*
+	 * The program can ask for the message itself. Say that it is too large to
+	 * come with the event: the program then receives it, with a buffer of that
+	 * size.
+	 */
+	if (DARWIN_MACOS11 && ret && (kn->want.fflags & MACH_RCV_MSG)) {
+		ev->fflags = MACH_RCV_TOO_LARGE;
+		ev->ext[0] = 0;
+		ev->ext[1] = size;
+	}
 	return ret;
 }
 
@@ -727,8 +690,36 @@ static const struct filter mach_filter = {
 	.event	= mach_event,
 };
 
+/*
+ * EVFILT_MEMORYSTATUS: the memory never runs low in a way that a program is told.
+ * Every one that has dispatch queues asks.
+ */
+
+static int quiet_attach(struct knote *kn)
+{
+	return 0;
+}
+
+static void quiet_detach(struct knote *kn)
+{
+}
+
+static int quiet_event(struct knote *kn, struct darwin_kevent *ev, int __user *scratch)
+{
+	return 0;
+}
+
+static const struct filter quiet_filter = {
+	.attach	= quiet_attach,
+	.detach	= quiet_detach,
+	.event	= quiet_event,
+};
+
 static const struct filter *find_filter(s16 filter)
 {
+	if (DARWIN_MACOS11 && filter == DARWIN_EVFILT_MEMORYSTATUS)
+		return &quiet_filter;
+
 	switch (filter) {
 	case DARWIN_EVFILT_READ:
 		return &read_filter;
@@ -745,7 +736,7 @@ static const struct filter *find_filter(s16 filter)
 	case DARWIN_EVFILT_MACHPORT:
 		return &mach_filter;
 	}
-	if (filter < 0 && filter >= DARWIN_EVFILT_LAST)
+	if (filter < 0 && filter >= (DARWIN_MACOS11 ? DARWIN_EVFILT_WORKLOOP : DARWIN_EVFILT_LAST))
 		return ERR_PTR(-EOPNOTSUPP);
 	return ERR_PTR(-EINVAL);
 }
@@ -754,11 +745,12 @@ static const struct filter *find_filter(s16 filter)
  * The queue. Everything below that takes a knote needs kq->mutex.
  */
 
-static void knote_drop(struct knote *kn)
+void knote_drop(struct knote *kn)
 {
 	struct kqueue *kq = kn->kq;
 
 	hash_del(&kn->hash);
+	kq->nr_knotes--;
 	kn->filter->detach(kn);
 	/* Nothing can activate it any more */
 	scoped_guard(spinlock_irq, &kq->lock)
@@ -766,15 +758,78 @@ static void knote_drop(struct knote *kn)
 	kfree(kn);
 }
 
-static struct knote *knote_find(struct kqueue *kq, s16 filter, u64 ident)
+/* Since OS X 10.10, some knotes have their udata as part of their identity */
+static bool same_identity(const struct darwin_kevent *a, const struct darwin_kevent *b)
+{
+	if (a->ident != b->ident || a->filter != b->filter)
+		return false;
+	if (!DARWIN_MACOS11 || !((a->flags | b->flags) & DARWIN_EV_UDATA_SPECIFIC))
+		return true;
+	return (a->flags & b->flags & DARWIN_EV_UDATA_SPECIFIC) && a->udata == b->udata;
+}
+
+struct knote *knote_find(struct kqueue *kq, const struct darwin_kevent *change)
 {
 	struct knote *kn;
 
-	hash_for_each_possible(kq->knotes, kn, hash, ident) {
-		if (kn->want.ident == ident && kn->want.filter == filter)
+	hash_for_each_possible(kq->knotes, kn, hash, change->ident) {
+		if (same_identity(&kn->want, change))
 			return kn;
 	}
 	return NULL;
+}
+
+static struct kqueue_bucket *priority_bucket(struct kqueue *kq, u32 priority)
+{
+	int queue = darwin_priority_queue(priority);
+
+	if (kq->kind != KQUEUE_POOL)
+		return &kq->bucket[0];
+	/* The last one is for what has none: a single thread manages it */
+	return &kq->bucket[queue < 0 ? WORKQ_QUEUES : queue];
+}
+
+/* A knote for filter->attach(), and then knote_insert() */
+struct knote *knote_alloc(struct kqueue *kq, const struct filter *filter,
+			  const struct darwin_kevent *change)
+{
+	struct knote *kn = kzalloc_obj(*kn, GFP_KERNEL_ACCOUNT);
+
+	if (!kn)
+		return NULL;
+	INIT_LIST_HEAD(&kn->ready);
+	kn->kq = kq;
+	kn->filter = filter;
+	kn->want = *change;
+	kn->want.qos = darwin_priority_normalize(change->qos);
+	kn->bucket = priority_bucket(kq, change->qos);
+	kn->disabled = change->flags & DARWIN_EV_DISABLE;
+	if (DARWIN_MACOS11) {
+		kn->tell_vanished = change->flags & DARWIN_EV_VANISHED;
+		kn->want.flags &= ~DARWIN_EV_VANISHED;
+	}
+	return kn;
+}
+
+void knote_insert(struct knote *kn)
+{
+	hash_add(kn->kq->knotes, &kn->hash, kn->want.ident);
+	kn->kq->nr_knotes++;
+}
+
+void knote_set_disabled(struct knote *kn, bool disabled)
+{
+	guard(spinlock_irq)(&kn->kq->lock);
+	kn->disabled = disabled;
+}
+
+/* To be followed by knote_activate() */
+void knote_set_priority(struct knote *kn, u32 priority)
+{
+	guard(spinlock_irq)(&kn->kq->lock);
+	kn->want.qos = darwin_priority_normalize(priority);
+	kn->bucket = priority_bucket(kn->kq, priority);
+	list_del_init(&kn->ready);
 }
 
 /* False if the descriptor has been closed, or is another file now */
@@ -785,36 +840,81 @@ static bool knote_has_fd(struct knote *kn)
 	return fd_file(f) == kn->fd.file;
 }
 
-static int kqueue_change(struct kqueue *kq, struct darwin_kevent *change)
+static int knote_touch(struct knote *kn, struct darwin_kevent *change)
 {
-	const struct filter *filter = find_filter(change->filter);
+	int ret = 0;
+
+	if (change->flags & DARWIN_EV_DISABLE)
+		knote_set_disabled(kn, true);
+	else if (change->flags & DARWIN_EV_ENABLE)
+		knote_set_disabled(kn, false);
+	/* The source is not there any more */
+	if (kn->last)
+		return 0;
+
+	kn->want.udata = change->udata;
+	if (DARWIN_MACOS11 && change->qos && kn->kq->kind != KQUEUE_FILE)
+		knote_set_priority(kn, change->qos);
+	if (kn->filter->touch) {
+		ret = kn->filter->touch(kn, change);
+	} else {
+		kn->want.fflags = change->fflags;
+		kn->want.data = change->data;
+	}
+	return ret;
+}
+
+/* A change that needs an existing knote, without one */
+static int no_knote(struct kqueue *kq, const struct filter *filter,
+		    const struct darwin_kevent *change)
+{
+	/* Both flags mean that it does not matter */
+	if (kq->kind == KQUEUE_WORKLOOP && (change->flags & DARWIN_EV_ADD))
+		return 0;
+	if (filter->is_fd && !DARWIN_MACOS11) {
+		CLASS(fd_raw, f)(change->ident);
+
+		if (change->ident > INT_MAX || fd_empty(f))
+			return -EBADF;
+	}
+	return -ENOENT;
+}
+
+/* @wait is only there if the current thread may wait because of the change */
+static int kqueue_change(struct kqueue *kq, struct darwin_kevent *change,
+			 struct workloop_wait *wait)
+{
+	const struct filter *filter;
 	struct knote *kn;
 	int ret = 0;
 
+	guard(mutex)(&kq->mutex);
+	if (DARWIN_MACOS11) {
+		if ((change->flags & DARWIN_EV_VANISHED) &&
+		    ((change->flags & DARWIN_EV_DISPATCH2) != DARWIN_EV_DISPATCH2 ||
+		     !(change->flags & DARWIN_EV_ADD)))
+			return -EINVAL;
+		if (change->filter == DARWIN_EVFILT_WORKLOOP)
+			return workloop_change(kq, change, wait);
+	}
+
+	filter = find_filter(change->filter);
 	if (IS_ERR(filter))
 		return PTR_ERR(filter);
+	kn = knote_find(kq, change);
+	/* There is no thread without a priority for a workloop */
+	if (kq->kind == KQUEUE_WORKLOOP &&
+	    !(change->flags & (DARWIN_EV_DISABLE | DARWIN_EV_DELETE)) &&
+	    darwin_priority_queue(kn ? kn->want.qos : change->qos) < 0)
+		return -ERANGE;
 
-	guard(mutex)(&kq->mutex);
-	kn = knote_find(kq, change->filter, change->ident);
 	if (!kn) {
-		if ((change->flags & (DARWIN_EV_ADD | DARWIN_EV_DELETE)) != DARWIN_EV_ADD) {
-			if (filter->is_fd) {
-				CLASS(fd_raw, f)(change->ident);
+		if ((change->flags & (DARWIN_EV_ADD | DARWIN_EV_DELETE)) != DARWIN_EV_ADD)
+			return no_knote(kq, filter, change);
 
-				if (change->ident > INT_MAX || fd_empty(f))
-					return -EBADF;
-			}
-			return -ENOENT;
-		}
-
-		kn = kzalloc_obj(*kn, GFP_KERNEL_ACCOUNT);
+		kn = knote_alloc(kq, filter, change);
 		if (!kn)
 			return -ENOMEM;
-		INIT_LIST_HEAD(&kn->ready);
-		kn->kq = kq;
-		kn->filter = filter;
-		kn->want = *change;
-		kn->disabled = change->flags & DARWIN_EV_DISABLE;
 		ret = filter->attach(kn);
 		if (ret) {
 			/* It may have been activated in between */
@@ -823,7 +923,7 @@ static int kqueue_change(struct kqueue *kq, struct darwin_kevent *change)
 			kfree(kn);
 			return ret;
 		}
-		hash_add(kq->knotes, &kn->hash, kn->want.ident);
+		knote_insert(kn);
 		/*
 		 * Pairs with darwin_kqueue_fd_closed(): a close() either finds the
 		 * knote or has already changed the descriptor.
@@ -832,22 +932,20 @@ static int kqueue_change(struct kqueue *kq, struct darwin_kevent *change)
 			knote_drop(kn);
 			return -EBADF;
 		}
+	} else if (change->flags & DARWIN_EV_DELETE) {
+		/*
+		 * Another thread may still deal with its last event. The knote goes
+		 * once that one is done, and enables it.
+		 */
+		if (DARWIN_MACOS11 && kn->disabled && !(change->flags & DARWIN_EV_ENABLE) &&
+		    (kn->want.flags & DARWIN_EV_DISPATCH2) == DARWIN_EV_DISPATCH2) {
+			kn->last = DARWIN_EV_DELETE;
+			return -EINPROGRESS;
+		}
+		knote_drop(kn);
+		return 0;
 	} else {
-		if (change->flags & DARWIN_EV_DELETE) {
-			knote_drop(kn);
-			return 0;
-		}
-		if (change->flags & DARWIN_EV_DISABLE)
-			kn->disabled = true;
-		else if (change->flags & DARWIN_EV_ENABLE)
-			kn->disabled = false;
-		kn->want.udata = change->udata;
-		if (filter->touch) {
-			ret = filter->touch(kn, change);
-		} else {
-			kn->want.fflags = change->fflags;
-			kn->want.data = change->data;
-		}
+		ret = knote_touch(kn, change);
 	}
 	knote_activate(kn);
 	return ret;
@@ -869,15 +967,57 @@ static int knote_event(struct knote *kn, struct darwin_kevent *ev,
 		.flags	= kn->want.flags,
 		.udata	= kn->want.udata,
 	};
+	if (DARWIN_MACOS11) {
+		ev->qos = kn->want.qos;
+		if (kn->last) {
+			ev->flags = DARWIN_EV_DISPATCH2 | DARWIN_EV_ONESHOT | kn->last;
+			return 1;
+		}
+		memcpy(ev->ext, kn->want.ext, sizeof(ev->ext));
+	}
 	return kn->filter->event(kn, ev, scratch);
 }
 
-static void __user *event_ptr(u64 uaddr, int index, bool abi32)
+/* What becomes of a knote whose event has been reported */
+static void knote_reported(struct knote *kn, const struct darwin_kevent *ev)
 {
-	size_t size = abi32 ? sizeof(struct darwin_kevent32) :
-			      sizeof(struct darwin_kevent64);
+	if (ev->flags & DARWIN_EV_ONESHOT) {
+		if (DARWIN_MACOS11 && !kn->last &&
+		    (kn->want.flags & DARWIN_EV_DISPATCH2) == DARWIN_EV_DISPATCH2) {
+			/* It goes once the program is done with the event */
+			kn->last = DARWIN_EV_DELETE;
+			knote_set_disabled(kn, true);
+			return;
+		}
+		knote_drop(kn);
+		return;
+	}
+	if (kn->filter->done)
+		kn->filter->done(kn);
+	if (kn->want.flags & DARWIN_EV_DISPATCH)
+		knote_set_disabled(kn, true);
+	else if (!(kn->want.flags & DARWIN_EV_CLEAR))
+		knote_activate(kn);
+}
 
-	return (void __user *)(unsigned long)(uaddr + index * size);
+static size_t event_size(enum kevent_layout layout)
+{
+	switch (layout) {
+	case KEVENT_32:
+		return sizeof(struct darwin_kevent32);
+	case KEVENT_64:
+		return sizeof(struct darwin_kevent64);
+	case KEVENT_64_EXT:
+		return sizeof(struct darwin_kevent64_ext);
+	case KEVENT_QOS:
+		break;
+	}
+	return sizeof(struct darwin_kevent_qos);
+}
+
+static void __user *event_ptr(u64 uaddr, int index, enum kevent_layout layout)
+{
+	return (void __user *)(unsigned long)(uaddr + index * event_size(layout));
 }
 
 #define CONVERT_KEVENT(to, from)		\
@@ -890,53 +1030,81 @@ static void __user *event_ptr(u64 uaddr, int index, bool abi32)
 		.udata	= (from).udata,		\
 	}
 
-static int get_event(struct darwin_kevent *ev, u64 uaddr, int index, bool abi32)
-{
-	void __user *from = event_ptr(uaddr, index, abi32);
-	struct darwin_kevent32 ev32;
-	struct darwin_kevent64 ev64;
+union user_kevent {
+	struct darwin_kevent32		ev32;
+	struct darwin_kevent64		ev64;
+	struct darwin_kevent64_ext	ext;
+	struct darwin_kevent_qos	qos;
+};
 
-	if (abi32) {
-		if (copy_from_user(&ev32, from, sizeof(ev32)))
-			return -EFAULT;
-		CONVERT_KEVENT(*ev, ev32);
-	} else {
-		if (copy_from_user(&ev64, from, sizeof(ev64)))
-			return -EFAULT;
-		CONVERT_KEVENT(*ev, ev64);
+static int get_event(struct darwin_kevent *ev, u64 uaddr, int index, enum kevent_layout layout)
+{
+	union user_kevent from;
+
+	if (copy_from_user(&from, event_ptr(uaddr, index, layout), event_size(layout)))
+		return -EFAULT;
+	switch (layout) {
+	case KEVENT_32:
+		CONVERT_KEVENT(*ev, from.ev32);
+		break;
+	case KEVENT_64:
+		CONVERT_KEVENT(*ev, from.ev64);
+		break;
+	case KEVENT_64_EXT:
+		CONVERT_KEVENT(*ev, from.ext);
+		memcpy(ev->ext, from.ext.ext, sizeof(from.ext.ext));
+		break;
+	case KEVENT_QOS:
+		CONVERT_KEVENT(*ev, from.qos);
+		ev->qos = from.qos.qos;
+		memcpy(ev->ext, from.qos.ext, sizeof(from.qos.ext));
+		break;
 	}
 	return 0;
 }
 
 static int put_event(const struct darwin_kevent *ev, u64 uaddr, int index,
-		     bool abi32)
+		     enum kevent_layout layout)
 {
-	void __user *to = event_ptr(uaddr, index, abi32);
-	struct darwin_kevent32 ev32;
-	struct darwin_kevent64 ev64;
+	union user_kevent to;
 
-	if (abi32) {
-		CONVERT_KEVENT(ev32, *ev);
-		return copy_to_user(to, &ev32, sizeof(ev32)) ? -EFAULT : 0;
+	switch (layout) {
+	case KEVENT_32:
+		CONVERT_KEVENT(to.ev32, *ev);
+		break;
+	case KEVENT_64:
+		CONVERT_KEVENT(to.ev64, *ev);
+		break;
+	case KEVENT_64_EXT:
+		CONVERT_KEVENT(to.ext, *ev);
+		memcpy(to.ext.ext, ev->ext, sizeof(to.ext.ext));
+		break;
+	case KEVENT_QOS:
+		CONVERT_KEVENT(to.qos, *ev);
+		to.qos.qos = ev->qos;
+		memcpy(to.qos.ext, ev->ext, sizeof(to.qos.ext));
+		break;
 	}
-	CONVERT_KEVENT(ev64, *ev);
-	return copy_to_user(to, &ev64, sizeof(ev64)) ? -EFAULT : 0;
+	return copy_to_user(event_ptr(uaddr, index, layout), &to, event_size(layout)) ?
+		-EFAULT : 0;
 }
 
 /* Put back the knotes that have not been looked at */
-static void kqueue_put_back(struct kqueue *kq, struct list_head *todo)
+static void kqueue_put_back(struct kqueue *kq, struct kqueue_bucket *bucket,
+			    struct list_head *todo)
 {
 	scoped_guard(spinlock_irq, &kq->lock) {
 		if (list_empty(todo))
 			return;
-		list_splice(todo, &kq->ready);
+		list_splice(todo, &bucket->ready);
 	}
 	/* Another thread may have found the list empty in between */
 	wake_up(&kq->wait);
 }
 
 /* Report up to @max events. Returns their number. */
-static int kqueue_scan(struct kqueue *kq, u64 uaddr, int max, bool abi32)
+int kqueue_scan(struct kqueue *kq, struct kqueue_bucket *bucket, u64 events, int max,
+		enum kevent_layout layout)
 {
 	struct darwin_kevent ev;
 	struct knote *kn;
@@ -945,7 +1113,7 @@ static int kqueue_scan(struct kqueue *kq, u64 uaddr, int max, bool abi32)
 
 	guard(mutex)(&kq->mutex);
 	scoped_guard(spinlock_irq, &kq->lock)
-		list_splice_init(&kq->ready, &todo);
+		list_splice_init(&bucket->ready, &todo);
 
 	while (count < max) {
 		scoped_guard(spinlock_irq, &kq->lock) {
@@ -956,9 +1124,9 @@ static int kqueue_scan(struct kqueue *kq, u64 uaddr, int max, bool abi32)
 		if (!kn)
 			break;
 
-		ret = knote_event(kn, &ev, event_ptr(uaddr, count, abi32));
+		ret = knote_event(kn, &ev, event_ptr(events, count, layout));
 		if (ret > 0)
-			ret = put_event(&ev, uaddr, count, abi32) ?: 1;
+			ret = put_event(&ev, events, count, layout) ?: 1;
 		if (ret < 0) {
 			/* Nothing is lost */
 			knote_activate(kn);
@@ -967,25 +1135,16 @@ static int kqueue_scan(struct kqueue *kq, u64 uaddr, int max, bool abi32)
 		if (!ret)
 			continue;
 		count++;
-
-		if (ev.flags & DARWIN_EV_ONESHOT) {
-			knote_drop(kn);
-			continue;
-		}
-		if (kn->filter->done)
-			kn->filter->done(kn);
-		if (kn->want.flags & DARWIN_EV_DISPATCH)
-			kn->disabled = true;
-		else if (!(kn->want.flags & DARWIN_EV_CLEAR))
-			knote_activate(kn);
+		knote_reported(kn, &ev);
 	}
 
-	kqueue_put_back(kq, &todo);
+	kqueue_put_back(kq, bucket, &todo);
 	return count ?: min(ret, 0);
 }
 
 static bool kqueue_has_event(struct kqueue *kq)
 {
+	struct kqueue_bucket *bucket = &kq->bucket[0];
 	struct darwin_kevent ev;
 	struct knote *kn;
 	LIST_HEAD(todo);
@@ -993,7 +1152,7 @@ static bool kqueue_has_event(struct kqueue *kq)
 
 	guard(mutex)(&kq->mutex);
 	scoped_guard(spinlock_irq, &kq->lock)
-		list_splice_init(&kq->ready, &todo);
+		list_splice_init(&bucket->ready, &todo);
 	while (!ret) {
 		scoped_guard(spinlock_irq, &kq->lock) {
 			kn = list_first_entry_or_null(&todo, struct knote, ready);
@@ -1010,7 +1169,7 @@ static bool kqueue_has_event(struct kqueue *kq)
 			}
 		}
 	}
-	kqueue_put_back(kq, &todo);
+	kqueue_put_back(kq, bucket, &todo);
 	return ret;
 }
 
@@ -1022,7 +1181,7 @@ static __poll_t kqueue_poll(struct file *file, struct poll_table_struct *pt)
 	return kqueue_has_event(kq) ? EPOLLIN | EPOLLRDNORM : 0;
 }
 
-static void kqueue_drop_all(struct kqueue *kq)
+void kqueue_drop_all(struct kqueue *kq)
 {
 	struct hlist_node *next;
 	struct knote *kn;
@@ -1057,6 +1216,28 @@ bool is_file_kqueue(struct file *file)
 	return file->f_op == &kqueue_fops;
 }
 
+struct kqueue *kqueue_alloc(struct darwin_process *process, enum kqueue_kind kind,
+			    unsigned int nr_buckets)
+{
+	struct kqueue *kq = kzalloc_flex(*kq, bucket, nr_buckets, GFP_KERNEL_ACCOUNT);
+
+	if (!kq)
+		return NULL;
+	kq->nr_buckets = nr_buckets;
+	kq->process = process;
+	kq->kind = kind;
+	mutex_init(&kq->mutex);
+	hash_init(kq->knotes);
+	spin_lock_init(&kq->lock);
+	init_waitqueue_head(&kq->wait);
+	for (int i = 0; i < nr_buckets; i++) {
+		kq->bucket[i].kq = kq;
+		INIT_LIST_HEAD(&kq->bucket[i].ready);
+		INIT_LIST_HEAD(&kq->bucket[i].request.link);
+	}
+	return kq;
+}
+
 s64 darwin_kqueue(struct darwin_call *call)
 {
 	struct darwin_process *process = darwin_process_get();
@@ -1065,17 +1246,11 @@ s64 darwin_kqueue(struct darwin_call *call)
 
 	if (!process)
 		return -ENOMEM;
-	kq = kzalloc_obj(*kq, GFP_KERNEL_ACCOUNT);
+	kq = kqueue_alloc(process, KQUEUE_FILE, 1);
 	if (!kq) {
 		darwin_process_put(process);
 		return -ENOMEM;
 	}
-	kq->process = process;
-	mutex_init(&kq->mutex);
-	hash_init(kq->knotes);
-	spin_lock_init(&kq->lock);
-	INIT_LIST_HEAD(&kq->ready);
-	init_waitqueue_head(&kq->wait);
 
 	/* First, as another thread can close the descriptor as soon as it exists */
 	scoped_guard(mutex, &process->lock)
@@ -1095,21 +1270,32 @@ s64 darwin_kqueue(struct darwin_call *call)
 void darwin_kqueue_fd_closed(int fd)
 {
 	struct darwin_process *process = smp_load_acquire(&current->signal->darwin);
+	struct kqueue *kq, *next_kq;
 	struct hlist_node *next;
-	struct kqueue *kq;
 	struct knote *kn;
 
 	if (!process || list_empty_careful(&process->kqueues))
 		return;
 
 	guard(mutex)(&process->lock);
-	list_for_each_entry(kq, &process->kqueues, link) {
-		guard(mutex)(&kq->mutex);
+	list_for_each_entry_safe(kq, next_kq, &process->kqueues, link) {
+		mutex_lock(&kq->mutex);
 		hash_for_each_possible_safe(kq->knotes, kn, next, hash, (u64)fd) {
-			if (kn->filter->is_fd && kn->want.ident == fd &&
-			    !knote_has_fd(kn))
+			if (!kn->filter->is_fd || kn->want.ident != fd || knote_has_fd(kn))
+				continue;
+			if (DARWIN_MACOS11 && kn->tell_vanished) {
+				kn->filter->detach(kn);
+				kn->filter = &quiet_filter;
+				if (!kn->last)
+					kn->last = DARWIN_EV_VANISHED;
+				knote_activate(kn);
+			} else {
 				knote_drop(kn);
+			}
 		}
+		mutex_unlock(&kq->mutex);
+		if (DARWIN_MACOS11 && kq->kind == KQUEUE_WORKLOOP)
+			workloop_free_unused(kq);
 	}
 }
 
@@ -1125,10 +1311,12 @@ void darwin_kqueue_release(struct darwin_process *process)
 	list_for_each_entry_safe(kq, next, &process->kqueues, link) {
 		list_del_init(&kq->link);
 		kqueue_drop_all(kq);
+		if (DARWIN_MACOS11 && kq->kind != KQUEUE_FILE)
+			kqueue_release_pool(kq);
 	}
 }
 
-static int get_timeout(u64 uaddr, bool abi32, ktime_t *end)
+int kqueue_get_timeout(u64 uaddr, bool abi32, ktime_t *end)
 {
 	const void __user *from = (const void __user *)(unsigned long)uaddr;
 	struct timespec64 ts;
@@ -1153,28 +1341,35 @@ static int get_timeout(u64 uaddr, bool abi32, ktime_t *end)
 }
 
 /* Apply the changes. Returns the number of events that tell their result. */
-static int kqueue_change_all(struct kqueue *kq, struct darwin_call *call)
+int kqueue_change_all(struct kqueue *kq, u64 changes, int nr_changes, u64 events, int nr_events,
+		      enum kevent_layout layout, struct workloop_wait *wait)
 {
-	int nchanges = call->args[2], nevents = call->args[4], count = 0;
 	struct darwin_kevent change;
-	int ret;
+	int count = 0, ret;
 
-	for (int i = 0; i < nchanges; i++) {
-		ret = get_event(&change, call->args[1], i, call->abi32);
+	for (int i = 0; i < nr_changes; i++) {
+		bool may_wait = wait && i == nr_changes - 1 && count < nr_events;
+
+		ret = get_event(&change, changes, i, layout);
 		if (ret)
 			return ret;
 		change.flags &= ~DARWIN_EV_SYSFLAGS;
-		ret = kqueue_change(kq, &change);
+		ret = kqueue_change(kq, &change, may_wait ? wait : NULL);
+		if (DARWIN_MACOS11 && !ret && may_wait && wait->kn)
+			ret = workloop_wait(wait, kq);
 		if (!ret && !(change.flags & DARWIN_EV_RECEIPT))
 			continue;
-		if (count >= nevents) {
+		if (count >= nr_events) {
 			if (ret)
 				return ret;
 			continue;
 		}
-		change.flags = DARWIN_EV_ERROR;
+		if (DARWIN_MACOS11)
+			change.flags |= DARWIN_EV_ERROR;
+		else
+			change.flags = DARWIN_EV_ERROR;
 		change.data = ret ? darwin_errno(-ret) : 0;
-		ret = put_event(&change, call->args[3], count++, call->abi32);
+		ret = put_event(&change, events, count++, layout);
 		if (ret)
 			return ret;
 		cond_resched();
@@ -1182,44 +1377,24 @@ static int kqueue_change_all(struct kqueue *kq, struct darwin_call *call)
 	return count;
 }
 
-s64 darwin_kevent(struct darwin_call *call)
+/* Wait for events until @end, which is 0 not to wait. Returns their number. */
+int kqueue_wait(struct kqueue *kq, struct kqueue_bucket *bucket, u64 events, int max,
+		enum kevent_layout layout, ktime_t end)
 {
-	CLASS(fd, f)(call->args[0]);
-	int nevents = call->args[4], ret;
-	ktime_t end = KTIME_MAX;
-	struct kqueue *kq;
-
-	if (fd_empty(f) || !is_file_kqueue(fd_file(f)))
-		return -EBADF;
-	kq = fd_file(f)->private_data;
-	/* On BSD, a child does not have the descriptors of its parent */
-	if (kq->process != current->signal->darwin)
-		return -EBADF;
-	if (nevents < 0)
-		return -EINVAL;
-
-	if (call->args[5]) {
-		ret = get_timeout(call->args[5], call->abi32, &end);
-		if (ret)
-			return ret;
-	}
-
-	ret = kqueue_change_all(kq, call);
-	if (ret || !nevents)
-		return ret;
+	int ret;
 
 	for (;;) {
 		DEFINE_WAIT(wait);
 		bool expired = false;
 
-		ret = kqueue_scan(kq, call->args[3], nevents, call->abi32);
+		ret = kqueue_scan(kq, bucket, events, max, layout);
 		if (ret || !end)
 			return ret;
 
 		prepare_to_wait(&kq->wait, &wait, TASK_INTERRUPTIBLE | TASK_FREEZABLE);
 		if (signal_pending(current))
 			ret = -EINTR;
-		else if (list_empty_careful(&kq->ready))
+		else if (list_empty_careful(&bucket->ready))
 			expired = !schedule_hrtimeout_range(end == KTIME_MAX ? NULL : &end,
 							    current->timer_slack_ns,
 							    HRTIMER_MODE_ABS);
@@ -1229,4 +1404,42 @@ s64 darwin_kevent(struct darwin_call *call)
 		if (expired)
 			end = 0;	/* a last look */
 	}
+}
+
+/* The queue that a descriptor is for, or NULL */
+struct kqueue *kqueue_from_file(struct file *file)
+{
+	struct kqueue *kq;
+
+	if (!file || !is_file_kqueue(file))
+		return NULL;
+	kq = file->private_data;
+	/* On BSD, a child does not have the descriptors of its parent */
+	return kq->process == current->signal->darwin ? kq : NULL;
+}
+
+s64 darwin_kevent(struct darwin_call *call)
+{
+	enum kevent_layout layout = call->abi32 ? KEVENT_32 : KEVENT_64;
+	CLASS(fd, f)(call->args[0]);
+	int nevents = call->args[4], ret;
+	ktime_t end = KTIME_MAX;
+	struct kqueue *kq = kqueue_from_file(fd_file(f));
+
+	if (!kq)
+		return -EBADF;
+	if (nevents < 0)
+		return -EINVAL;
+
+	if (call->args[5]) {
+		ret = kqueue_get_timeout(call->args[5], call->abi32, &end);
+		if (ret)
+			return ret;
+	}
+
+	ret = kqueue_change_all(kq, call->args[1], call->args[2], call->args[3], nevents,
+				layout, NULL);
+	if (ret || !nevents)
+		return ret;
+	return kqueue_wait(kq, &kq->bucket[0], call->args[3], nevents, layout, end);
 }

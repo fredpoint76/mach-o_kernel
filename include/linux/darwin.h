@@ -65,7 +65,7 @@ struct darwin_mach_ops {
 	struct pid *(*thread_pid)(u32 port);
 	/*
 	 * Look at a port set of the current process without receiving from it,
-	 * for kevent(). On success, *@set is a reference and @wait is in the
+	 * for kevent(). With CONFIG_DARWIN_MACOS11, this can be a port as well. On success, *@set is a reference and @wait is in the
 	 * queue of the set: it is woken when there may be a message, or when
 	 * the set is gone. Its function is called in atomic context, and must
 	 * not call back.
@@ -75,10 +75,11 @@ struct darwin_mach_ops {
 	 */
 	int (*set_watch)(u32 name, struct wait_queue_entry *wait, void **set);
 	/*
-	 * Returns 1 and the name of a member with a message, 0 if there is
-	 * none, or -ENOENT if @name is no longer this set.
+	 * Returns 1 with the name of a member that has a message and the size
+	 * of that one, 0 if there is none, or -ENOENT if @name is no longer
+	 * this set.
 	 */
-	int (*set_ready)(void *set, u32 name, u32 *port);
+	int (*set_ready)(void *set, u32 name, u32 *port, u32 *size);
 	/* This can be done by any process, even after the end of the first */
 	void (*set_unwatch)(void *set, struct wait_queue_entry *wait);
 	/*
