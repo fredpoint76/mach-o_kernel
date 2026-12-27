@@ -25,6 +25,7 @@
 #include <linux/sched/signal.h>
 #include <linux/sched/task.h>
 #include <linux/sched/task_stack.h>
+#include <linux/smp.h>
 #include <linux/slab.h>
 #include <linux/task_work.h>
 #include <linux/workqueue.h>
@@ -164,8 +165,10 @@ struct darwin_process *darwin_process_get(void)
 
 void darwin_process_put(struct darwin_process *process)
 {
-	if (refcount_dec_and_test(&process->ref))
+	if (refcount_dec_and_test(&process->ref)) {
+		kfree(process->restart);
 		kfree(process);
+	}
 }
 
 /* The program is gone, and all of its threads but this one */
@@ -1331,3 +1334,141 @@ int darwin_thread_state(struct pid *thread, u32 flavor, u32 *state, u32 *count)
 	return ret;
 }
 EXPORT_SYMBOL_GPL(darwin_thread_state);
+
+/*
+ * Code that starts over
+ *
+ * Objective-C reads its caches without a lock, in functions that can start over
+ * at any time. To free an old cache, it has the kernel move the threads that are
+ * in these functions to their start, where they read the address again.
+ */
+
+struct darwin_restart_ranges {
+	unsigned int			count;
+	struct darwin_restart_range	ranges[] __counted_by(count);
+};
+
+int darwin_set_restart_ranges(const struct darwin_restart_range *ranges, unsigned int count)
+{
+	struct darwin_restart_ranges *restart;
+	struct darwin_process *process;
+	int ret = 0;
+
+	if (get_nr_threads(current) != 1)
+		return -EOPNOTSUPP;
+	restart = kmalloc_flex(*restart, ranges, count, GFP_KERNEL_ACCOUNT);
+	if (!restart)
+		return -ENOMEM;
+	restart->count = count;
+	memcpy(restart->ranges, ranges, count * sizeof(*ranges));
+
+	process = darwin_process_get();
+	if (!process) {
+		kfree(restart);
+		return -ENOMEM;
+	}
+	if (process->restart) {
+		kfree(restart);
+		ret = -EOPNOTSUPP;
+	} else {
+		/* Only this thread is there to look at it */
+		process->restart = restart;
+	}
+	darwin_process_put(process);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(darwin_set_restart_ranges);
+
+void darwin_restart_range(struct pt_regs *regs)
+{
+	struct darwin_process *process = current->signal->darwin;
+	const struct darwin_restart_range *range;
+	u64 ip = instruction_pointer(regs);
+	unsigned int i;
+
+	if (!process || !process->restart)
+		return;
+	for (i = 0; i < process->restart->count; i++) {
+		range = &process->restart->ranges[i];
+		if (ip > range->start && ip - range->start < range->length) {
+			instruction_pointer_set(regs, range->start + range->recovery);
+			return;
+		}
+	}
+}
+
+static void restart_work(struct callback_head *work)
+{
+	kfree(work);
+	if (!(current->flags & PF_EXITING))
+		darwin_restart_range(current_pt_regs());
+}
+
+static void nothing(void *info)
+{
+}
+
+int darwin_restart_threads(void)
+{
+	struct darwin_process *process = current->signal->darwin;
+	struct callback_head *spare = NULL, *work;
+	struct task_struct *thread;
+	unsigned int i, count;
+	bool done;
+
+	if (!process || !process->restart)
+		return 0;
+	do {
+		/* With some more, for the threads that start meanwhile */
+		count = get_nr_threads(current) + 8;
+		for (i = 0; i < count; i++) {
+			work = kmalloc_obj(*work, GFP_KERNEL_ACCOUNT);
+			if (!work)
+				break;
+			work->next = spare;
+			spare = work;
+		}
+		if (!spare)
+			return -ENOMEM;
+
+		done = true;
+		rcu_read_lock();
+		for_each_thread(current, thread) {
+			if (thread == current)
+				continue;
+			/* It has one from before if it sleeps in the kernel */
+			work = task_work_cancel_func(thread, restart_work);
+			if (!work) {
+				work = spare;
+				if (!work) {
+					done = false;
+					break;
+				}
+				spare = work->next;
+			}
+			init_task_work(work, restart_work);
+			if (task_work_add(thread, work, TWA_RESUME)) {
+				/* It ends */
+				work->next = spare;
+				spare = work;
+			}
+		}
+		rcu_read_unlock();
+	} while (!done);
+
+	while (spare) {
+		work = spare;
+		spare = work->next;
+		kfree(work);
+	}
+
+	/*
+	 * A thread that is in the kernel looks for work when it leaves it. One that
+	 * is not will be there once its processor has handled this interrupt.
+	 */
+	preempt_disable();
+	smp_call_function(nothing, NULL, true);
+	preempt_enable();
+	return 0;
+}
+EXPORT_SYMBOL_GPL(darwin_restart_threads);

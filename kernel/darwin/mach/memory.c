@@ -159,7 +159,8 @@ int mach_memory_create(struct mach_space *space, struct mach_port *port, u64 *si
 	int ret;
 
 	if (permission & MAP_MEM_FLAGS & ~(MAP_MEM_ONLY | MAP_MEM_NAMED_CREATE |
-					   MAP_MEM_PURGABLE | MAP_MEM_NAMED_REUSE))
+					   MAP_MEM_PURGABLE | MAP_MEM_NAMED_REUSE |
+					   MAP_MEM_VM_COPY | MAP_MEM_VM_SHARE))
 		return KERN_INVALID_VALUE;
 	result->type = MACH_MSG_TYPE_MOVE_SEND;
 	if (mach_right_valid(parent) && parent->port->kind == MACH_PORT_MEMORY)
@@ -171,9 +172,17 @@ int mach_memory_create(struct mach_space *space, struct mach_port *port, u64 *si
 	    !len)
 		return KERN_INVALID_ARGUMENT;
 
-	if (permission & MAP_MEM_NAMED_CREATE) {
+	if (permission & MAP_MEM_VM_COPY) {
+		/* Whoever gets it can write to the copy, even if this can't be written */
+		ret = share_memory(space, port, start, len, PROT_READ, true, &shared);
+		if (ret)
+			return ret;
+		file = shared.file;
+		len = shared.len;
+		position = shared.offset;
+	} else if (permission & MAP_MEM_NAMED_CREATE) {
 		file = shmem_file_setup("darwin memory", len, mk_vma_flags(VMA_NORESERVE_BIT));
-	} else if (from && !(permission & MAP_MEM_NAMED_REUSE)) {
+	} else if (from && !(permission & (MAP_MEM_NAMED_REUSE | MAP_MEM_VM_SHARE))) {
 		if (start > from->memory.size || len > from->memory.size - start)
 			return KERN_INVALID_ARGUMENT;
 		if (permission & VM_PROT_IS_MASK)

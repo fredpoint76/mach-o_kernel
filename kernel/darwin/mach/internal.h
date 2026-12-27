@@ -202,6 +202,8 @@ struct mach_space {
 	struct mach_port	*task;
 	struct mach_port	*task_name;	/* NULL until it is asked for */
 	struct mach_right	bootstrap;
+	/* Whom to tell that the time was set, by kind of notification */
+	struct mach_right	calendar[HOST_NOTIFY_TYPE_MAX + 1];
 	struct mach_right	registered[TASK_PORT_REGISTER_MAX];
 };
 

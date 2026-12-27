@@ -121,6 +121,8 @@ struct darwin_process {
 	wait_queue_head_t	resolver_wait;
 	spinlock_t		psynch_lock;	/* protects what follows */
 	DECLARE_HASHTABLE(psynchs, 6);
+	/* Set once, for darwin_restart_range() */
+	struct darwin_restart_ranges *restart;
 };
 
 #define DARWIN_WORKQ_MAX_THREADS	512
@@ -129,6 +131,8 @@ struct darwin_process {
 struct darwin_process *darwin_process_get(void);
 void darwin_process_put(struct darwin_process *process);
 void darwin_process_release(void);
+/* Before the current thread goes on in user space with registers from there */
+void darwin_restart_range(struct pt_regs *regs);
 s64 darwin_bsdthread_register(struct darwin_call *call);
 s64 darwin_bsdthread_create(struct darwin_call *call);
 s64 darwin_bsdthread_terminate(struct darwin_call *call);

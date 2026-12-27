@@ -180,6 +180,7 @@ s64 darwin_sys_sigreturn(struct darwin_call *call)
 	memcpy(regs->regs, mctx->regs, sizeof(mctx->regs));
 	regs->sp = mctx->sp;
 	regs->pc = mctx->pc;
+	darwin_restart_range(regs);
 	/* Only the flags are for user space to choose */
 	regs->pstate = (pstate & ~(u64)PSR_f) | (mctx->cpsr & PSR_f);
 

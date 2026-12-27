@@ -1489,6 +1489,8 @@ void mach_space_free(struct mach_space *space)
 	list_for_each_entry_safe(port, next, &space->objects, object)
 		mach_object_destroy(port);
 	mach_right_drop(&space->bootstrap);
+	for (i = 0; i < ARRAY_SIZE(space->calendar); i++)
+		mach_right_drop(&space->calendar[i]);
 	for (i = 0; i < TASK_PORT_REGISTER_MAX; i++)
 		mach_right_drop(&space->registered[i]);
 	xa_destroy(&space->names);
