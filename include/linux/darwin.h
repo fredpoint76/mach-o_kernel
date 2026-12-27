@@ -119,11 +119,12 @@ static inline void darwin_set_dyld_info(unsigned long address, unsigned long siz
 
 #ifdef CONFIG_ARM64
 /*
- * Say if the new program of the current process is arm64e. Others get functions
- * from libraries that sign pointers, but do not know how to use these, so what
- * signs and checks them does nothing: only return addresses stay signed.
+ * Make what signs and checks pointers do nothing in the current process: only
+ * return addresses stay signed. Programs for plain arm64 get functions from
+ * libraries that sign pointers, but do not know how to use these. The shared
+ * cache has no signed pointers either, so this is for arm64e programs too.
  */
-void darwin_set_arm64e(bool arm64e);
+void darwin_disable_pointer_auth(void);
 #endif
 
 int darwin_mach_register(const struct darwin_mach_ops *ops);

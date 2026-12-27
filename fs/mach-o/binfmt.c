@@ -658,21 +658,22 @@ static int macho_put_strings(void __user **sp, unsigned long *str, int count,
 	return macho_put_word(sp, 0, is64);
 }
 
-#define MACHO_APPLE_COUNT	6
+#define MACHO_APPLE_MAX		7
 #define MACHO_APPLE_SIZE	(PATH_MAX + 512)
 
 /*
  * Since Mac OS X 10.7, more and more strings follow the environment. These are
  * those that the libraries of macOS 11 need, and the path has a name there. They
- * go below bprm->p. Their addresses are returned.
+ * go below bprm->p. Return their number, and their addresses in @addrs.
  */
-static int macho_put_apple(struct linux_binprm *bprm, u64 *addrs)
+static int macho_put_apple(struct linux_binprm *bprm,
+			   const struct macho_image *img, u64 *addrs)
 {
 	unsigned long top = bprm->vma->vm_end;
 	unsigned long size = PAGE_ALIGN_DOWN(min(rlimit(RLIMIT_STACK), SZ_64M));
-	size_t offsets[MACHO_APPLE_COUNT], len = 0;
+	size_t offsets[MACHO_APPLE_MAX], len = 0;
 	u64 random[4];
-	int i = 0, err = 0;
+	int i, count = 0, err;
 	char *buf;
 
 	buf = kmalloc(MACHO_APPLE_SIZE, GFP_KERNEL);
@@ -681,7 +682,7 @@ static int macho_put_apple(struct linux_binprm *bprm, u64 *addrs)
 	get_random_bytes(random, sizeof(random));
 
 #define MACHO_ADD_APPLE(fmt, ...) do {					\
-	offsets[i++] = len;						\
+	offsets[count++] = len;						\
 	len += scnprintf(buf + len, MACHO_APPLE_SIZE - len, fmt,	\
 			 __VA_ARGS__) + 1;				\
 } while (0)
@@ -695,12 +696,16 @@ static int macho_put_apple(struct linux_binprm *bprm, u64 *addrs)
 			top - size - PAGE_SIZE, size + PAGE_SIZE);
 	/* No signature tells which programs are from the system: allow all */
 	MACHO_ADD_APPLE("arm64e_abi=%s", "all");
+	/* Darwin has this too, to run programs for arm64e as others */
+	if (img->cpu_type == MACHO_CPU_TYPE_ARM64 &&
+	    (img->cpu_subtype & ~MACHO_CPU_SUBTYPE_MASK) ==
+	    MACHO_CPU_SUBTYPE_ARM64_ARM64E)
+		MACHO_ADD_APPLE("ptrauth_disabled=%d", 1);
 #undef MACHO_ADD_APPLE
 
 	bprm->p -= len;
-	if (copy_to_user((void __user *)bprm->p, buf, len))
-		err = -EFAULT;
-	for (i = 0; i < MACHO_APPLE_COUNT; i++)
+	err = copy_to_user((void __user *)bprm->p, buf, len) ? -EFAULT : count;
+	for (i = 0; i < count; i++)
 		addrs[i] = bprm->p + offsets[i];
 
 	memzero_explicit(random, sizeof(random));
@@ -724,7 +729,7 @@ static int macho_setup_stack(struct linux_binprm *bprm,
 	bool is64 = img->is64;
 	struct mm_struct *mm = current->mm;
 	size_t word = is64 ? sizeof(u64) : sizeof(u32);
-	u64 apple[MACHO_APPLE_COUNT] = { bprm->exec };
+	u64 apple[MACHO_APPLE_MAX] = { bprm->exec };
 	int i, apple_count = 1;
 	unsigned long str = mm->arg_start;
 	size_t words;
@@ -732,10 +737,9 @@ static int macho_setup_stack(struct linux_binprm *bprm,
 	int err;
 
 	if (macho_arch_apple_strings()) {
-		err = macho_put_apple(bprm, apple);
-		if (err)
-			return err;
-		apple_count = MACHO_APPLE_COUNT;
+		apple_count = macho_put_apple(bprm, img, apple);
+		if (apple_count < 0)
+			return apple_count;
 	}
 	words = 1 + (bprm->argc + 1) + (bprm->envc + 1) + (apple_count + 1);
 
@@ -869,7 +873,7 @@ static int load_macho_binary(struct linux_binprm *bprm)
 
 	macho_arch_set_personality(img.is64);
 	setup_new_exec(bprm);
-	macho_arch_set_subtype(img.cpu_subtype);
+	macho_arch_setup_exec();
 	set_binfmt(&binfmt_macho);
 
 	err = macho_setup_arg_pages(bprm, &img);

@@ -8,7 +8,7 @@
  * macho_arch_thread():		 read pc and sp out of a LC_UNIXTHREAD state,
  *				 false if the state is not the general registers
  * macho_arch_set_personality(): switch the task to 32 or 64 bits
- * macho_arch_set_subtype():	 the same for the kind of CPU, after setup_new_exec()
+ * macho_arch_setup_exec():	 what must be done after setup_new_exec()
  * macho_arch_stack_top():	 end address of the stack
  * macho_arch_start_thread():	 set the registers of the new program
  * macho_arch_apple_strings():	 whether the program is from a Darwin that gives
@@ -96,7 +96,7 @@ static inline bool macho_arch_apple_strings(void)
 	return false;
 }
 
-static inline void macho_arch_set_subtype(u32 cpu_subtype)
+static inline void macho_arch_setup_exec(void)
 {
 }
 
@@ -170,11 +170,10 @@ static inline void macho_arch_set_personality(bool is64)
 	current->personality &= ~READ_IMPLIES_EXEC;
 }
 
-static inline void macho_arch_set_subtype(u32 cpu_subtype)
+static inline void macho_arch_setup_exec(void)
 {
 # ifdef CONFIG_DARWIN_SYSCALLS
-	darwin_set_arm64e((cpu_subtype & ~MACHO_CPU_SUBTYPE_MASK) ==
-			  MACHO_CPU_SUBTYPE_ARM64_ARM64E);
+	darwin_disable_pointer_auth();
 # endif
 }
 

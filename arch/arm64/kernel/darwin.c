@@ -322,13 +322,12 @@ void darwin_syscall_enter(struct pt_regs *regs)
  * With a key that is off, the instructions to sign and check pointers leave them
  * as they are, and calls to a signed pointer accept one that is not.
  */
-void darwin_set_arm64e(bool arm64e)
+void darwin_disable_pointer_auth(void)
 {
 #ifdef CONFIG_ARM64_PTR_AUTH
-	const unsigned long keys = PR_PAC_APIAKEY | PR_PAC_APDAKEY | PR_PAC_APDBKEY;
-
 	if (system_supports_address_auth())
-		ptrauth_set_enabled_keys(current, keys, arm64e ? keys : 0);
+		ptrauth_set_enabled_keys(current, PR_PAC_APIAKEY |
+					 PR_PAC_APDAKEY | PR_PAC_APDBKEY, 0);
 #endif
 }
-EXPORT_SYMBOL_GPL(darwin_set_arm64e);
+EXPORT_SYMBOL_GPL(darwin_disable_pointer_auth);
