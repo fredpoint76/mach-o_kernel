@@ -1536,6 +1536,19 @@ struct pid *darwin_mach_thread_pid(u32 port)
 	return pid;
 }
 
+int darwin_mach_thread_suspend(u32 port)
+{
+	const struct darwin_mach_ops *ops = darwin_mach_ops_get();
+	int ret = -EOPNOTSUPP;
+
+	if (!ops)
+		return ret;
+	if (ops->thread_suspend)
+		ret = ops->thread_suspend(port);
+	module_put(ops->owner);
+	return ret;
+}
+
 void __darwin_fork(struct task_struct *child)
 {
 	const struct darwin_mach_ops *ops = darwin_mach_ops_get();

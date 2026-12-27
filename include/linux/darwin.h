@@ -64,11 +64,17 @@ struct darwin_mach_ops {
 	 */
 	struct pid *(*thread_pid)(u32 port);
 	/*
+	 * Suspend the current thread, given by its port, as thread_suspend() does.
+	 * It stops when it is about to return to user space. Returns -errno.
+	 */
+	int (*thread_suspend)(u32 port);
+	/*
 	 * Look at a port set of the current process without receiving from it,
-	 * for kevent(). With CONFIG_DARWIN_MACOS11, this can be a port as well. On success, *@set is a reference and @wait is in the
-	 * queue of the set: it is woken when there may be a message, or when
-	 * the set is gone. Its function is called in atomic context, and must
-	 * not call back.
+	 * for kevent(). With CONFIG_DARWIN_MACOS11, this can be a port as well.
+	 * On success, *@set is a reference and @wait is in the queue of the
+	 * set: it is woken when there may be a message, or when the set is
+	 * gone. Its function is called in atomic context, and must not call
+	 * back.
 	 *
 	 * Returns -ENOENT if there is no such name, and -EOPNOTSUPP if it is
 	 * not a port set.

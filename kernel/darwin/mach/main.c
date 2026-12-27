@@ -508,6 +508,23 @@ static struct pid *mach_thread_pid(u32 name)
 	return pid;
 }
 
+/* For a thread that starts */
+static int mach_suspend_self(u32 name)
+{
+	struct mach_space *space;
+	struct mach_entry *entry;
+	int ret = -EINVAL;
+
+	mach_lock();
+	space = mach_space_find(current->signal);
+	entry = space ? mach_entry_find(space, name) : NULL;
+	if (entry && !IS_ERR_OR_NULL(entry->port) && entry->port->kind == MACH_PORT_THREAD &&
+	    entry->port->thread == task_pid(current))
+		ret = mach_thread_suspend(entry->port) ? -ENOMEM : 0;
+	mach_unlock();
+	return ret;
+}
+
 /* What a program can receive from, among what kevent() knows */
 static int find_watched(struct mach_space *space, u32 name, struct mach_port **port)
 {
@@ -654,6 +671,7 @@ static const struct darwin_mach_ops mach_ops = {
 	.port_file	= mach_port_file,
 	.thread_exit	= mach_thread_exit,
 	.thread_pid	= mach_thread_pid,
+	.thread_suspend	= mach_suspend_self,
 	.set_watch	= mach_set_watch,
 	.set_ready	= mach_set_ready,
 	.set_unwatch	= mach_set_unwatch,

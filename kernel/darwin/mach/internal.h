@@ -306,6 +306,7 @@ struct mach_port *mach_object_create(struct mach_space *space, enum mach_port_ki
 void mach_object_destroy(struct mach_port *port);
 struct mach_port *mach_session_port(s32 session);
 void mach_thread_release(struct mach_port *port);
+int mach_thread_suspend(struct mach_port *port);	/* Lock held */
 struct mach_port *mach_thread_port(struct mach_space *space, struct pid *pid);
 
 struct mach_entry *mach_entry_find(struct mach_space *space, u32 name);

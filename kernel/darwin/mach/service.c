@@ -558,29 +558,35 @@ static int thread_terminate(struct call *call)
 	return ret ? KERN_RESOURCE_SHORTAGE : KERN_SUCCESS;
 }
 
+/* Lock held, for the port of a thread */
+int mach_thread_suspend(struct mach_port *port)
+{
+	struct darwin_stop *stop;
+
+	if (port->dead)
+		return KERN_TERMINATED;
+	if (port->suspended == INT_MAX)
+		return KERN_FAILURE;
+	if (!port->suspended) {
+		stop = darwin_thread_stop(port->thread);
+		if (IS_ERR(stop))
+			return KERN_RESOURCE_SHORTAGE;
+		if (!stop)
+			return KERN_TERMINATED;
+		port->stop = stop;
+	}
+	port->suspended++;
+	return KERN_SUCCESS;
+}
+
 /* The current thread stops too, once it has sent the reply and received it */
 static int thread_suspend(struct call *call)
 {
 	struct mach_port *port = call->port;
-	struct darwin_stop *stop;
-	int ret = KERN_SUCCESS;
+	int ret;
 
 	mach_lock();
-	if (port->dead) {
-		ret = KERN_TERMINATED;
-	} else if (port->suspended == INT_MAX) {
-		ret = KERN_FAILURE;
-	} else if (!port->suspended) {
-		stop = darwin_thread_stop(port->thread);
-		if (IS_ERR(stop))
-			ret = KERN_RESOURCE_SHORTAGE;
-		else if (!stop)
-			ret = KERN_TERMINATED;
-		else
-			port->stop = stop;
-	}
-	if (!ret)
-		port->suspended++;
+	ret = mach_thread_suspend(port);
 	mach_unlock();
 	if (!ret && port->thread != task_pid(current))
 		darwin_thread_wait_stop(port->thread);

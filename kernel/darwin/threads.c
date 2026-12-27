@@ -14,6 +14,7 @@
  * Since OS X 10.10, there are no more items: Libc asks for a number of threads with
  * a quality of service, and knows by itself what they have to do.
  */
+#include <linux/completion.h>
 #include <linux/cpumask.h>
 #include <linux/darwin.h>
 #include <linux/delay.h>
@@ -361,12 +362,24 @@ struct thread_start {
 	struct darwin_thread_regs	regs;
 	u64				port;	/* where to write it, or 0 */
 	bool				abi32;
+	/* If it starts suspended, who creates it waits until it has a port */
+	bool				suspended;
+	int				error;
+	refcount_t			refs;
+	struct completion		ready;
 };
+
+static void put_start(struct thread_start *start)
+{
+	if (refcount_dec_and_test(&start->refs))
+		kfree(start);
+}
 
 /* In the new thread, on its way to user space for the first time */
 static void start_thread_work(struct callback_head *work)
 {
 	struct thread_start *start = container_of(work, struct thread_start, work);
+	int error = -ESRCH;
 
 	if (!(current->flags & PF_EXITING)) {
 		/* Only the thread itself can ask for its port */
@@ -375,8 +388,14 @@ static void start_thread_work(struct callback_head *work)
 		if (start->port)
 			(void)put_user(start->regs.args[1], (u64 __user *)start->port);
 		darwin_arch_start_thread(&start->regs, start->abi32);
+		error = start->suspended ? darwin_mach_thread_suspend(start->regs.args[1]) : 0;
 	}
-	kfree(start);
+	start->error = error;
+	complete(&start->ready);
+	put_start(start);
+	/* Who creates it is told that it does not exist */
+	if (error && !(current->flags & PF_EXITING))
+		do_exit(0);
 }
 
 /*
@@ -391,16 +410,16 @@ s64 darwin_bsdthread_create(struct darwin_call *call)
 	u32 flags = call->args[4];
 	struct thread_start *start;
 	struct task_struct *task;
+	bool suspended;
+	int ret = 0;
 
 	if (!process)
 		return -EINVAL;
+	suspended = DARWIN_MACOS11 && (flags & THREAD_SUSPENDED);
 	if (DARWIN_MACOS11) {
 		if ((flags & THREAD_QOS) && !(flags & THREAD_SETSCHED) &&
 		    !priority_qos(flags & THREAD_QOS_MASK))
 			return -EINVAL;
-		/* Only Mach could start it later */
-		if (flags & THREAD_SUSPENDED)
-			return -EOPNOTSUPP;
 	}
 
 	start = kzalloc_obj(*start, GFP_KERNEL_ACCOUNT);
@@ -422,7 +441,13 @@ s64 darwin_bsdthread_create(struct darwin_call *call)
 		pthread = base + GUARD_SIZE + stack;
 	}
 
+	/* The thread would take this for a request that was not seen */
+	if (suspended)
+		flags &= ~THREAD_SUSPENDED;
 	start->abi32 = call->abi32;
+	start->suspended = suspended;
+	refcount_set(&start->refs, 2);
+	init_completion(&start->ready);
 	start->regs = (struct darwin_thread_regs) {
 		.ip	= process->thread_start,
 		.sp	= flags & THREAD_CUSTOM ? stack : pthread,
@@ -445,9 +470,16 @@ s64 darwin_bsdthread_create(struct darwin_call *call)
 	}
 	/* Cannot fail: the task has not run yet */
 	if (WARN_ON_ONCE(task_work_add(task, &start->work, TWA_RESUME)))
-		kfree(start);
+		put_start(start);
 	wake_up_new_task(task);
-	return pthread;
+	if (suspended) {
+		/* The port is what the caller resumes the thread with */
+		ret = wait_for_completion_killable(&start->ready) ?: start->error;
+		if (ret && size)
+			vm_munmap(base, size);
+	}
+	put_start(start);
+	return ret ?: pthread;
 }
 
 static void workq_thread_exit(bool abi32);
