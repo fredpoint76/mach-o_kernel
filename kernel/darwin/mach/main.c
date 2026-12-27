@@ -508,6 +508,16 @@ static struct pid *mach_thread_pid(u32 name)
 	return pid;
 }
 
+/* What a program can receive from, among what kevent() knows */
+static int find_watched(struct mach_space *space, u32 name, struct mach_port **port)
+{
+	int err = mach_set_find(space, name, port);
+
+	if (IS_ENABLED(CONFIG_DARWIN_MACOS11) && err == KERN_INVALID_RIGHT)
+		*port = mach_port_find_receive(space, name, &err);
+	return err;
+}
+
 static int mach_set_watch(u32 name, struct wait_queue_entry *wait, void **ret)
 {
 	struct mach_space *space;
@@ -516,7 +526,7 @@ static int mach_set_watch(u32 name, struct wait_queue_entry *wait, void **ret)
 
 	mach_lock();
 	space = mach_space_find(current->signal);
-	err = space ? mach_set_find(space, name, &set) : KERN_INVALID_NAME;
+	err = space ? find_watched(space, name, &set) : KERN_INVALID_NAME;
 	if (!err) {
 		mach_port_get(set);
 		add_wait_queue(&set->receivers, wait);
@@ -528,7 +538,7 @@ static int mach_set_watch(u32 name, struct wait_queue_entry *wait, void **ret)
 	return 0;
 }
 
-static int mach_set_ready(void *watched, u32 name, u32 *ret)
+static int mach_set_ready(void *watched, u32 name, u32 *ret, u32 *size)
 {
 	struct mach_port *set, *port;
 	struct mach_space *space;
@@ -537,11 +547,14 @@ static int mach_set_ready(void *watched, u32 name, u32 *ret)
 	mach_lock();
 	space = mach_space_find(current->signal);
 	/* The name can have been used again */
-	if (space && !mach_set_find(space, name, &set) && set == watched) {
-		port = mach_set_next(set);
-		if (port)
+	if (space && !find_watched(space, name, &set) && set == watched) {
+		port = set->kind == MACH_PORT_SET ? mach_set_next(set) : set;
+		ready = port && !list_empty(&port->messages);
+		if (ready) {
 			*ret = mach_port_name(space, port);
-		ready = !!port;
+			*size = mach_message_size(list_first_entry(&port->messages,
+								   struct mach_message, node));
+		}
 	}
 	mach_unlock();
 	return ready;

@@ -51,7 +51,7 @@ static u32 user_descriptor_size(unsigned int type)
 }
 
 /* Size of a message for the current process, which may not be the sender */
-static u32 user_size(const struct mach_message *msg)
+u32 mach_message_size(const struct mach_message *msg)
 {
 	u32 size = sizeof(msg->header) + msg->body_size;
 	unsigned int i;
@@ -682,7 +682,7 @@ static u32 copy_out(struct mach_message *msg, void __user *user,
 {
 	unsigned int i;
 
-	msg->header.size = user_size(msg);
+	msg->header.size = mach_message_size(msg);
 	if (copy_to_user(user, &msg->header, sizeof(msg->header)))
 		return MACH_RCV_INVALID_DATA;
 	user += sizeof(msg->header);
@@ -814,9 +814,9 @@ static u32 dequeue_message(struct mach_space *space, u32 name, u32 option, u32 *
 		msg = list_first_entry(&from->messages, struct mach_message, node);
 		*from_name = from == port ? name : mach_port_name(space, from);
 	}
-	if (!err && (u64)user_size(msg) + trailer > *size) {
+	if (!err && (u64)mach_message_size(msg) + trailer > *size) {
 		err = MACH_RCV_TOO_LARGE;
-		*size = user_size(msg);
+		*size = mach_message_size(msg);
 	}
 	if (!err || (err == MACH_RCV_TOO_LARGE && !(option & MACH_RCV_LARGE))) {
 		list_del(&msg->node);

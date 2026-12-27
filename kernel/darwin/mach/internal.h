@@ -323,6 +323,8 @@ int mach_right_insert_at(struct mach_space *space, struct mach_right *right, u32
 
 void mach_wake_receivers(struct mach_port *port);
 struct mach_port *mach_set_next(struct mach_port *set);
+/* For user space, without a trailer */
+u32 mach_message_size(const struct mach_message *msg);
 void mach_set_rotate(struct mach_port *set, struct mach_port *port);
 int mach_set_find(struct mach_space *space, u32 name, struct mach_port **set);
 int mach_set_insert(struct mach_space *space, u32 name, u32 set_name);

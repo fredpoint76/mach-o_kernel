@@ -85,9 +85,22 @@ struct darwin_workq_items {
 	u64			item[WORKQ_MAX_ITEMS];
 };
 
+/*
+ * A queue of events asks for a thread that takes them. Unlike the items, which
+ * are only counted, such a thread stays bound to the queue it is for.
+ */
+struct darwin_thread_request {
+	struct list_head	link;		/* in one of the lists of the pool */
+	struct workq_thread	*thread;	/* once it has one */
+	u8			queue;		/* of the pool */
+	bool			overcommit;
+	u32			upcall;		/* more flags for Libc */
+};
+
 struct darwin_workq {
 	bool			open;
 	bool			requests;	/* items are requests for a thread */
+	bool			has_events;	/* keep a thread for the next event */
 	spinlock_t		lock;
 	struct darwin_workq_items items[WORKQ_QUEUES];
 	unsigned int		concurrency[WORKQ_QUEUES];
@@ -96,6 +109,10 @@ struct darwin_workq {
 	unsigned int		nr_starting;	/* created, not idle yet */
 	unsigned int		nr_idle;
 	unsigned int		nr_active;	/* without the overcommitted ones */
+	/* Requests of queues of events, the highest priority first */
+	struct list_head	events;		/* counted in nr_items */
+	struct list_head	overcommit_events;
+	unsigned int		nr_overcommit;
 	struct list_head	idle;
 	DECLARE_HASHTABLE(threads, 6);
 	struct delayed_work	check;
@@ -135,6 +152,24 @@ s64 darwin_bsdthread_terminate(struct darwin_call *call);
 s64 darwin_workq_open(struct darwin_call *call);
 s64 darwin_workq_kernreturn(struct darwin_call *call);
 s64 darwin_workq_start(struct darwin_call *call);
+
+/* What Libc is told, for a thread that a queue of events has asked for */
+#define DARWIN_UPCALL_KEVENT	0x00080000
+#define DARWIN_UPCALL_MANAGER	0x00100000
+#define DARWIN_UPCALL_WORKLOOP	0x00400000
+
+/* The quality of service in a priority as a queue of the pool, or -1 if none */
+int darwin_priority_queue(u32 priority);
+u32 darwin_priority_normalize(u32 priority);
+bool darwin_priority_overcommit(u32 priority);
+int darwin_workq_use_events(struct darwin_process *process);
+void darwin_workq_request(struct darwin_process *process, struct darwin_thread_request *request,
+			  unsigned int queue, bool overcommit);
+void darwin_workq_withdraw(struct darwin_process *process, struct darwin_thread_request *request);
+void darwin_workq_unbind(struct darwin_process *process, struct darwin_thread_request *request);
+bool darwin_workq_serves(struct darwin_process *process, struct darwin_thread_request *request,
+			 struct pid *thread);
+struct darwin_thread_request *darwin_workq_bound(struct darwin_process *process);
 s64 darwin_bsdthread_ctl(struct darwin_call *call);
 struct pid *darwin_own_thread_pid(u32 port);
 
@@ -227,6 +262,15 @@ s64 darwin_kevent(struct darwin_call *call);
 void darwin_kqueue_fd_closed(int fd);
 void darwin_kqueue_release(struct darwin_process *process);
 bool is_file_kqueue(struct file *file);
+
+/* workloop.c */
+#define DARWIN_KEVENT_LIST	16	/* events that a thread of the pool starts with */
+s64 darwin_kevent64(struct darwin_call *call);
+s64 darwin_kevent_qos(struct darwin_call *call);
+s64 darwin_kevent_id(struct darwin_call *call);
+int darwin_kqueue_deliver(struct darwin_process *process, struct darwin_thread_request *request,
+			  u64 changes, int nr_changes, u64 events);
+void darwin_kqueue_unbind(struct darwin_process *process, struct darwin_thread_request *request);
 
 /* Provided by the architecture */
 s64 darwin_linux_syscall(bool abi32, unsigned int nr, const u64 *args);
@@ -696,6 +740,9 @@ struct darwin_sigaltstack64 {
 #define DARWIN_EVFILT_MACHPORT	(-8)
 #define DARWIN_EVFILT_USER	(-10)
 #define DARWIN_EVFILT_LAST	(-12)
+/* Since OS X 10.10 */
+#define DARWIN_EVFILT_MEMORYSTATUS (-14)
+#define DARWIN_EVFILT_WORKLOOP	(-17)
 
 #define DARWIN_EV_ADD		0x0001
 #define DARWIN_EV_DELETE	0x0002
@@ -705,6 +752,9 @@ struct darwin_sigaltstack64 {
 #define DARWIN_EV_CLEAR		0x0020
 #define DARWIN_EV_RECEIPT	0x0040
 #define DARWIN_EV_DISPATCH	0x0080
+#define DARWIN_EV_UDATA_SPECIFIC 0x0100
+#define DARWIN_EV_DISPATCH2	(DARWIN_EV_DISPATCH | DARWIN_EV_UDATA_SPECIFIC)
+#define DARWIN_EV_VANISHED	0x0200
 #define DARWIN_EV_SYSFLAGS	0xf000
 #define DARWIN_EV_ERROR		0x4000
 #define DARWIN_EV_EOF		0x8000
@@ -721,6 +771,9 @@ struct darwin_sigaltstack64 {
 #define DARWIN_NOTE_USECONDS	0x00000002
 #define DARWIN_NOTE_NSECONDS	0x00000004
 #define DARWIN_NOTE_ABSOLUTE	0x00000008
+#define DARWIN_NOTE_LEEWAY	0x00000010
+#define DARWIN_NOTE_CONTINUOUS	0x00000080
+#define DARWIN_NOTE_MACHTIME	0x00000100
 /* EVFILT_USER */
 #define DARWIN_NOTE_TRIGGER	0x01000000
 #define DARWIN_NOTE_FFAND	0x40000000
@@ -737,6 +790,9 @@ struct darwin_kevent {
 	u32	fflags;
 	s64	data;
 	u64	udata;
+	/* Since OS X 10.10 */
+	u32	qos;
+	u64	ext[4];
 };
 
 struct darwin_kevent32 {
@@ -758,6 +814,31 @@ struct darwin_kevent64 {
 	u64	udata;
 };
 static_assert(sizeof(struct darwin_kevent64) == 32);
+
+/* For kevent64(), which 32-bit programs can use as well */
+struct darwin_kevent64_ext {
+	u64	ident;
+	s16	filter;
+	u16	flags;
+	u32	fflags;
+	s64	data;
+	u64	udata;
+	u64	ext[2];
+};
+static_assert(sizeof(struct darwin_kevent64_ext) == 48);
+
+struct darwin_kevent_qos {
+	u64	ident;
+	s16	filter;
+	u16	flags;
+	u32	qos;
+	u64	udata;
+	u32	fflags;
+	u32	xflags;
+	s64	data;
+	u64	ext[4];
+};
+static_assert(sizeof(struct darwin_kevent_qos) == 72);
 
 #define DARWIN_SIGINFO_FIELDS(ulong, slong) {	\
 	s32	signo;				\
