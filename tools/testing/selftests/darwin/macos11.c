@@ -243,6 +243,8 @@ static char m11_stacks[4][8192] __attribute__((aligned(16)));
 #define WAKE_THREAD		0x200L
 #define NO_ERRNO		0x1000000L
 
+static long thread_sync_wait(long port);
+
 /* In threads: @arg is a number, and what to wait for above it */
 static void macos11_thread(long self, long port, long arg, long stack, long flags, long sp)
 {
@@ -263,6 +265,9 @@ static void macos11_thread(long self, long port, long arg, long stack, long flag
 		break;
 	case 2:
 		m11.results[nr] = TSYS(515, UNFAIR_LOCK | NO_ERRNO, P(&m11.word), 1L, 0L);
+		break;
+	case 4:
+		m11.results[nr] = thread_sync_wait(port);
 		break;
 	case 3:
 		m11.results[nr] = TSYS(544, WAIT64, P(&m11.wide), 1L << 40, 0L, 0L);
@@ -371,7 +376,7 @@ static void test_macos11_threads(void)
 	FAIL("register, bad version", 22, 366, P(thread_entry), P(workq_entry), PTHREAD_SIZE,
 	     P(&data), (long)sizeof(data), 0L);
 	data.version++;
-	OK("register", 0x4000001f, 366, P(thread_entry), P(workq_entry), PTHREAD_SIZE,
+	OK("register", 0x400000df, 366, P(thread_entry), P(workq_entry), PTHREAD_SIZE,
 	   P(&data), (long)sizeof(data), 0L);
 	check("version", data.version, 52);
 	check("priority of this thread", data.priority, 0x8ff);
@@ -415,6 +420,8 @@ static volatile struct {
 	u64 data;
 } pool;
 
+static void events_workq(long self, long flags, long count);
+
 static void macos11_workq(long self, long port, long stack, long flags, long count, long sp)
 {
 	int mode = pool_mode;
@@ -425,6 +432,8 @@ static void macos11_workq(long self, long port, long stack, long flags, long cou
 		__atomic_add_fetch(&pool_ended, 1, __ATOMIC_SEQ_CST);
 		TSYS(361, stack - GUARD, GUARD + WORKQ_STACK + PTHREAD_SIZE, port, 0L);
 	}
+	if (flags & 0x80000)
+		events_workq(self, flags, count);
 	if (mode == 1) {
 		asm volatile("mrs %0, tpidrro_el0" : "=r" (data));
 		pool.data = data & ~7ULL;
@@ -507,6 +516,451 @@ static void test_macos11_workq(void)
 	check("thread runs", wait_for(&pool_left, 1001), 1001);
 }
 
+/*
+ * Events since OS X 10.10
+ */
+
+struct qos_event {
+	u64 ident;
+	short filter;
+	u16 flags;
+	u32 qos;
+	u64 udata;
+	u32 fflags, xflags;
+	long data;
+	u64 ext[4];
+};
+
+enum { MEMORYSTATUS = -14, WORKLOOP = -17 };
+enum { UDATA = 0x100, DISPATCH2 = 0x180, VANISHED = 0x200 };
+
+#define MANAGER		0x02000000
+
+#define IMMEDIATE	1L
+#define ERROR_EVENTS	2L
+#define KQ_WORKQ	0x20L
+#define KQ_WORKLOOP	0x400L
+#define MUST_EXIST	0x20000L
+#define MUST_NOT_EXIST	0x40000L
+
+#define WL_REQUEST	0x1
+#define WL_WAIT		0x4
+#define WL_WAKE		0x8
+#define WL_UPDATE_QOS	0x10
+#define WL_END_OWNER	0x20
+#define WL_FIND_OWNER	0x80
+#define WL_IGNORE	0x100
+
+static struct qos_event out[4];
+
+/* A number of events, or a negative error number */
+static long qos_events(const struct qos_event *in, int count, int max, long flags)
+{
+	long ret = SYS(374, CARG(kq), P(in), CARG(count), P(out), CARG(max), 0L, 0L, flags);
+
+	return trap_cf ? -ret : ret;
+}
+
+static void test_kevent_qos(void)
+{
+	struct { u64 ident; short filter; u16 flags; u32 fflags; long data; u64 udata, ext[2]; } ev64;
+	struct qos_event ev[2] = {
+		{ 7, USER, ADD | UDATA | CLEAR, 0, 1, TRIGGER, 0, 0, { 1, 2, 3, 4 } },
+		{ 7, USER, ADD | UDATA | CLEAR, 0, 2, 0, 0, 0, { 5, 6, 7, 8 } },
+	};
+	int fds[2];
+	u64 now;
+
+	kq = SYS(362);
+	check("kevent_qos", qos_events(ev, 2, 0, 0), 0);
+	check("one of two", qos_events(0, 0, 4, IMMEDIATE), 1);
+	check("udata", out[0].udata, 1);
+	check("ext", out[0].ext[3], 4);
+	check("only this one", qos_events(0, 0, 4, IMMEDIATE), 0);
+	ev[1].fflags = TRIGGER;
+	ev[1].flags = RECEIPT | UDATA;
+	check("only results", qos_events(&ev[1], 1, 4, ERROR_EVENTS), 1);
+	check("the flags stay", out[0].flags, RECEIPT | UDATA | ERROR);
+	check("no error", out[0].data, 0);
+	check("the other one", qos_events(0, 0, 4, IMMEDIATE), 1);
+	check("udata", out[0].udata, 2);
+	ev[1].flags = DELETE;
+	check("needs the udata", qos_events(&ev[1], 1, 0, 0), -2);
+	check("bad flags", qos_events(0, 0, 4, KQ_WORKLOOP), -22);
+
+	/* Once, and then a second event says that it is gone */
+	ev[0] = (struct qos_event) { 8, USER, ADD | DISPATCH2 | ONESHOT, 0, 3, TRIGGER };
+	check("add", qos_events(ev, 1, 0, 0), 0);
+	check("event", qos_events(0, 0, 4, IMMEDIATE), 1);
+	check("flags", out[0].flags & (DISPATCH2 | ONESHOT | DELETE), DISPATCH2 | ONESHOT);
+	ev[0].flags = DELETE | DISPATCH2;
+	check("not yet", qos_events(ev, 1, 0, 0), -36);
+	check("no event", qos_events(0, 0, 4, IMMEDIATE), 0);
+	ev[0].flags = ENABLE | DISPATCH2;
+	check("enable", qos_events(ev, 1, 0, 0), 0);
+	check("last event", qos_events(0, 0, 4, IMMEDIATE), 1);
+	check("flags", out[0].flags, DISPATCH2 | ONESHOT | DELETE);
+	check("gone", qos_events(ev, 1, 0, 0), -2);
+
+	/* Closed without a word */
+	make_pipe(fds);
+	ev[0] = (struct qos_event) { fds[0], READ, ADD | DISPATCH | VANISHED, 0, 4 };
+	check("vanished needs udata", qos_events(ev, 1, 0, 0), -22);
+	ev[0].flags |= UDATA;
+	check("add", qos_events(ev, 1, 0, 0), 0);
+	SYS(6, CARG(fds[0]));
+	SYS(6, CARG(fds[1]));
+	check("event", qos_events(0, 0, 4, IMMEDIATE), 1);
+	check("vanished", out[0].flags, DISPATCH2 | ONESHOT | VANISHED);
+	check("udata", out[0].udata, 4);
+	check("only once", qos_events(0, 0, 4, IMMEDIATE), 0);
+
+	/* At a time of mach_absolute_time() */
+	now = trap(-3L);
+	ev[0] = (struct qos_event) { 1, TIMER, ADD | ONESHOT, 0, 5, 0x118, 0, now + 30000000, { 0, 1000 } };
+	check("timer", qos_events(ev, 1, 0, 0), 0);
+	check("not yet", qos_events(0, 0, 4, IMMEDIATE), 0);
+	check("event", qos_events(0, 0, 4, 0), 1);
+	check("filter", out[0].filter, TIMER);
+	check("data", out[0].data, 1);
+	check("not early", trap(-3L) - now >= 30000000, 1);
+	check("not late", trap(-3L) - now < 2000000000, 1);
+	ev[0] = (struct qos_event) { 1, MEMORYSTATUS, ADD | DISPATCH2, 0, 5, 2 };
+	check("memory status", qos_events(ev, 1, 0, 0), 0);
+	check("never", qos_events(0, 0, 4, IMMEDIATE), 0);
+	ev[0] = (struct qos_event) { 1, WORKLOOP, ADD, 0xff | 0x800, 5, WL_REQUEST };
+	check("workloop filter", qos_events(ev, 1, 0, 0), -45);
+
+	ev64.ident = 9;
+	ev64.filter = USER;
+	ev64.flags = ADD | ONESHOT;
+	ev64.fflags = TRIGGER;
+	ev64.udata = 6;
+	ev64.ext[1] = 7;
+	OK("kevent64", 0, 369, CARG(kq), P(&ev64), 1L, 0L, 0L, 0L, 0L);
+	ev64.ext[1] = 0;
+	OK("kevent64", 1, 369, CARG(kq), 0L, 0L, P(&ev64), 1L, IMMEDIATE, 0L);
+	check("ext", ev64.ext[1], 7);
+	SYS(6, CARG(kq));
+}
+
+/* What a thread of the pool finds, and what it does */
+static volatile struct {
+	u32 calls;
+	long flags, count;
+	u64 id;
+	struct qos_event event;
+	long result;
+	/* From the test */
+	u32 hold, unbind, nr_changes;
+	struct qos_event changes[2];
+} upcall;
+
+static u32 upcall_calls;
+
+static void events_workq(long self, long flags, long count)
+{
+	struct qos_event *list = (void *)(self - 16 * sizeof(struct qos_event));
+	u32 changes;
+
+	upcall.flags = flags;
+	upcall.count = count;
+	upcall.event = list[0];
+	upcall.id = flags & 0x400000 ? ((u64 *)list)[-1] : 0;
+	if (upcall.unbind)
+		upcall.result = TSYS(478, 0x100L, 0L, 0L, 0x10L);
+	__atomic_add_fetch(&upcall.calls, 1, __ATOMIC_SEQ_CST);
+	while (upcall.hold)
+		tsleep(2);
+
+	changes = __atomic_exchange_n(&upcall.nr_changes, 0, __ATOMIC_SEQ_CST);
+	for (u32 i = 0; i < changes; i++)
+		list[i] = upcall.changes[i];
+	TSYS(368, flags & 0x400000 ? 0x100L : 0x40L, P(list), CARG(changes), 0L);
+}
+
+static void check_upcall(const char *name)
+{
+	upcall_calls++;
+	check(name, wait_for(&upcall.calls, upcall_calls), upcall_calls);
+}
+
+static void check_no_upcall(const char *name)
+{
+	msleep(30);
+	check(name, upcall.calls, upcall_calls);
+}
+
+static long pool_change(struct qos_event ev)
+{
+	long ret = SYS(374, -1L, P(&ev), 1L, P(out), 1L, 0L, 0L, KQ_WORKQ | IMMEDIATE | ERROR_EVENTS);
+
+	return trap_cf ? -ret : ret ? out[0].data : 0;
+}
+
+static void test_pool_events(void)
+{
+	static struct qos_event many[40];
+	struct qos_event ev = { 1, USER, ADD | CLEAR, MANAGER, 11 };
+	long me = SYS(20);
+	int fds[2];
+
+	FAIL("events are for the pool", 22, 374, -1L, 0L, 0L, P(out), 1L, 0L, 0L, KQ_WORKQ);
+	check("manager event", pool_change(ev), 0);
+	check_no_upcall("nothing yet");
+	ev.flags = 0;
+	ev.fflags = TRIGGER;
+	check("trigger", pool_change(ev), 0);
+	check_upcall("manager runs");
+	check("flags", upcall.flags & 0xffff0000 & ~0x220000, 0x1c0000);
+	check("count", upcall.count, 1);
+	check("event", upcall.event.udata, 11);
+	msleep(20);
+
+	/* One at a time: it finds the next event when it returns */
+	upcall.hold = 1;
+	check("trigger", pool_change(ev), 0);
+	check_upcall("manager runs");
+	check("trigger", pool_change(ev), 0);
+	check_no_upcall("no second one");
+	upcall.hold = 0;
+	check_upcall("next event");
+
+	/* It can give changes when it returns */
+	upcall.hold = 1;
+	check("trigger", pool_change(ev), 0);
+	check_upcall("manager runs");
+	upcall.changes[0] = (struct qos_event) { 2, USER, ADD | ONESHOT, PRIORITY(5), 12, TRIGGER };
+	upcall.changes[1] = (struct qos_event) { 3, USER, DELETE, 0, 13 };
+	upcall.nr_changes = 2;
+	upcall.hold = 0;
+	upcall_calls++;		/* the other thread, and the error in this one */
+	check_upcall("two threads");
+	msleep(20);
+
+	/* From an interrupt, with a priority */
+	ev = (struct qos_event) { 1, TIMER, ADD | ONESHOT, PRIORITY(3), 14, 0, 0, 20 };
+	check("timer", pool_change(ev), 0);
+	check_upcall("timer event");
+	check("flags", upcall.flags & ~0x220000, 0xc4003);
+	check("event", upcall.event.udata, 14);
+	check("priority", upcall.event.qos, PRIORITY(3));
+
+	make_pipe(fds);
+	ev = (struct qos_event) { fds[0], READ, ADD | DISPATCH2, PRIORITY(4), 15 };
+	check("read", pool_change(ev), 0);
+	check_no_upcall("empty pipe");
+	SYS(4, CARG(fds[1]), P("abc"), 3L);
+	check_upcall("read event");
+	check("flags", upcall.flags & ~0x220000, 0xc4004);
+	check("bytes", upcall.event.data, 3);
+	check_no_upcall("disabled");
+	ev.flags = ENABLE | DISPATCH2;
+	upcall.unbind = 1;
+	upcall.hold = 1;
+	check("enable", pool_change(ev), 0);
+	check_upcall("again");
+	check("unbind", upcall.result, 0);
+	check("enable", pool_change(ev), 0);
+	check_upcall("another thread at the same time");
+	upcall.unbind = 0;
+	upcall.hold = 0;
+	msleep(20);
+	ev.flags = DELETE | ENABLE | DISPATCH2;
+	check("delete", pool_change(ev), 0);
+	SYS(6, CARG(fds[0]));
+	SYS(6, CARG(fds[1]));
+
+	set_handler(30, (handler_t *)1, 0, 0);
+	ev = (struct qos_event) { 30, SIGNAL, ADD, PRIORITY(4), 17 };
+	check("signal", pool_change(ev), 0);
+	SYS(37, me, 30L);
+	check_upcall("signal event");
+	check("event", upcall.event.udata, 17);
+	ev.flags = DELETE;
+	check("delete", pool_change(ev), 0);
+
+	/* The last idle thread waits for events for longer than the others */
+	msleep(5300);
+	for (int i = 0; i < 40; i++)
+		many[i] = (struct qos_event) { 100 + i, TIMER, ADD | ONESHOT, i % 3 ? PRIORITY(1 + i % 6) : MANAGER,
+					       16, 0, 0, 10 + i % 7 };
+	OK("many timers", 0, 374, -1L, P(many), 40L, 0L, 0L, 0L, 0L, KQ_WORKQ);
+	for (int i = 0; i < 400; i++)
+		msleep(1);
+	check("all of them came", upcall.calls > upcall_calls && !upcall.hold, 1);
+	upcall_calls = upcall.calls;
+	for (int i = 0; i < 40; i++) {
+		many[i].flags = DELETE;
+		check("timer is gone", pool_change(many[i]), 2);
+	}
+}
+
+/* The state of a serial queue, as its program sees it */
+static volatile u64 state __attribute__((aligned(8)));
+
+static long loop_call(const struct qos_event *ev, int count, long flags)
+{
+	long ret = SYS(375, P(&state), P(ev), CARG(count), P(out), 4L, 0L, 0L,
+		       KQ_WORKLOOP | IMMEDIATE | ERROR_EVENTS | flags);
+
+	return trap_cf ? -ret : ret ? out[0].data : 0;
+}
+
+/* A request for a thread, or something about it, if the state is what is expected */
+static long loop_request(int flags, u32 fflags, int qos, u64 mask, u64 value)
+{
+	struct qos_event ev = {
+		P(&state), WORKLOOP, flags, PRIORITY(qos), P(&state), WL_REQUEST | fflags, 0, 0,
+		{ 0, P(&state), mask, value },
+	};
+
+	return loop_call(&ev, 1, 0);
+}
+
+static long loop_sync(long port, int flags, u32 fflags)
+{
+	struct qos_event ev = {
+		port, WORKLOOP, flags, 0, P(&state), fflags, 0, 0, { 0, P(&state), 0, 0 },
+	};
+
+	if (!(fflags & WL_FIND_OWNER))
+		ev.ext[1] = 0;
+	return loop_call(&ev, 1, 0);
+}
+
+static long thread_sync_wait(long port)
+{
+	struct qos_event ev = {
+		port & ~3, WORKLOOP, ADD | DISABLE, PRIORITY(4), P(&state), WL_WAIT,
+	}, result;
+	long ret = TSYS(375, P(&state), P(&ev), 1L, P(&result), 1L, 0L, 0L,
+			KQ_WORKLOOP | IMMEDIATE | ERROR_EVENTS);
+
+	return ret == 1 ? 1000 + result.data : ret;
+}
+
+static void test_workloops(void)
+{
+	struct qos_event ev = {};
+	long port = trap(MACH(27), 0L);
+
+	FAIL("no identifier", 22, 375, 0L, 0L, 0L, 0L, 0L, 0L, 0L, KQ_WORKLOOP);
+	FAIL("no flag", 22, 375, P(&state), 0L, 0L, 0L, 0L, 0L, 0L, 0L);
+	FAIL("events are for its thread", 18, 375, P(&state), 0L, 0L, P(out), 1L, 0L, 0L, KQ_WORKLOOP);
+	check("must exist", loop_call(0, 0, MUST_EXIST), -2);
+
+	state = 0x100;
+	check("no priority", loop_request(ADD | ENABLE, 0, -7, 0, 0), 34);
+	check("other state", loop_request(ADD | ENABLE, 0, 4, 0xf00, 0x200), 70);
+	check("the state is told", out[0].ext[3], 0x100);
+	check("does not matter", loop_request(ADD | ENABLE, WL_IGNORE, 4, 0xf00, 0x200), 0);
+	check("nothing to delete", loop_request(ADD | DELETE | ENABLE, 0, 4, 0, 0), 0);
+	check("still not there", loop_call(0, 0, MUST_EXIST), -2);
+
+	upcall.hold = 1;
+	check("request", loop_request(ADD | ENABLE, 0, 4, 0xf00, 0x100), 0);
+	check_upcall("thread runs");
+	check("flags", upcall.flags & ~0x220000, 0x4c4004);
+	check("identifier", upcall.id, P(&state));
+	check("count", upcall.count, 1);
+	check("event", upcall.event.filter, WORKLOOP);
+	check("command", upcall.event.fflags & 1, 1);
+	check("must exist", loop_call(0, 0, MUST_EXIST), 0);
+	check("must not exist", loop_call(0, 0, MUST_NOT_EXIST), -17);
+	check("a second one", loop_request(ADD | ENABLE, 0, 5, 0, 0), 0);
+	check_no_upcall("in the same thread");
+	ev.ident = upcall.event.ident;
+	upcall.hold = 0;
+	check_upcall("next event");
+	msleep(20);
+	upcall.hold = 1;
+	check("other priority", loop_request(ADD | ENABLE, WL_UPDATE_QOS, 6, 0, 0), 0);
+	check_upcall("thread runs");
+	check("flags", upcall.flags & ~0x220000, 0x4c4006);
+	/* The thread deletes the request as it returns: this is the end of the workloop */
+	upcall.changes[0] = (struct qos_event) {
+		P(&state), WORKLOOP, ADD | DELETE | ENABLE, 0, P(&state), WL_REQUEST,
+	};
+	upcall.nr_changes = 1;
+	upcall.hold = 0;
+	check_no_upcall("no other event");
+	check("workloop is gone", loop_call(0, 0, MUST_EXIST), -2);
+
+	/* A thread that owns the queue comes first */
+	state = port & ~3;
+	check("owner", loop_request(ADD | ENABLE, WL_FIND_OWNER, 4, 0, 0), 0);
+	check_no_upcall("this thread is first");
+	check("end of ownership", loop_request(ENABLE, WL_END_OWNER, 4, 0, 0), 0);
+	check_upcall("thread runs");
+	msleep(20);
+	check("delete", loop_request(DELETE, 0, 4, 0, 0), 0);
+	state = 0x12340;
+	check("owner is no thread", loop_request(ADD | ENABLE, WL_FIND_OWNER, 4, 0, 0), 105);
+	check("workloop is gone", loop_call(0, 0, MUST_EXIST), -2);
+
+	/* Threads that wait for their turn */
+	m11_start(1, 4);
+	check("waits", m11.done, 0);
+	port = m11.ports[0] & ~3;
+	state = port;
+	check("its turn", loop_sync(port, ADD | DISABLE, WL_WAKE | WL_FIND_OWNER), 0);
+	check("awake", wait_for(&m11.done, 1), 1);
+	check("no event", m11.results[0], 0);
+	check("delete", loop_sync(port, DELETE | ENABLE, WL_WAKE | WL_END_OWNER), 0);
+	check("workloop is gone", loop_call(0, 0, MUST_EXIST), -2);
+	m11_start(1, 4);
+	port = m11.ports[0] & ~3;
+	check("another one waits", loop_sync(port, ADD | DISABLE, WL_WAIT), 18);
+	check("delete", loop_sync(port, DELETE | ENABLE, WL_WAKE), 0);
+	check("awake", wait_for(&m11.done, 1), 1);
+	check("no event", m11.results[0], 0);
+	/* A signal ends the wait, and the thread can wait again */
+	set_handler(30, handler, 0, 0);
+	m11_start(1, 4);
+	OK("pthread_kill", 0, 328, CARG(m11.ports[0]), 30L);
+	check("awake", wait_for(&m11.done, 1), 1);
+	check("interrupted", m11.results[0], 1004);
+	port = m11.ports[0] & ~3;
+	check("delete", loop_sync(port, DELETE | ENABLE, WL_WAKE), 0);
+	/* Too early */
+	port = trap(MACH(27), 0L) & ~3;
+	check("its turn", loop_sync(port, ADD | DISABLE, WL_WAKE), 0);
+	check("no need to wait", loop_sync(port, ADD | DISABLE, WL_WAIT), 0);
+	check("delete", loop_sync(port, DELETE | ENABLE, WL_WAKE | WL_END_OWNER), 0);
+	check("nothing to delete", loop_sync(port, DELETE | ENABLE, WL_WAKE), 2);
+	/* A timer of the workloop */
+	ev = (struct qos_event) { 5, TIMER, ADD | ONESHOT, PRIORITY(5), 21, 0, 0, 20 };
+	check("timer", loop_call(&ev, 1, 0), 0);
+	check_upcall("timer event");
+	check("event", upcall.event.udata, 21);
+	check("flags", upcall.flags & ~0x220000, 0x4c4005);
+	check_no_upcall("only one");
+	check("workloop is gone", loop_call(0, 0, MUST_EXIST), -2);
+
+	/* Many requests, while threads come and go */
+	upcall.changes[0] = (struct qos_event) {
+		P(&state), WORKLOOP, ADD | DELETE | ENABLE, 0, P(&state), WL_REQUEST,
+	};
+	for (int i = 0; i < 2000; i++) {
+		if (i % 3 == 0)
+			upcall.nr_changes = 1;
+		loop_request(ADD | ENABLE, 0, 1 + i % 6, 0, 0);
+		if (i % 7 == 0)
+			loop_request(ADD | DELETE | ENABLE, 0, 4, 0, 0);
+		pool_change((struct qos_event) { 1, USER, ADD | ONESHOT, PRIORITY(1 + i % 5), 1, TRIGGER });
+	}
+	msleep(100);
+	upcall.nr_changes = 0;
+	upcall_calls = upcall.calls;
+	loop_request(ADD | DELETE | ENABLE, 0, 4, 0, 0);
+	check("workloop is gone", loop_call(0, 0, MUST_EXIST), -2);
+
+	/* Left for the end of the process */
+	check("request", loop_request(ADD | ENABLE, 0, 4, 0, 0), 0);
+	check_upcall("thread runs");
+}
+
 static void test_macos11(void)
 {
 	int pid;
@@ -515,6 +969,7 @@ static void test_macos11(void)
 	test_at_calls();
 	test_guards();
 	test_macos11_calls();
+	test_kevent_qos();
 	section("threads of macOS 11");
 	test_ulock_shared();
 	/* This process has registered in the other way */
@@ -525,6 +980,8 @@ static void test_macos11(void)
 		test_macos11_threads();
 		test_ulock();
 		test_macos11_workq();
+		test_pool_events();
+		test_workloops();
 		do_exit(failures != before ? 1 : checks - count > 100 ? 2 : 3);
 	}
 	check("threads", wait_child(pid), 2 << 8);

@@ -44,7 +44,9 @@ static long (*trap)(long nr, ...);
 #define P(x)		((long)(x))
 #ifdef __aarch64__
 #define PAGE		16384
+#define MACOS11		1
 #else
+#define MACOS11		0
 #define PAGE		4096
 #endif
 
@@ -1392,7 +1394,7 @@ static void test_kevent_files(void)
 	OK("close", 0, 6, CARG(other[1]));
 	OK("read", 1, 3, CARG(other[0]), P(buf), 16L);
 	OK("read the end", 0, 3, CARG(other[0]), P(buf), 16L);
-	check("closed", change(other[1], WRITE, DELETE, 0, 0), 9);
+	check("closed", change(other[1], WRITE, DELETE, 0, 0), MACOS11 ? 2 : 9);
 	check("read delete", change(fds[0], READ, DELETE, 0, 0), 0);
 	check("end", events(4, 0), 1);
 	check("end flags", got[0].flags, ADD | CLEAR | EV_EOF);
@@ -1428,10 +1430,10 @@ static void test_kevent_others(void)
 
 	/* As libdispatch starts */
 	OK("receipts", 2, 363, CARG(kq), P(both), 2L, P(got), 4L, 0L);
-	check("receipt", got[0].flags, ERROR);
+	check("receipt", got[0].flags, ERROR | (MACOS11 ? both[0].flags : 0));
 	check("receipt error", got[0].data, 0);
 	check("receipt ident", got[0].ident, 7);
-	check("VM flags", got[1].flags, ERROR);
+	check("VM flags", got[1].flags, ERROR | (MACOS11 ? both[1].flags : 0));
 	check("VM error", got[1].data, 45);
 	check("user waits", events(4, 0), 0);
 	check("user or", change(7, USER, 0, FFOR | 5, 9), 0);
@@ -1444,7 +1446,7 @@ static void test_kevent_others(void)
 	check("user delete", change(7, USER, DELETE, 0, 0), 0);
 
 	check("no such filter", change(1, 3, ADD, 0, 0), 22);
-	check("no such filter", change(1, -13, ADD, 0, 0), 22);
+	check("no such filter", change(1, MACOS11 ? -18 : -13, ADD, 0, 0), 22);
 	check("missing filter", change(1, VNODE, ADD, 0, 0), 45);
 	check("no such fd", change(999, READ, ADD, 0, 0), 9);
 	FAIL("not a kqueue", 9, 363, 1L, 0L, 0L, P(got), 4L, 0L);
@@ -1515,7 +1517,7 @@ void workq_entry(void);
 #define PTHREAD_SIZE	0x1000L
 /* What Libc is told when it registers */
 #ifdef __aarch64__
-#define FEATURES	0x4000001f
+#define FEATURES	0x400000df
 #else
 #define FEATURES	0
 #endif
@@ -2255,7 +2257,7 @@ __attribute__((used))
 void workq_c(long self, long port, long stack, long item, long reuse, long zero, long sp)
 {
 #ifdef __aarch64__
-	if (!item)
+	if (!item || (reuse & 0x80000))
 		macos11_workq(self, port, stack, reuse, zero, sp);
 #endif
 	switch (item) {

@@ -71,7 +71,7 @@ static long test_trap(unsigned int nr, struct pt_regs *regs)
 	case TRAP_EXIT_SEM:
 		return atomic_read(&exit_semaphore);
 	case TRAP_THREAD_SELF:
-		return task_pid_nr(current);
+		return task_pid_nr(current) << 2 | 3;
 	}
 	return 4;	/* KERN_INVALID_ARGUMENT */
 }
@@ -95,10 +95,10 @@ static void test_thread_exit(u32 port, u32 sem)
 	atomic_set(&exit_port, port);
 }
 
-/* Ports are thread ids here */
+/* Ports are thread ids here, with two more bits that are set as in each port name */
 static struct pid *test_thread_pid(u32 port)
 {
-	return find_get_pid(port);
+	return (port & 3) == 3 ? find_get_pid(port >> 2) : NULL;
 }
 
 static const struct darwin_mach_ops test_ops = {
