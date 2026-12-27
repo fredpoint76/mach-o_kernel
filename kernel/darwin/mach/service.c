@@ -12,12 +12,8 @@
 #include <linux/darwin.h>
 #include <linux/cpumask.h>
 #include <linux/ktime.h>
-#include <linux/math64.h>
 #include <linux/mm.h>
 #include <linux/param.h>
-#include <linux/pid.h>
-#include <linux/sched/cputime.h>
-#include <linux/sched/task.h>
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/timekeeping.h>
@@ -30,9 +26,11 @@
 /* The reference has 64-bit values */
 #define IO_ADD_NOTIFICATION_64 2868
 #define IO_ADD_INTEREST_64 2869
+#define IO_GET_PROPERTY_RECURSIVELY 2855
 #define IO_STRING_MAX	512
 #define IO_NAME_MAX	128
 #define IO_ASYNC_REF_MAX 8
+#define HOST_STATISTICS_64 219
 #define VM_MAP_64	3826	/* The offset has 64 bits */
 
 struct call {
@@ -50,6 +48,7 @@ struct call {
 		REPLY_RIGHT,	/* And the results, if there are any */
 		REPLY_PORTS,	/* An array of rights, and its size */
 		REPLY_NAMES,	/* An array of names, and its size */
+		REPLY_BYTES,	/* An array of bytes, and its size */
 		REPLY_HANDLERS,	/* No port, for the exceptions in results[0] */
 	}			reply;
 	u32			results[MAX_RESULTS];
@@ -57,6 +56,7 @@ struct call {
 	struct mach_right	result;
 	struct mach_right	*ports;
 	u32			*names;
+	void			*bytes;
 	u32			count;
 };
 
@@ -71,6 +71,14 @@ static void set_right(struct call *call, struct mach_port *port)
 	call->result = (struct mach_right){ .type = MACH_MSG_TYPE_MOVE_SEND };
 	if (port)
 		call->result = mach_make_send(port);
+}
+
+/* An array of @count words is there already, for its size to come first */
+static int set_info(struct call *call, u32 count, int ret)
+{
+	call->results[0] = count;
+	call->nr_results = 1 + count;
+	return ret;
 }
 
 /* Host and clock */
@@ -128,6 +136,17 @@ static int host_info(struct call *call)
 	}
 	call->results[0] = call->nr_results - 1;
 	return KERN_SUCCESS;
+}
+
+/* flavor, room for the information */
+static int host_statistics(struct call *call)
+{
+	u32 count = call->args[1];
+	int ret;
+
+	ret = mach_host_statistics(call->args[0], call->id == HOST_STATISTICS_64,
+				   call->results + 1, &count);
+	return set_info(call, count, ret);
 }
 
 static int host_page_size(struct call *call)
@@ -359,6 +378,19 @@ static int set_get_status(struct call *call)
 	return ret;
 }
 
+static int port_set_mscount(struct call *call)
+{
+	struct mach_port *port;
+	int ret;
+
+	mach_lock();
+	port = mach_port_find_receive(call->space, call->args[0], &ret);
+	if (port)
+		port->make_send_count = call->args[1];
+	mach_unlock();
+	return ret;
+}
+
 static int port_insert_right(struct call *call)
 {
 	int ret;
@@ -577,56 +609,23 @@ static int thread_get_state(struct call *call)
 	return KERN_SUCCESS;
 }
 
-static void set_time(struct call *call, u64 ns)
-{
-	u32 rest;
-
-	set_result(call, div_u64_rem(ns, NSEC_PER_SEC, &rest));
-	set_result(call, rest / NSEC_PER_USEC);
-}
-
 /* flavor, room for the information */
 static int thread_info(struct call *call)
 {
-	u32 state, usage = 0, suspended;
-	struct task_struct *task;
-	u64 user, system;
+	u32 count = call->args[1];
+	int ret;
 
-	if (call->args[0] != THREAD_BASIC_INFO || call->args[1] < THREAD_BASIC_INFO_COUNT)
-		return KERN_INVALID_ARGUMENT;
-	task = get_pid_task(call->port->thread, PIDTYPE_PID);
-	if (!task)
-		return KERN_TERMINATED;
-	if (READ_ONCE(task->flags) & PF_EXITING) {
-		put_task_struct(task);
-		return KERN_TERMINATED;
-	}
-	mach_lock();
-	suspended = call->port->suspended;
-	mach_unlock();
-	state = READ_ONCE(task->__state);
-	if (task == current || state == TASK_RUNNING) {
-		state = TH_STATE_RUNNING;
-		usage = min_t(u32, TH_USAGE_SCALE, READ_ONCE(task->se.avg.util_avg) *
-						   TH_USAGE_SCALE / SCHED_CAPACITY_SCALE);
-	} else if (suspended) {
-		state = TH_STATE_STOPPED;
-	} else {
-		state = state & TASK_UNINTERRUPTIBLE ? TH_STATE_UNINTERRUPTIBLE : TH_STATE_WAITING;
-	}
-	task_cputime_adjusted(task, &user, &system);
-	put_task_struct(task);
+	ret = mach_thread_info(call->port, call->args[0], call->results + 1, &count);
+	return set_info(call, count, ret);
+}
 
-	set_result(call, THREAD_BASIC_INFO_COUNT);
-	set_time(call, user);
-	set_time(call, system);
-	set_result(call, usage);
-	set_result(call, POLICY_TIMESHARE);
-	set_result(call, state);
-	set_result(call, 0);	/* Flags */
-	set_result(call, suspended);
-	set_result(call, 0);	/* How long it has slept: never told by XNU */
-	return KERN_SUCCESS;
+static int task_info(struct call *call)
+{
+	u32 count = call->args[1];
+	int ret;
+
+	ret = mach_task_info(call->args[0], call->results + 1, &count);
+	return set_info(call, count, ret);
 }
 
 /*
@@ -798,6 +797,36 @@ static int vm_read_overwrite64(struct call *call)
 {
 	set_result64(call, arg64(call, 2));
 	return vm_copy64(call);
+}
+
+/* The copy goes in the reply */
+static int read_memory(struct call *call, u64 address, u64 size)
+{
+	int ret = mach_vm_read(address, size, &call->bytes);
+
+	call->reply = REPLY_BYTES;
+	call->count = size;
+	return ret;
+}
+
+static int vm_read(struct call *call)
+{
+	return read_memory(call, call->args[0], call->args[1]);
+}
+
+static int vm_read64(struct call *call)
+{
+	return read_memory(call, arg64(call, 0), arg64(call, 2));
+}
+
+static int vm_msync(struct call *call)
+{
+	return mach_vm_msync(call->args[0], call->args[1], call->args[2]);
+}
+
+static int vm_msync64(struct call *call)
+{
+	return mach_vm_msync(arg64(call, 0), arg64(call, 2), call->args[4]);
 }
 
 static int vm_deallocate64(struct call *call)
@@ -996,6 +1025,30 @@ static int io_registry_entry_from_path(struct call *call)
 	return KERN_SUCCESS;
 }
 
+static int io_registry_get_root_entry(struct call *call)
+{
+	set_right(call, mach_io_root_port);
+	return KERN_SUCCESS;
+}
+
+/* The name of the property, after that of a plane to look in for the second one */
+static int io_registry_entry_get_property(struct call *call)
+{
+	bool recursively = call->id == IO_GET_PROPERTY_RECURSIVELY;
+	unsigned int words = 0;
+	const char *name;
+
+	if (recursively) {
+		words = get_string(call, 0, IO_NAME_MAX, &name);
+		if (!words)
+			return MIG_BAD_ARGUMENTS;
+	}
+	words = get_string(call, words, IO_NAME_MAX, &name);
+	if (!words || words + recursively != call->nr_args)
+		return MIG_BAD_ARGUMENTS;
+	return IO_RETURN_NOT_FOUND;
+}
+
 /* It goes away with the last right */
 static int new_io_object(struct call *call, enum mach_port_kind kind)
 {
@@ -1115,20 +1168,31 @@ static const struct service services[] = {
 	{ 202,	MACH_PORT_HOST,		NO_RIGHT,	0, .handler = host_page_size },
 	{ 205,	MACH_PORT_HOST,		NO_RIGHT,	0, .handler = host_get_io_master },
 	{ 206,	MACH_PORT_HOST,		NO_RIGHT,	1, .handler = host_get_clock_service },
+	{ 216,	MACH_PORT_HOST,		NO_RIGHT,	2, .handler = host_statistics },
+	{ HOST_STATISTICS_64, MACH_PORT_HOST, NO_RIGHT,	2, .handler = host_statistics },
 	{ 1000,	MACH_PORT_CLOCK,	NO_RIGHT,	0, .handler = clock_get_time },
 	{ 2802,	MACH_PORT_IO_ITERATOR,	NO_RIGHT,	0, .handler = io_iterator_next },
 	{ 2803,	MACH_PORT_IO_ITERATOR,	NO_RIGHT,	0, .handler = io_iterator_reset },
 	{ 2804,	MACH_PORT_IO_MASTER,	NO_RIGHT,	2, .variable = true,
 	  .handler = io_service_get_matching_services },
+	{ 2805,	MACH_PORT_IO_POWER,	NO_RIGHT,	2, .variable = true,
+	  .handler = io_registry_entry_get_property },
+	{ 2805,	MACH_PORT_IO_ROOT,	NO_RIGHT,	2, .variable = true,
+	  .handler = io_registry_entry_get_property },
 	{ 2809,	MACH_PORT_IO_MASTER,	NO_RIGHT,	2, .variable = true,
 	  .handler = io_registry_entry_from_path },
 	{ 2815,	MACH_PORT_IO_POWER,	ONE_RIGHT,	1, .handler = io_service_open },
 	{ 2816,	MACH_PORT_IO_CONNECT,	NO_RIGHT,	0, .handler = io_service_close },
+	{ 2827,	MACH_PORT_IO_MASTER,	NO_RIGHT,	0, .handler = io_registry_get_root_entry },
 	{ 2834,	MACH_PORT_IO_ITERATOR,	NO_RIGHT,	0, .handler = io_iterator_is_valid },
 	{ 2849,	MACH_PORT_IO_MASTER,	ONE_RIGHT,	5, .variable = true,
 	  .handler = io_service_add_notification },
 	{ 2850,	MACH_PORT_IO_POWER,	ONE_RIGHT,	3, .variable = true,
 	  .handler = io_service_add_interest_notification },
+	{ IO_GET_PROPERTY_RECURSIVELY, MACH_PORT_IO_POWER, NO_RIGHT, 5, .variable = true,
+	  .handler = io_registry_entry_get_property },
+	{ IO_GET_PROPERTY_RECURSIVELY, MACH_PORT_IO_ROOT, NO_RIGHT, 5, .variable = true,
+	  .handler = io_registry_entry_get_property },
 	{ 2862,	MACH_PORT_IO_POWER,	RIGHT_AND_MEMORY, 4, .handler = io_service_open_extended },
 	{ IO_ADD_NOTIFICATION_64, MACH_PORT_IO_MASTER, ONE_RIGHT, 5, .variable = true,
 	  .handler = io_service_add_notification },
@@ -1140,6 +1204,7 @@ static const struct service services[] = {
 	{ 3206,	MACH_PORT_TASK,		NO_RIGHT,	1, .handler = port_deallocate },
 	{ 3207,	MACH_PORT_TASK,		NO_RIGHT,	2, .handler = port_get_refs },
 	{ 3208,	MACH_PORT_TASK,		NO_RIGHT,	3, .handler = port_mod_refs },
+	{ 3210,	MACH_PORT_TASK,		NO_RIGHT,	2, .handler = port_set_mscount },
 	{ 3211,	MACH_PORT_TASK,		NO_RIGHT,	1, .handler = set_get_status },
 	{ 3212,	MACH_PORT_TASK,		NO_RIGHT,	2, .handler = set_move_member },
 	{ 3213,	MACH_PORT_TASK,		ONE_RIGHT,	3, .handler = port_request_notification },
@@ -1153,6 +1218,7 @@ static const struct service services[] = {
 	{ 3402,	MACH_PORT_TASK,		NO_RIGHT,	0, .handler = task_threads },
 	{ 3403,	MACH_PORT_TASK,		RIGHTS,		1, .handler = ports_register },
 	{ 3404,	MACH_PORT_TASK,		NO_RIGHT,	0, .handler = ports_lookup },
+	{ 3405,	MACH_PORT_TASK,		NO_RIGHT,	2, .handler = task_info },
 	{ 3409,	MACH_PORT_TASK,		NO_RIGHT,	1, .handler = task_get_special_port },
 	{ 3410,	MACH_PORT_TASK,		ONE_RIGHT,	1, .handler = task_set_special_port },
 	{ 3413,	MACH_PORT_TASK,		ONE_RIGHT,	3, .handler = task_set_exception_ports },
@@ -1169,8 +1235,10 @@ static const struct service services[] = {
 	{ 3802,	MACH_PORT_TASK,		NO_RIGHT,	2, .handler = vm_deallocate, .remote = true },
 	{ 3803,	MACH_PORT_TASK,		NO_RIGHT,	4, .handler = vm_protect },
 	{ 3804,	MACH_PORT_TASK,		NO_RIGHT,	3, .handler = vm_inherit },
+	{ 3805,	MACH_PORT_TASK,		NO_RIGHT,	2, .handler = vm_read },
 	{ 3808,	MACH_PORT_TASK,		NO_RIGHT,	3, .handler = vm_copy },
 	{ 3809,	MACH_PORT_TASK,		NO_RIGHT,	3, .handler = vm_read_overwrite },
+	{ 3810,	MACH_PORT_TASK,		NO_RIGHT,	3, .handler = vm_msync },
 	{ 3812,	MACH_PORT_TASK,		ONE_RIGHT,	9, .handler = vm_map, .remote = true },
 	{ 3814,	MACH_PORT_TASK,		ONE_RIGHT,	7, .handler = vm_remap, .remote = true },
 	{ 3816,	MACH_PORT_TASK,		ONE_RIGHT,	3, .handler = make_memory_entry, .remote = true },
@@ -1181,8 +1249,10 @@ static const struct service services[] = {
 	{ 4801,	MACH_PORT_TASK,		NO_RIGHT,	4, .handler = vm_deallocate64, .remote = true },
 	{ 4802,	MACH_PORT_TASK,		NO_RIGHT,	6, .handler = vm_protect64 },
 	{ 4803,	MACH_PORT_TASK,		NO_RIGHT,	5, .handler = vm_inherit64 },
+	{ 4804,	MACH_PORT_TASK,		NO_RIGHT,	4, .handler = vm_read64 },
 	{ 4807,	MACH_PORT_TASK,		NO_RIGHT,	6, .handler = vm_copy64 },
 	{ 4808,	MACH_PORT_TASK,		NO_RIGHT,	6, .handler = vm_read_overwrite64 },
+	{ 4809,	MACH_PORT_TASK,		NO_RIGHT,	5, .handler = vm_msync64 },
 	{ 4811,	MACH_PORT_TASK,		ONE_RIGHT,	13, .handler = vm_map64, .remote = true },
 	{ 4813,	MACH_PORT_TASK,		ONE_RIGHT,	11, .handler = vm_remap64, .remote = true },
 	{ 4817,	MACH_PORT_TASK,		ONE_RIGHT,	5, .handler = make_memory_entry64, .remote = true },
@@ -1197,8 +1267,10 @@ static int do_call(struct call *call, struct mach_message *request)
 	unsigned int i, words = 0, size = request->body_size / sizeof(u32);
 	unsigned int nr_args, nr_descriptors;
 
+	/* Some are for several kinds of objects */
 	for (i = 0; i < ARRAY_SIZE(services); i++)
-		if (services[i].id == request->header.id)
+		if (services[i].id == request->header.id &&
+		    (!service || services[i].kind == call->port->kind))
 			service = &services[i];
 	if (!service) {
 		pr_info_ratelimited("%s[%d]: request %u is not implemented\n",
@@ -1296,10 +1368,12 @@ static struct mach_message *make_reply(struct call *call, u32 id, int ret)
 		*data = call->count;
 		return reply;
 	}
-	if (call->reply == REPLY_NAMES) {
-		desc->data = call->names;
+	if (call->reply == REPLY_NAMES || call->reply == REPLY_BYTES) {
+		desc->data = call->reply == REPLY_NAMES ? call->names : call->bytes;
 		desc->type = MACH_MSG_OOL_DESCRIPTOR;
-		desc->size = call->count * sizeof(u32);
+		desc->size = call->count;
+		if (call->reply == REPLY_NAMES)
+			desc->size *= sizeof(u32);
 		*data = call->count;
 		return reply;
 	}

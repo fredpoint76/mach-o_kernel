@@ -428,6 +428,16 @@ static u32 set_cthread32(u32 base)
 	return selector;
 }
 
+/* What the thread gave last, or 0 */
+u64 darwin_arch_thread_data(struct task_struct *task)
+{
+#ifdef CONFIG_X86_64
+	if (darwin_task_is_64bit(task))
+		return task->thread.gsbase;
+#endif
+	return get_desc_base(&task->thread.tls_array[0]);
+}
+
 static u32 machdep_call32(unsigned int nr, struct pt_regs *regs)
 {
 	u64 arg;

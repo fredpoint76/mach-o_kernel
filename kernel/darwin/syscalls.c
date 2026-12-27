@@ -1398,7 +1398,7 @@ static const struct darwin_sysent darwin_sysent[] = {
 	[363]	= HANDLER("ipipip", darwin_kevent),
 	[364]	= LINUX2("pii", lchown32, lchown),
 	/* Followed by arguments that Mac OS X 10.5 does not have */
-	[366]	= HANDLER("ppi", darwin_bsdthread_register),
+	[366]	= HANDLER("ppippq", darwin_bsdthread_register),
 	[367]	= HANDLER("", darwin_workq_open),
 	[368]	= HANDLER("ipii", darwin_workq_kernreturn),
 	[372]	= LINUX("", gettid),

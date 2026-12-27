@@ -37,6 +37,7 @@
 #define MIG_BAD_ARGUMENTS		(-304)
 #define IO_RETURN_BAD_ARGUMENT		((int)0xe00002c2)
 #define IO_RETURN_UNSUPPORTED		((int)0xe00002c7)
+#define IO_RETURN_NOT_FOUND		((int)0xe00002f0)
 #define IO_RETURN_NO_DEVICE		((int)0xe00002c0)
 
 /* mach_msg_return_t */
@@ -202,11 +203,37 @@ struct mig_ndr_record {
 /* thread_info(): flavor, size in words, states */
 #define THREAD_BASIC_INFO		3
 #define THREAD_BASIC_INFO_COUNT		10
+#define THREAD_IDENTIFIER_INFO		4
+#define THREAD_IDENTIFIER_INFO_COUNT	6
+#define THREAD_SCHED_TIMESHARE_INFO	10
+#define THREAD_SCHED_TIMESHARE_INFO_COUNT 5
+#define THREAD_SCHED_RR_INFO		11
+#define THREAD_SCHED_FIFO_INFO		12
 #define TH_USAGE_SCALE			1000
 #define TH_STATE_RUNNING		1
 #define TH_STATE_STOPPED		2
 #define TH_STATE_WAITING		3
 #define TH_STATE_UNINTERRUPTIBLE	4
+
+/* task_info() */
+#define TASK_ABSOLUTETIME_INFO		1
+#define TASK_EVENTS_INFO		2
+#define TASK_THREAD_TIMES_INFO		3
+#define TASK_BASIC_INFO_32		4
+#define TASK_BASIC_INFO_64		5
+#define TASK_BASIC2_INFO_32		6
+
+/* host_statistics() */
+#define HOST_LOAD_INFO			1
+#define HOST_LOAD_INFO_COUNT		6
+#define LOAD_SCALE			1000
+#define HOST_VM_INFO			2
+#define HOST_VM_INFO_REV0_COUNT		12
+#define HOST_VM_INFO_REV1_COUNT		14
+#define HOST_VM_INFO_COUNT		15
+#define HOST_CPU_LOAD_INFO		3
+#define HOST_VM_INFO64			4
+#define HOST_VM_INFO64_COUNT		24
 
 #define POLICY_TIMESHARE		1
 #define POLICY_RR			2
@@ -223,6 +250,12 @@ struct mig_ndr_record {
 #define MAP_MEM_NAMED_CREATE		0x00020000	/* New memory */
 #define MAP_MEM_PURGABLE		0x00040000
 #define MAP_MEM_NAMED_REUSE		0x00080000	/* Give the parent, if it is the same */
+/* vm_msync() */
+#define VM_SYNC_ASYNCHRONOUS		0x01
+#define VM_SYNC_SYNCHRONOUS		0x02
+#define VM_SYNC_KILLPAGES		0x08
+#define VM_SYNC_DEACTIVATE		0x10
+#define VM_SYNC_CONTIGUOUS		0x20
 #define VM_PURGABLE_GET_STATE		1
 #define VM_PURGABLE_PURGE_ALL		2
 #define VM_PURGABLE_NONVOLATILE		0

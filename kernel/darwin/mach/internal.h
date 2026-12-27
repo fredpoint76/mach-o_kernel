@@ -52,8 +52,9 @@ enum mach_port_kind {
 	MACH_PORT_SESSION,	/* Of audit: only something to show */
 	MACH_PORT_MEMORY,	/* A memory object, which never changes */
 	MACH_PORT_TASK_NAME,	/* Tells which task it is, without control of it */
-	/* What there is of IOKit: the way in, the root of power management */
+	/* What there is of IOKit: the way in, the root of all and of power management */
 	MACH_PORT_IO_MASTER,
+	MACH_PORT_IO_ROOT,
 	MACH_PORT_IO_POWER,
 	MACH_PORT_IO_CONNECT,	/* An open service */
 	MACH_PORT_IO_NOTIFY,	/* A notification that never comes */
@@ -256,6 +257,7 @@ extern struct mach_port *mach_host_port;
 extern struct mach_port *mach_clock_ports[2];
 extern struct mach_port *mach_io_master_port;
 extern struct mach_port *mach_io_power_port;
+extern struct mach_port *mach_io_root_port;
 
 struct mach_port *mach_port_alloc(enum mach_port_kind kind);
 struct mach_port *mach_port_get(struct mach_port *port);
@@ -338,6 +340,11 @@ int mach_memory_remap(struct mach_space *space, struct mach_port *target, u64 *a
 		      u64 mask, u32 flags, struct mach_port *source, u64 from, bool copy,
 		      u32 *prot, u32 *max_prot, u32 inherit);
 
+/* info.c: @count is the room at @info in words, and then what is used */
+int mach_host_statistics(u32 flavor, bool wide, u32 *info, u32 *count);
+int mach_task_info(u32 flavor, u32 *info, u32 *count);
+int mach_thread_info(struct mach_port *port, u32 flavor, u32 *info, u32 *count);
+
 /* vm.c: on the current process */
 int mach_vm_error(long err);
 bool mach_page_range(u64 address, u64 size, unsigned long *start, unsigned long *len);
@@ -345,6 +352,9 @@ int mach_vm_purgable(u64 address, u32 control, u32 *state);
 int mach_vm_allocate(u64 *address, u64 size, u32 flags);
 int mach_vm_deallocate(u64 address, u64 size);
 int mach_vm_copy(u64 from, u64 size, u64 to);
+/* The caller frees the copy, which is NULL without a size */
+int mach_vm_read(u64 address, u64 size, void **copy);
+int mach_vm_msync(u64 address, u64 size, u32 flags);
 int mach_vm_inherit(u64 address, u64 size, u32 inherit);
 int mach_vm_protect(u64 address, u64 size, u32 prot);
 /* Zeroes if @file is NULL */

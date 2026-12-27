@@ -121,6 +121,9 @@ s64 darwin_bsdthread_register(struct darwin_call *call)
 		    (u32)call->args[2] <= PTHREAD_SIZE_MAX) {
 			process->workq_start = call->args[1];
 			process->pthread_size = call->args[2];
+			/* Before Mac OS X 10.6, there is no such argument */
+			if (call->args[5] < process->pthread_size)
+				process->dispatch_queue = call->args[5];
 			smp_store_release(&process->thread_start, call->args[0]);
 			ret = 0;
 		}
@@ -895,6 +898,15 @@ void darwin_thread_wait_stop(struct pid *thread)
 	put_task_struct(task);
 }
 EXPORT_SYMBOL_GPL(darwin_thread_wait_stop);
+
+void darwin_thread_handles(struct task_struct *task, u64 *data, u64 *queue)
+{
+	struct darwin_process *process = registered_process();
+
+	*data = darwin_arch_thread_data(task);
+	*queue = *data + (process ? process->dispatch_queue : 0);
+}
+EXPORT_SYMBOL_GPL(darwin_thread_handles);
 
 int darwin_thread_state(struct pid *thread, u32 flavor, u32 *state, u32 *count)
 {

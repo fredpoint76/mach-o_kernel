@@ -5,6 +5,7 @@
  * No libc and no kernel headers: every number here is Darwin's.
  */
 typedef unsigned char u8;
+typedef unsigned long long u64;
 typedef unsigned int u32;
 typedef int s32;
 
@@ -36,7 +37,8 @@ long trap_sysenter(long nr, ...);
 #define ADDR(x)		(u32)(x)
 #define GET_ADDR(p)	((p)[0])
 enum { VM_ALLOCATE = 3801, VM_DEALLOCATE, VM_PROTECT, VM_INHERIT, VM_COPY = 3808, VM_OVERWRITE,
-       VM_MAP = 3812, ENTRY = 3825, PURGABLE = 3830, VM_REMAP = 3814 };
+       VM_READ = 3805, VM_MSYNC = 3810, VM_MAP = 3812,
+       ENTRY = 3825, PURGABLE = 3830, VM_REMAP = 3814 };
 #define ADDR_WORDS	1
 #define FREE		0x50000000UL
 /* The other ways into the kernel have global variables */
@@ -54,7 +56,8 @@ long trap_syscall(long nr, ...);
 #define ADDR(x)		L64((unsigned long)(x))
 #define GET_ADDR(p)	GET64(p)
 enum { VM_ALLOCATE = 4800, VM_DEALLOCATE, VM_PROTECT, VM_INHERIT, VM_COPY = 4807, VM_OVERWRITE,
-       VM_MAP = 4811, ENTRY = 4817, PURGABLE, VM_REMAP = 4813 };
+       VM_READ = 4804, VM_MSYNC = 4809, VM_MAP = 4811,
+       ENTRY = 4817, PURGABLE, VM_REMAP = 4813 };
 #define ADDR_WORDS	2
 #define FREE		0x500000000UL
 #define THREAD_TRAP	trap_simple
@@ -224,10 +227,10 @@ static u32 new_semaphore(int value)
 }
 
 /* On a semaphore that nobody signals: this also tests timeouts */
+static u32 never;
+
 static void msleep(int ms)
 {
-	static u32 never;
-
 	if (!never)
 		never = new_semaphore(0);
 	check("sleep", MACH(38, (long)never, 0L, ms * 1000000L), 49);
@@ -271,6 +274,123 @@ static void test_self(void)
 	check("timebase denominator", info[1], 1);
 	check("timebase, bad address", MACH(89, 1L), 5);
 	check("unknown trap", MACH(120), 4);
+}
+
+static void set_thread_data(unsigned long address)
+{
+	long ax;
+
+#ifdef __i386__
+	asm volatile("push %1; push $0; int $0x82; add $8, %%esp"
+		     : "=a" (ax) : "r" (address), "0" (3) : "edx", "ecx", "memory", "cc");
+#else
+	asm volatile("syscall"
+		     : "=a" (ax) : "D" (address), "0" (0x3000003L)
+		     : "rdx", "rcx", "r11", "memory", "cc");
+#endif
+}
+
+static u64 result64(unsigned int i)
+{
+	return RESULT(i) | (u64)RESULT(i + 1) << 32;
+}
+
+static void test_thread_identifier(unsigned long queue)
+{
+	static u32 data[4];
+	u32 thread = MACH(27);
+
+	set_thread_data(P(data));
+	check("thread identifier", RPC(thread, 3612, 4, 6), 0);
+	check("thread identifier, count", RESULT(0), 6);
+	check("thread identifier, id", result64(1), UNIX(372));
+	check("thread identifier, not null", result64(1) != 0, 1);
+	check("thread identifier, handle", result64(3), P(data));
+	check("thread identifier, queue", result64(5), P(data) + queue);
+	set_thread_data(0);
+	check("thread identifier again", RPC(thread, 3612, 4, 12), 0);
+	check("thread identifier, no handle", result64(3), 0);
+	check("thread identifier, too short", RPC(thread, 3612, 4, 5), 4);
+	check("thread priorities", RPC(thread, 3612, 10, 5), 0);
+	check("thread priorities, count", RESULT(0), 5);
+	check("thread priorities, base", RESULT(2), 31);
+	check("thread, round robin", RPC(thread, 3612, 11, 5), 28);
+	check("thread, first in first out", RPC(thread, 3612, 12, 5), 28);
+}
+
+/* Times, sizes and counts of the process */
+static void test_task_info(void)
+{
+	u64 user, system;
+
+	check("task_info", RPC(task, 3405, 5, 10), 0);
+	check("task_info, count", RESULT(0), 10);
+	check("task_info, not suspended", RESULT(1), 0);
+	check("task_info, resident", result64(4) > 4096 && result64(4) <= result64(2), 1);
+	check("task_info, size", result64(2) % 4096, 0);
+	check("task_info, policy", RESULT(10), 1);
+	check("task_info, 32 bits", RPC(task, 3405, 4, 8), 0);
+	check("task_info, 32 bits, count", RESULT(0), 8);
+	check("task_info, 32 bits, resident", RESULT(3) > 4096 && RESULT(3) <= RESULT(2), 1);
+	check("task_info, 32 bits, policy", RESULT(8), 1);
+	check("task_info, most", RPC(task, 3405, 6, 8), 0);
+	check("task_info, too short", RPC(task, 3405, 5, 9), 4);
+	check("task_info, unknown", RPC(task, 3405, 99, 32), 4);
+	check("task_info of a thread", RPC(MACH(27), 3405, 5, 10), 4);
+	check("task_info, times", RPC(task, 3405, 1, 8), 0);
+	user = result64(1);
+	system = result64(3);
+	check("task_info, times, total", user >= result64(5) && system >= result64(7), 1);
+	check("task_info, has run", user + system > 0, 1);
+	check("task_info, threads", RPC(task, 3405, 3, 4), 0);
+	check("task_info, threads, times", RESULT(2) < 1000000 && RESULT(4) < 1000000, 1);
+	check("task_info, events", RPC(task, 3405, 2, 8), 0);
+	check("task_info, faults", RESULT(1) > 0 && RESULT(8) > 0, 1);
+}
+
+static void test_host_statistics(void)
+{
+	const u32 host = MACH(29);
+	u32 i, idle, pages, free, total;
+
+	check("memory", RPC(host, 219, 4, 24), 0);
+	check("memory, count", RESULT(0), 24);
+	free = RESULT(1);
+	pages = RESULT(1) + RESULT(2) + RESULT(3) + RESULT(4);
+	check("memory, free", free > 0 && RESULT(4) > 0, 1);
+	check("memory, faults", result64(13) > 0, 1);
+	check("memory, too short", RPC(host, 219, 4, 23), 5);
+	check("memory, 32 bits", RPC(host, 216, 2, 15), 0);
+	check("memory, 32 bits, count", RESULT(0), 15);
+	total = RESULT(1) + RESULT(2) + RESULT(3) + RESULT(4);
+	check("memory, same size", total, pages);
+	check("memory, 32 bits, faults", RESULT(9) > 0, 1);
+	check("memory, first layout", RPC(host, 219, 2, 13), 0);
+	check("memory, first layout, count", RESULT(0), 12);
+	check("memory, second layout", RPC(host, 216, 2, 14), 0);
+	check("memory, second layout, count", RESULT(0), 14);
+	check("memory, 64 bits in the old request", RPC(host, 216, 4, 24), 4);
+	check("host_info, memory", RPC(host, 200, 1, 12), 0);
+	check("memory, all of it", pages, (RESULT(11) | (u64)RESULT(12) << 32) / 4096);
+
+	check("processors", RPC(host, 216, 3, 4), 0);
+	check("processors, count", RESULT(0), 4);
+	for (i = total = 0; i < 4; i++)
+		total += RESULT(1 + i);
+	idle = RESULT(3);
+	check("processors, have run", total > 0, 1);
+	msleep(100);
+	RPC(host, 216, 3, 4);
+	check("processors, idle", RESULT(3) >= idle, 1);
+	for (i = 0; i < 4; i++)
+		total -= RESULT(1 + i);
+	/* 100 ms for each, in units of 10 ms */
+	check("processors, unit", -total >= 5 && -total <= 2000, 1);
+	check("load", RPC(host, 216, 1, 6), 0);
+	check("load, count", RESULT(0), 6);
+	check("load, rest", RESULT(4) > 0, 1);
+	check("load, too short", RPC(host, 216, 1, 5), 5);
+	check("statistics, unknown", RPC(host, 219, 77, 40), 4);
 }
 
 static void test_ports(void)
@@ -494,6 +614,7 @@ static void test_complex(void)
 /* What a new process does before anything else */
 static void start_task(void)
 {
+	never = 0;
 	task = MACH(28);
 	reply_port = MACH(26);
 }
@@ -554,6 +675,10 @@ static void test_port_state(void)
 	check("receive_status, two send-once", RESULT(6), 2);
 	check("receive_status, no send right", RESULT(7), 0);
 	check("receive_status, no-senders request", RESULT(9), 1);
+	check("set_mscount", RPC(task, 3210, port, 7), 0);
+	RPC(task, 3217, port, 2, 10);
+	check("set_mscount, result", RESULT(3), 7);
+	check("set_mscount, send right", RPC(task, 3210, task, 7), 17);
 	check("receive_status, too short", RPC(task, 3217, port, 2, 9), 5);
 	check("receive_status, send right", RPC(task, 3217, task, 2, 10), 17);
 	RPC(task, 3205, 0x50003);
@@ -692,6 +817,41 @@ static void test_memory(void)
 #else
 #define LARGE	0x400000000UL
 #endif
+
+static void test_read(void)
+{
+	static u8 data[9000];
+	const u8 *copy;
+	u32 i;
+
+	for (i = 0; i < sizeof(data); i++)
+		data[i] = i * 5;
+	check("vm_read", RPC(task, VM_READ, ADDR(data + 1), ADDR(8999)), 0);
+	copy = (u8 *)OOL_ADDRESS(&reply.body[1]);
+	check("vm_read, size", OOL_SIZE(&reply.body[1]), 8999);
+	check("vm_read, count", reply.body[3 + OOL_WORDS], 8999);
+	for (i = 0; i < 8999 && copy[i] == data[i + 1]; i++)
+		;
+	check("vm_read, data", i, 8999);
+	RPC(task, VM_DEALLOCATE, ADDR(copy), ADDR(8999));
+	check("vm_read, nothing", RPC(task, VM_READ, ADDR(data), ADDR(0)), 0);
+	check("vm_read, nothing, address", OOL_ADDRESS(&reply.body[1]), 0);
+	check("vm_read, not there", RPC(task, VM_READ, ADDR(4096), ADDR(8)), 1);
+	check("vm_read, too large", RPC(task, VM_READ, ADDR(data), ADDR(0x7f000000)), 6);
+
+	check("vm_msync", RPC(task, VM_MSYNC, ADDR(data), ADDR(sizeof(data)), 2), 0);
+	check("vm_msync, contiguous", RPC(task, VM_MSYNC, ADDR(data), ADDR(8192), 0x22), 0);
+	check("vm_msync, hole", RPC(task, VM_MSYNC, ADDR(FREE), ADDR(8192), 1), 0);
+	check("vm_msync, hole, contiguous", RPC(task, VM_MSYNC, ADDR(FREE), ADDR(8192), 0x22), 1);
+	check("vm_msync, both", RPC(task, VM_MSYNC, ADDR(data), ADDR(8192), 3), 4);
+	/* A file, which memory that is shared has */
+	RPC(task, VM_ALLOCATE, ADDR(0), ADDR(8192), 1);
+	copy = (u8 *)RESULT_ADDR;
+	RPC_RIGHT(task, ENTRY, COPY_SEND, 0, L64(8192), L64(P(copy)), 3);
+	RPC(task, 3205, RESULT_PORT);
+	check("vm_msync, file", RPC(task, VM_MSYNC, ADDR(copy), ADDR(8192), 0x22), 0);
+	RPC(task, VM_DEALLOCATE, ADDR(copy), ADDR(8192));
+}
 
 static void test_copy(void)
 {
@@ -1767,7 +1927,9 @@ static void test_kevent(void)
 	check("no more", UNIX(363, kq, 0L, 0L, P(&got), 1L, P(no_time)), 0);
 
 	/* Threads, that can only be registered once */
-	UNIX(366, P(thread_entry), P(workq_entry), 0x1000L);
+	test_thread_identifier(0);
+	UNIX(366, P(thread_entry), P(workq_entry), 0x1000L, 0L, 0L, 0x48L);
+	test_thread_identifier(0x48);
 	event_port = a;
 	check("thread", UNIX(360, 1L, (long)done, 0x10000L, 0L, 0L) != 0, 1);
 	check("message from a thread", UNIX(363, kq, 0L, 0L, P(&got), 1L, 0L), 1);
@@ -2015,6 +2177,8 @@ static void test_suspend(void)
 	check("thread_info, too short", RPC(thread_self, 3612, 3, 9), 4);
 	check("thread_info, wrong kind", RPC(thread_self, 3612, 99, 12), 4);
 	check("thread_info of a task", RPC(task, 3612, 3, 10), 4);
+	check("identifier of a thread", RPC(thread_self, 3612, 4, 6), 0);
+	check("identifier of a thread, another", result64(1) && result64(1) != UNIX(372), 1);
 	check("state of a thread that runs", RPC(thread_self, 3603, STATE, STATE_COUNT), 0);
 	check("state, stack", on_thread_stack(&RESULT(1)), 1);
 	check("state, any kind", RPC(thread_self, 3603, 7, 144), 0);
@@ -2404,6 +2568,19 @@ static void test_iokit(void)
 	RPC(task, 3205, notify);
 	check("wait, too short", rpc_port(master, id - 1, MAKE_SEND, port, p - args - 1, args),
 	      -304);
+	check("root", rpc_port(master, 2827, 0, 0, 0, 0), 0);
+	notify = reply.body[1];
+	check("root type", port_type(notify), TYPE(SEND));
+	p = put_string(args, "IOPlatformUUID");
+	check("property", rpc_port(notify, 2805, 0, 0, p - args, args), (s32)0xe00002f0);
+	check("property, power", rpc_port(power, 2805, 0, 0, p - args, args), (s32)0xe00002f0);
+	check("property, not an entry", rpc_port(master, 2805, 0, 0, p - args, args), 4);
+	check("property, too long", rpc_port(power, 2805, 0, 0, p - args + 1, args), -304);
+	p = put_string(put_string(args, "IOService"), "IOPlatformUUID");
+	*p++ = 1;
+	check("property, all", rpc_port(notify, 2855, 0, 0, p - args, args), (s32)0xe00002f0);
+	check("property, all, short", rpc_port(notify, 2855, 0, 0, p - args - 1, args), -304);
+	RPC(task, 3205, notify);
 	check("superclass", rpc_port(power, 2860, 0, 0, 0, 0), -303);
 
 	check("io_service_close", rpc_port(connect, 2816, 0, 0, 0, 0), 0);
@@ -2537,8 +2714,11 @@ static void run(const char *name, long (*how)(long nr, ...))
 	test_memory();
 	test_memory64();
 	test_copy();
+	test_read();
 	test_overwrite();
 	test_host();
+	test_host_statistics();
+	test_task_info();
 	test_notifications();
 	test_names();
 	test_port_sets();

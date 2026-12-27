@@ -100,6 +100,7 @@ struct darwin_process {
 	u64			thread_start;	/* 0 until registered */
 	u64			workq_start;
 	u32			pthread_size;
+	u32			dispatch_queue;	/* offset in the data of a thread */
 	struct darwin_workq	workq;
 	bool			resolver;	/* of identities */
 	wait_queue_head_t	resolver_wait;
@@ -210,6 +211,7 @@ struct darwin_thread_regs {
 };
 
 void darwin_arch_start_thread(const struct darwin_thread_regs *start, bool abi32);
+u64 darwin_arch_thread_data(struct task_struct *task);
 int darwin_arch_thread_state(struct task_struct *task, u32 flavor, u32 *state, u32 *count);
 void darwin_arch_start_workq(struct task_struct *task, bool abi32);
 
