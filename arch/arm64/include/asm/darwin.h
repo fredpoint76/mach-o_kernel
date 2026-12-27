@@ -2,6 +2,18 @@
 #ifndef __ASM_DARWIN_H
 #define __ASM_DARWIN_H
 
+/*
+ * The common page, where XNU has it, and one before it for code. Nothing else is
+ * near: XNU keeps the gigabyte that ends there for itself.
+ */
+#define DARWIN_COMMPAGE			0xfffffc000
+#define DARWIN_COMMPAGE_TEXT		(DARWIN_COMMPAGE - PAGE_SIZE)
+
+/* A system call for that code only, out of the range of Darwin */
+#define DARWIN_COMMPAGE_WORKQ		0x7fff0002
+
+#ifndef __ASSEMBLER__
+
 #include <linux/thread_info.h>
 #include <linux/types.h>
 
@@ -75,4 +87,7 @@ static inline int darwin_setup_frame(struct ksignal *ksig, struct pt_regs *regs)
 static __always_inline void darwin_exit_to_user_mode(void) { }
 #endif
 
+int darwin_map_commpage(void);
+
+#endif /* !__ASSEMBLER__ */
 #endif /* __ASM_DARWIN_H */

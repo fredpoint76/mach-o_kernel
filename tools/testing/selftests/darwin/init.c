@@ -124,6 +124,7 @@ int main(int argc, char **argv)
 	loopback_up();
 	run("/abi32");
 	run("/abi64");
+	run("/hello");
 	seccomp_test();
 
 	dir = opendir("/macho");

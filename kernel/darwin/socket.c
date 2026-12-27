@@ -19,6 +19,8 @@
 #include <linux/fs.h>
 #include <linux/in.h>
 #include <linux/in6.h>
+#include <linux/mm.h>
+#include <linux/mman.h>
 #include <linux/net.h>
 #include <linux/sizes.h>
 #include <linux/slab.h>
@@ -546,7 +548,7 @@ static int put_control(struct control *control, bool abi32, int level, int type,
 	return 0;
 }
 
-/* AF_UNIX: Linux has already used the buffer of the program */
+/* AF_UNIX: Linux has already used the buffer of the program, as for a 32-bit one */
 static int convert_user_control(struct control *control, bool abi32, u32 used)
 {
 	void *in;
@@ -584,6 +586,38 @@ static int convert_kernel_control(struct control *control, bool abi32, void *in,
 		pos += CMSG_ALIGN(from->cmsg_len);
 	}
 	return ret;
+}
+
+/*
+ * Linux only gives descriptors to memory of the process. Its own headers are
+ * larger than those that the program has room for, so take other memory for a
+ * while. There is room for no more descriptors than the program can get.
+ */
+#define SCRATCH_SIZE	(DARWIN_CMSG_MAX + sizeof(struct cmsghdr))
+
+static int get_scratch(const struct control *control, unsigned long *scratch, size_t *size)
+{
+	if (control->room <= sizeof(struct darwin_cmsghdr))
+		return 0;
+	*scratch = vm_mmap(NULL, 0, SCRATCH_SIZE, PROT_READ | PROT_WRITE,
+			   MAP_PRIVATE | MAP_ANONYMOUS, 0);
+	if (IS_ERR_VALUE(*scratch))
+		return -ENOMEM;
+	*size = min_t(u32, control->room, DARWIN_CMSG_MAX) + sizeof(struct cmsghdr) -
+		sizeof(struct darwin_cmsghdr);
+	return 0;
+}
+
+static int put_scratch(struct control *control, bool abi32, unsigned long scratch, size_t used)
+{
+	void *in __free(kfree) = NULL;
+
+	if (used)
+		in = memdup_user(user_ptr(scratch), used);
+	vm_munmap(scratch, SCRATCH_SIZE);
+	if (IS_ERR(in))
+		return PTR_ERR(no_free_ptr(in));
+	return convert_kernel_control(control, abi32, in, used);
 }
 
 /*
@@ -739,6 +773,7 @@ s64 darwin_recvmsg(struct darwin_call *call)
 	struct darwin_msghdr64 dmsg;
 	struct sockaddr_storage addr;
 	struct control control = {};
+	unsigned long scratch = 0;
 	struct msghdr msg = {};
 	struct socket *sock;
 	size_t size = 0;
@@ -770,8 +805,14 @@ s64 darwin_recvmsg(struct darwin_call *call)
 			if (!buf)
 				return -ENOMEM;
 			msg.msg_control = buf;
-		} else if (IS_ENABLED(CONFIG_COMPAT) || !IS_ENABLED(CONFIG_64BIT)) {
-			/* Only this way can it receive descriptors */
+		} else if (!IS_ENABLED(CONFIG_COMPAT) && IS_ENABLED(CONFIG_64BIT)) {
+			ret = get_scratch(&control, &scratch, &size);
+			if (ret)
+				return ret;
+			msg.msg_control_user = user_ptr(scratch);
+			msg.msg_control_is_user = true;
+		} else {
+			/* A 32-bit program of Linux has the same headers */
 			size = control.room;
 			msg.msg_control_user = user_ptr(control.uaddr);
 			msg.msg_control_is_user = true;
@@ -780,18 +821,23 @@ s64 darwin_recvmsg(struct darwin_call *call)
 		msg.msg_controllen = size;
 	}
 
-	ret = get_iovec(ITER_DEST, &dmsg, call->abi32, &iov, &msg.msg_iter);
-	if (ret)
-		return ret;
 	if (dmsg.msg_name)
 		msg.msg_name = &addr;
-	ret = sock_recvmsg(sock, &msg, flags | msg.msg_flags);
-	kfree(iov);
-	if (ret < 0)
+	ret = get_iovec(ITER_DEST, &dmsg, call->abi32, &iov, &msg.msg_iter);
+	if (!ret) {
+		ret = sock_recvmsg(sock, &msg, flags | msg.msg_flags);
+		kfree(iov);
+	}
+	if (ret < 0) {
+		if (scratch)
+			vm_munmap(scratch, SCRATCH_SIZE);
 		return ret;
+	}
 
 	size -= msg.msg_controllen;
-	if (is_unix)
+	if (scratch)
+		err = put_scratch(&control, call->abi32, scratch, size);
+	else if (is_unix)
 		err = convert_user_control(&control, call->abi32, size);
 	else
 		err = convert_kernel_control(&control, call->abi32, buf, size);

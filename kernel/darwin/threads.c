@@ -737,7 +737,7 @@ s64 darwin_workq_open(struct darwin_call *call)
 	if (!process || !process->workq_start)
 		return -EINVAL;
 	/* The threads start in the common page */
-	if (!IS_ENABLED(CONFIG_X86_64))
+	if (!IS_ENABLED(CONFIG_64BIT))
 		return -EOPNOTSUPP;
 	WRITE_ONCE(process->workq.open, true);
 	return 0;

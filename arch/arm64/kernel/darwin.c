@@ -100,7 +100,15 @@ s64 darwin_arch_fork(bool vfork)
 /* Set up what the address space of a Darwin process has besides its program. */
 int darwin_arch_setup_mm(void)
 {
-	return 0;
+	return darwin_map_commpage();
+}
+
+static void set_thread_start(struct pt_regs *regs, u64 pc, u64 sp)
+{
+	start_thread_common(regs, pc, PSR_MODE_EL0t | (regs->pstate & PSR_SSBS_BIT));
+	regs->sp = round_down(sp, 16);
+	/* There is no system call to restart */
+	forget_syscall(regs);
 }
 
 /* The current thread goes to a function of Libc. The registers are the ABI. */
@@ -108,15 +116,17 @@ void darwin_arch_start_thread(const struct darwin_thread_regs *start, bool abi32
 {
 	struct pt_regs *regs = current_pt_regs();
 
-	start_thread_common(regs, start->ip, PSR_MODE_EL0t);
-	regs->sp = round_down(start->sp, 16);
+	set_thread_start(regs, start->ip, start->sp);
 	for (int i = 0; i < ARRAY_SIZE(start->args); i++)
 		regs->regs[i] = start->args[i];
 }
 
-/* Not reached: darwin_workq_open() says that there are no work queues */
+/* A new thread, which has not run yet, starts with darwin_workq_start() */
 void darwin_arch_start_workq(struct task_struct *task, bool abi32)
 {
+	struct pt_regs *regs = task_pt_regs(task);
+
+	set_thread_start(regs, DARWIN_COMMPAGE_TEXT, regs->sp);
 }
 
 /* Layouts of the registers. The first one is the other one after its header. */
@@ -267,6 +277,11 @@ void darwin_syscall_enter(struct pt_regs *regs)
 		default:
 			regs->regs[0] = darwin_mach_trap(-nr, regs);
 		}
+		return;
+	}
+
+	if (nr == DARWIN_COMMPAGE_WORKQ) {
+		set_return(regs, &call, darwin_workq_start(&call));
 		return;
 	}
 
