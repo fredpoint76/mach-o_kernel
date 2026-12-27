@@ -16,6 +16,7 @@
 #include <linux/fs.h>
 #include <linux/mman.h>
 #include <linux/module.h>
+#include <linux/net.h>
 #include <linux/nospec.h>
 #include <linux/pid.h>
 #include <linux/poll.h>
@@ -369,6 +370,52 @@ static s64 linux_fcntl(struct darwin_call *call, int cmd, u64 arg)
 	return darwin_linux_syscall(false, DARWIN_NR64(fcntl), call->args);
 }
 
+/* Whether a write to a pipe without readers only fails, for this open file */
+static void assign_no_sigpipe(struct file *file, bool val)
+{
+	guard(spinlock)(&file->f_lock);
+	if (val)
+		file->f_iocb_flags |= IOCB_NOSIGNAL;
+	else
+		file->f_iocb_flags &= ~IOCB_NOSIGNAL;
+}
+
+static s64 fcntl_no_sigpipe(int fd, bool set, bool val)
+{
+	CLASS(fd, f)(fd);
+	struct socket *sock;
+
+	if (fd_empty(f))
+		return -EBADF;
+	/* The same as SO_NOSIGPIPE */
+	sock = IS_ENABLED(CONFIG_NET) ? sock_from_file(fd_file(f)) : NULL;
+	if (sock && set)
+		assign_bit(SOCK_NOSIGPIPE, &sock->flags, val);
+	else if (sock)
+		return test_bit(SOCK_NOSIGPIPE, &sock->flags);
+	else if (set)
+		assign_no_sigpipe(fd_file(f), val);
+	else
+		return !!(fd_file(f)->f_iocb_flags & IOCB_NOSIGNAL);
+	return 0;
+}
+
+/* Linux computes f_iocb_flags again when the flags change */
+static s64 set_file_flags(struct darwin_call *call, int flags)
+{
+	CLASS(fd, f)(call->args[0]);
+	bool no_sigpipe;
+	s64 ret;
+
+	if (fd_empty(f))
+		return -EBADF;
+	no_sigpipe = fd_file(f)->f_iocb_flags & IOCB_NOSIGNAL;
+	ret = linux_fcntl(call, F_SETFL, flags);
+	if (no_sigpipe)
+		assign_no_sigpipe(fd_file(f), true);
+	return ret;
+}
+
 static s64 darwin_fcntl(struct darwin_call *call)
 {
 	int fd = call->args[0], flags;
@@ -389,7 +436,7 @@ static s64 darwin_fcntl(struct darwin_call *call)
 		return ret < 0 ? ret : linux_to_darwin_open_flags(ret);
 	case DARWIN_F_SETFL:
 		flags = darwin_to_linux_open_flags(arg);
-		return flags < 0 ? flags : linux_fcntl(call, F_SETFL, flags);
+		return flags < 0 ? flags : set_file_flags(call, flags);
 	case DARWIN_F_GETOWN:
 		return linux_fcntl(call, F_GETOWN, 0);
 	case DARWIN_F_SETOWN:
@@ -404,6 +451,10 @@ static s64 darwin_fcntl(struct darwin_call *call)
 		return LINUX_CALL(call, fsync);
 	case DARWIN_F_GETPATH:
 		return darwin_get_path(fd, arg);
+	case DARWIN_F_SETNOSIGPIPE:
+		return fcntl_no_sigpipe(fd, true, (int)arg);
+	case DARWIN_F_GETNOSIGPIPE:
+		return fcntl_no_sigpipe(fd, false, false);
 	case DARWIN_F_ADDSIGS:
 	case DARWIN_F_ADDFILESIGS:
 		/* dyld gives the code signatures, which Linux does not check */
@@ -1120,7 +1171,7 @@ static const struct darwin_sysent darwin_sysent[] = {
 	[6]	= HANDLER("i", darwin_close),
 	[7]	= HANDLER("ipip", darwin_wait4),
 	[9]	= LINUX("pp", link),
-	[10]	= LINUX("p", unlink),
+	[10]	= HANDLER("p", darwin_unlink),
 	[12]	= LINUX("p", chdir),
 	[13]	= LINUX("i", fchdir),
 	[15]	= LINUX("pi", chmod),
@@ -1215,6 +1266,7 @@ static const struct darwin_sysent darwin_sysent[] = {
 	[154]	= HANDLER("ippq", darwin_pwrite),
 	[157]	= HANDLER("pp", darwin_statfs),
 	[158]	= HANDLER("ip", darwin_fstatfs),
+	[165]	= HANDLER("piip", darwin_quotactl),
 	[169]	= HANDLER("iipp", darwin_csops),
 	[181]	= LINUX2("i", setgid32, setgid),
 	[182]	= HANDLER("i", darwin_setegid),
@@ -1234,8 +1286,17 @@ static const struct darwin_sysent darwin_sysent[] = {
 	[203]	= LINUX("pp", mlock),
 	[204]	= LINUX("pp", munlock),
 	[220]	= HANDLER("ppppp", darwin_getattrlist),
+	[226]	= HANDLER("p", darwin_delete),
 	[228]	= HANDLER("ipppp", darwin_fgetattrlist),
 	[230]	= LINUX("pii", poll),
+	[234]	= HANDLER("ppppii", darwin_getxattr),
+	[235]	= HANDLER("ipppii", darwin_fgetxattr),
+	[236]	= HANDLER("ppppii", darwin_setxattr),
+	[237]	= HANDLER("ipppii", darwin_fsetxattr),
+	[238]	= HANDLER("ppi", darwin_removexattr),
+	[239]	= HANDLER("ipi", darwin_fremovexattr),
+	[240]	= HANDLER("pppi", darwin_listxattr),
+	[241]	= HANDLER("ippi", darwin_flistxattr),
 	[243]	= HANDLER("ipi", darwin_initgroups),
 	[244]	= HANDLER("ppppp", darwin_posix_spawn),
 	[266]	= HANDLER("pii", darwin_shm_open),
