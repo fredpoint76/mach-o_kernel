@@ -295,11 +295,23 @@ s64 darwin_fstatfs64(struct darwin_call *call)
 	return statfs_fd(call, true);
 }
 
+/* Whether something else is mounted at the same place, on top of it */
+static bool is_covered(const struct path *mounted)
+{
+	struct path path = *mounted;
+	bool covered;
+
+	path_get(&path);
+	covered = follow_down_one(&path);
+	path_put(&path);
+	return covered;
+}
+
 /*
  * getfsstat(struct statfs *buf, int size, int flags)
  *
  * What is mounted, starting with the root of the process. Without a buffer, only
- * their number.
+ * their number. Programs do not expect to find the same place twice.
  */
 static s64 getfsstat(struct darwin_call *call, bool wide)
 {
@@ -320,6 +332,8 @@ static s64 getfsstat(struct darwin_call *call, bool wide)
 	for (const struct path *path = paths; path->mnt; path++) {
 		s64 ret = 0;
 
+		if (is_covered(path))
+			continue;
 		if (call->args[0]) {
 			if (count == max)
 				break;
