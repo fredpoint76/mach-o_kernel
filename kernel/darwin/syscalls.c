@@ -485,7 +485,7 @@ static s64 darwin_fcntl(struct darwin_call *call)
 		ret = linux_fcntl(call, F_GETFD, 0);
 		return ret < 0 ? ret : 0;
 	default:
-		return -EINVAL;
+		return DARWIN_MACOS11 ? darwin_macos11_fcntl(call) : -EINVAL;
 	}
 }
 
