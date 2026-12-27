@@ -3414,7 +3414,7 @@ static void test_attributes(void)
 	check("those", attrs[1], 0x80000008);
 	check("time", attrs[7], 0);
 	check("zeroes, not told", get_attrs("/tmp/at", (struct attrlist){ .common = 8 }, 8), 22);
-	check("unknown", get_attrs("/tmp/at", (struct attrlist){ .common = 0x20000000 }, 0), 22);
+	check("unknown", get_attrs("/tmp/at", (struct attrlist){ .common = 0x00080000 }, 0), 22);
 	check("both", get_attrs("/tmp", (struct attrlist){ .volume = 4, .file = 1 }, 0), 22);
 	check("no file", get_attrs("/tmp/none", (struct attrlist){ .common = 8 }, 0), 2);
 

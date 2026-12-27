@@ -102,6 +102,150 @@ static void test_at_calls(void)
 	OK("close", 0, 6, dir);
 }
 
+/*
+ * getattrlistbulk()
+ */
+
+struct attr_request {
+	u16 count, reserved;
+	u32 common, vol, dir, file, fork;
+};
+
+struct bulk_entry {
+	u32 size, common, vol, dir, file, fork;
+	u32 fields[];
+};
+
+#define BULK_DIR	"/tmp/bulk"
+#define BULK_FILES	300
+
+/* The name is the first field, unless there is an error */
+static const char *entry_name(const u32 *field)
+{
+	return (const char *)field + field[0];
+}
+
+static void test_bulk(void)
+{
+	/* RETURNED_ATTRS, NAME, OBJTYPE and FILEID, the size of files, and the link id */
+	struct attr_request list = { 5, 0, 0x82000009, 0, 0, 2, 0x10 };
+	static char buf[4096] __attribute__((aligned(8)));
+	static char seen[BULK_FILES], name[32] = BULK_DIR "/f000";
+	const struct bulk_entry *e = (const void *)buf;
+	long fd, n, total = 0, bad = 0, dirs = 0;
+	int i, calls = 0;
+
+	OK("mkdir", 0, 136, P(BULK_DIR), 0700L);
+	OK("mkdir", 0, 136, P(BULK_DIR "/dir"), 0700L);
+	for (i = 0; i < BULK_FILES; i++) {
+		int at = sizeof(BULK_DIR) + 1;
+
+		name[at] = '0' + i / 100;
+		name[at + 1] = '0' + i / 10 % 10;
+		name[at + 2] = '0' + i % 10;
+		fd = SYS(5, P(name), 0x202L, 0600L);
+		SYS(201, fd, CARG(i));
+		SYS(6, fd);
+	}
+
+	fd = SYS(5, P(BULK_DIR), 0L, 0L);
+	while ((n = SYS(461, fd, P(&list), P(buf), (long)sizeof(buf), 0L)) > 0 && !trap_cf) {
+		e = (const void *)buf;
+		calls++;
+		while (n--) {
+			const char *s = entry_name(e->fields);
+
+			total++;
+			if (e->fields[2] == 2) {
+				dirs++;
+				bad += !same(s, "dir") || e->file || e->common != list.common;
+			} else {
+				i = (s[1] - '0') * 100 + (s[2] - '0') * 10 + s[3] - '0';
+				/* The file id, the size, then the link id, which is the same */
+				if (s[0] != 'f' || i >= BULK_FILES || seen[i]++ ||
+				    e->fields[2] != 1 || e->file != 2 || e->fork != 0x10 ||
+				    e->fields[5] != i || e->fields[3] != e->fields[7])
+					bad++;
+			}
+			bad += e->size & 7 && n;
+			e = (const void *)e + e->size;
+		}
+	}
+	check("end of the directory", trap_cf || n, 0);
+	check("all entries", total, BULK_FILES + 1);
+	check("one directory", dirs, 1);
+	check("wrong entries", bad, 0);
+	check("several calls", calls > 1, 1);
+	OK("still the end", 0, 461, fd, P(&list), P(buf), (long)sizeof(buf), 0L);
+
+	OK("rewind", 0, 199, fd, 0L, 0L);
+	FAIL("buffer too small", 34, 461, fd, P(&list), P(buf), 40L, 0L);
+	n = SYS(461, fd, P(&list), P(buf), 80L, 0L);
+	check("nothing is lost", n, 1);
+	OK("rewind", 0, 199, fd, 0L, 0L);
+
+	/* An attribute that does not exist: each entry says so */
+	list = (struct attr_request){ 5, 0, 0xa0000001, 0, 0, 0x80000000, 0 };
+	n = SYS(461, fd, P(&list), P(buf), (long)sizeof(buf), 0L);
+	check("entries with an error", n > 1, 1);
+	e = (const void *)buf;
+	/* The first can be the directory */
+	if (same(entry_name(e->fields + 1), "dir"))
+		e = (const void *)e + e->size;
+	check("what is returned", e->common, 0xa0000001);
+	check("the error", e->fields[0], 22);
+	check("the name", entry_name(e->fields + 1)[0], 'f');
+
+	/* Without one, it is only there when all are asked for */
+	list.file = 0;
+	OK("rewind", 0, 199, fd, 0L, 0L);
+	SYS(461, fd, P(&list), P(buf), (long)sizeof(buf), 0L);
+	e = (const void *)buf;
+	check("no error", e->common, 0x80000001);
+	OK("rewind", 0, 199, fd, 0L, 0L);
+	SYS(461, fd, P(&list), P(buf), (long)sizeof(buf), 8L);
+	check("no error, all", e->common, 0xa0000001);
+	check("no error, value", e->fields[0], 0);
+
+	list.common = 1;
+	FAIL("without what is returned", 22, 461, fd, P(&list), P(buf), 4096L, 0L);
+	list.common = 0x80000001;
+	list.vol = 1;
+	FAIL("of a volume", 22, 461, fd, P(&list), P(buf), 4096L, 0L);
+	list.vol = 0;
+	FAIL("bad buffer", 14, 461, fd, P(&list), 8L, 4096L, 0L);
+	SYS(6, fd);
+	FAIL("closed", 9, 461, fd, P(&list), P(buf), 4096L, 0L);
+	fd = SYS(5, P(name), 0L, 0L);
+	FAIL("not a directory", 20, 461, fd, P(&list), P(buf), 4096L, 0L);
+	SYS(6, fd);
+
+	/* A mount hides a directory, which is the one that is listed */
+	list = (struct attr_request){ 5, 0, 0x80000001, 0, 4, 0, 0 };
+	fd = SYS(5, P("/"), 0L, 0L);
+	n = SYS(461, fd, P(&list), P(buf), (long)sizeof(buf), 0L);
+	for (e = (const void *)buf, i = 0; n > 0; n--) {
+		if (same(entry_name(e->fields), "tmp"))
+			i |= e->fields[2];
+		if (same(entry_name(e->fields), "dir"))
+			i |= e->fields[2] << 1;
+		e = (const void *)e + e->size;
+	}
+	check("mount points", i, 1);
+	SYS(6, fd);
+
+	for (i = 0; i < BULK_FILES; i++) {
+		int at = sizeof(BULK_DIR) + 1;
+
+		name[at] = '0' + i / 100;
+		name[at + 1] = '0' + i / 10 % 10;
+		name[at + 2] = '0' + i % 10;
+		SYS(10, P(name));
+	}
+	SYS(137, P(BULK_DIR "/dir"));
+	OK("rmdir", 0, 137, P(BULK_DIR));
+}
+
 static void test_guards(void)
 {
 	u64 guard = 77, none = 0;
@@ -1158,8 +1302,10 @@ static void test_region(const char *path)
 	FAIL("shared_region_check_np", 12, 294, P(&start));
 	pid = do_fork();
 	if (!pid) {
+		int before = failures;
+
 		test_region_errors();
-		do_exit(failures != 0);
+		do_exit(failures != before);
 	}
 	check("errors", wait_child(pid), 0);
 
@@ -1237,6 +1383,7 @@ static void test_macos11(void)
 
 	section("calls of macOS 11");
 	test_at_calls();
+	test_bulk();
 	test_guards();
 	test_macos11_calls();
 	test_kevent_qos();

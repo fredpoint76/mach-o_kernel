@@ -2117,6 +2117,38 @@ static void test_port_events(long kq)
 }
 #endif
 
+#ifdef __aarch64__
+/* pthread_create_suspended_np() */
+static void test_suspended_thread(u32 done)
+{
+	int resumed = 0;
+	u32 *names, count;
+
+	event_name = 0;
+	check("suspended thread", UNIX(360, 0L, (long)done, 0x10000L, 0L, 0x20000000L) != 0, 1);
+	check("it does not run", MACH(38, (long)done, 0L, 20000000L), 49);
+	check("it has not run", event_name, 0);
+	check("task_threads", rpc_port(task, 3402, 0, 0, 0, 0), 0);
+	names = (u32 *)OOL_ADDRESS(&reply.body[1]);
+	count = OOL_SIZE(&reply.body[1]);
+	check("task_threads, count", count, 2);
+	for (u32 i = 0; i < count; i++)
+		resumed += RPC(names[i], 3606) == 0;
+	check("resume the only one", resumed, 1);
+	check("it runs", MACH(36, (long)done), 0);
+	check("its port", event_name != 0 && event_name != MACH(27), 1);
+	RPC(task, VM_DEALLOCATE, ADDR(names), ADDR(4 * count));
+
+	/* Never resumed: the process ends all the same */
+	if (!do_fork()) {
+		start_task();
+		UNIX(366, P(thread_entry), P(workq_entry), (long)PAGE, 0L, 0L, 0x48L);
+		do_exit(UNIX(360, 0L, 0L, 0x10000L, 0L, 0x20000000L) ? 7 : 8);
+	}
+	check("process with a suspended thread", wait_for(-1), 7 << 8);
+}
+#endif
+
 static void test_kevent(void)
 {
 	static const long no_time[2];
@@ -2160,6 +2192,10 @@ static void test_kevent(void)
 	check("thread ends", MACH(36, (long)done), 0);
 	check("port of the thread", port_type(event_name), 0);
 	check("pthread_kill, ended", UNIX(328, (long)event_name, 0L), 3);
+
+#ifdef __aarch64__
+	test_suspended_thread(done);
+#endif
 
 	check("work queues", UNIX(367, 0L), 0);
 	event_name = 0;
