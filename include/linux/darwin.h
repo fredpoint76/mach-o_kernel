@@ -4,6 +4,7 @@
 
 #include <linux/errno.h>
 #include <linux/ktime.h>
+#include <linux/mm_types.h>
 #include <linux/sched.h>
 #include <linux/types.h>
 
@@ -104,6 +105,25 @@ struct darwin_mach_ops {
  * common page of Darwin to the address space. The next exec resets it.
  */
 int darwin_abi_enable(void);
+
+/*
+ * Note where the dynamic linker of the current process lists the libraries, for
+ * TASK_DYLD_INFO. To be called with the memory of the new program; fork keeps it.
+ */
+static inline void darwin_set_dyld_info(unsigned long address, unsigned long size)
+{
+	current->mm->darwin_dyld_info = address;
+	current->mm->darwin_dyld_info_size = size;
+}
+
+#ifdef CONFIG_ARM64
+/*
+ * Say if the new program of the current process is arm64e. Others get functions
+ * from libraries that sign pointers, but do not know how to use these, so what
+ * signs and checks them does nothing: only return addresses stay signed.
+ */
+void darwin_set_arm64e(bool arm64e);
+#endif
 
 int darwin_mach_register(const struct darwin_mach_ops *ops);
 void darwin_mach_unregister(const struct darwin_mach_ops *ops);

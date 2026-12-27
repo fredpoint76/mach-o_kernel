@@ -246,6 +246,22 @@ struct macho_loadcmd_prebind_cksum {
 	__u8 data[];
 } __attribute__((__packed__));
 
+/* Mach-O section in a 64-bit segment load command */
+struct macho_loadcmd_section64 {
+	char name[16];
+	char seg_name[16];
+	__u64 vm_addr;
+	__u64 vm_size;
+	__u32 file_off;
+	__u32 align;
+	__u32 rel_off;
+	__u32 rel_count;
+	__u32 flags;
+	__u32 rsv1;
+	__u32 rsv2;
+	__u32 rsv3;
+} __attribute__((__packed__));
+
 /* Mach-O memory-mapped file segment (64-bit) */
 struct macho_loadcmd_segment64 {
 	struct macho_loadcmd_hdr hdr;

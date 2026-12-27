@@ -1411,6 +1411,11 @@ struct mm_struct {
 		atomic_t tlb_flush_batch_flushed;
 #endif
 		struct uprobes_state uprobes_state;
+#ifdef CONFIG_DARWIN_SYSCALLS
+		/* Where the dynamic linker of Darwin lists the libraries */
+		unsigned long darwin_dyld_info;
+		unsigned long darwin_dyld_info_size;
+#endif
 #ifdef CONFIG_PREEMPT_RT
 		struct rcu_head delayed_drop;
 #endif

@@ -124,9 +124,10 @@ enum {
 	/* ARM subtypes */
 	_ENTRY(ARM_ALL,			0x00000000),
 
-	/* ARM64 subtypes (arm64e needs pointer authentication: no support) */
+	/* ARM64 subtypes (arm64e needs pointer authentication) */
 	_ENTRY(ARM64_ALL,		0x00000000),
 	_ENTRY(ARM64_V8,		0x00000001),
+	_ENTRY(ARM64_ARM64E,		0x00000002),
 
 	/* Motorola 88xxx subtypes */
 	_ENTRY(M88K_ALL,		0x00000000),
@@ -288,6 +289,7 @@ static const struct macho_cpu_subentry macho_cpu_arm_subtypes[] = {
 static const struct macho_cpu_subentry macho_cpu_arm64_subtypes[] = {
 	_ENTRY(ARM64,	ALL,		"all ARM64",			 _PRF(1)),
 	_ENTRY(ARM64,	V8,		"ARMv8",			 _PRF(2)),
+	_ENTRY(ARM64,	ARM64E,		"arm64e",			 _PRF(3)),
 	{ .name = NULL },
 };
 #undef _PRF
@@ -383,6 +385,18 @@ static const struct macho_cpu_entry macho_cpu_types[] = {
 #undef _ENTRY
 };
 
+/* Whether the CPU has what a subtype that is supported needs */
+static inline bool macho_arch_has_cpu(macho_cpu_type_t type,
+				      macho_cpu_subtype_t subtype)
+{
+#ifdef CONFIG_ARM64
+	if (type == MACHO_CPU_TYPE_ARM64 &&
+	    subtype == MACHO_CPU_SUBTYPE_ARM64_ARM64E)
+		return cpu_have_named_feature(PACA);
+#endif
+	return true;
+}
+
 static unsigned int macho_check_cpu(macho_cpu_type_t type,
 					macho_cpu_subtype_t subtype)
 {
@@ -412,6 +426,11 @@ static unsigned int macho_check_cpu(macho_cpu_type_t type,
 	if (!entry || !entry->name) {
 		macho_dbg("Unknown %s subtype (%u)\n",
 				macho_cpu_types[i].name, subtype);
+		return 0;
+	}
+
+	if (!macho_arch_has_cpu(type, subtype)) {
+		macho_dbg("This CPU cannot run %s\n", entry->name);
 		return 0;
 	}
 

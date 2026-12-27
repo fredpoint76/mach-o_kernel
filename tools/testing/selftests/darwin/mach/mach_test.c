@@ -427,7 +427,15 @@ static void test_task_info_new(void)
 #else
 	check("task_info 18, only on arm64", RPC(task, 3405, 18, 10), 4);
 #endif
-	check("task_info 17, not known", RPC(task, 3405, 17, 5), 4);
+	/* This program has no dynamic linker */
+	check("task_info 17", RPC(task, 3405, 17, 5), 0);
+	check("task_info 17, count", RESULT(0), 5);
+	check("task_info 17, address", result64(1) | result64(3), 0);
+	check("task_info 17, 64 bits", RESULT(5), sizeof(long) == 8);
+	check("task_info 17, first form", RPC(task, 3405, 17, 4), 0);
+	check("task_info 17, first count", RESULT(0), 4);
+	check("task_info 17, too short", RPC(task, 3405, 17, 3), 4);
+	check("task_info 16, not known", RPC(task, 3405, 16, 5), 4);
 
 	check("task_info 13", RPC(task, 3405, 13, 2), 0);
 	check("task_info 13, user and group", RESULT(1) == UNIX(25) && RESULT(2) == UNIX(43), 1);

@@ -68,6 +68,7 @@ static inline bool can_mmap_file(struct file *file)
 struct macho_image {
 	unsigned long	arch_offset;	/* of this architecture in the file */
 	u32		cpu_type;
+	u32		cpu_subtype;
 	bool		is64;
 	bool		exec_stack;
 	u32		cmd_count;
@@ -405,6 +406,7 @@ static int macho_read_image(struct file *file, struct macho_image *img,
 
 	img->is64 = header.magic == MACHO_MACH64_MAGIC;
 	img->cpu_type = header.mach32.cpu_type;
+	img->cpu_subtype = header.mach32.cpu_subtype;
 	if (img->is64 != !!(img->cpu_type & MACHO_CPU_ABI64) ||
 	    (main && img->cpu_type != main->cpu_type) ||
 	    !macho_check_cpu(header.mach32.cpu_type,
@@ -541,6 +543,44 @@ static int macho_map_image(struct file *file, const struct macho_image *img)
 }
 
 /*
+ * Debuggers, and dyld itself, ask the kernel where dyld keeps the list of the
+ * libraries: that is a section of its own.
+ */
+static void macho_find_dyld_info(const struct macho_loadcmd_hdr *hdr,
+				 const struct macho_segment *seg,
+				 unsigned long slide)
+{
+	const union macho_loadcmd *lc = (const void *)hdr;
+	static const char name[] = "__all_image_info";	/* 16 bytes and a NUL */
+	u32 i, count;
+
+	if (strcmp(seg->name, "__DATA") && strcmp(seg->name, "__DATA_DIRTY"))
+		return;
+
+	if (hdr->cmd == MACHO_LC(SEGMENT64)) {
+		const struct macho_loadcmd_section64 *sect =
+			(const void *)(&lc->segment64 + 1);
+
+		count = min_t(u32, lc->segment64.sect_count,
+			      (hdr->size - sizeof(lc->segment64)) / sizeof(*sect));
+		for (i = 0; i < count; i++)
+			if (!strncmp(sect[i].name, name, sizeof(sect[i].name)))
+				macho_set_dyld_info(sect[i].vm_addr + slide,
+						    sect[i].vm_size);
+	} else {
+		const struct macho_loadcmd_section32 *sect =
+			(const void *)(&lc->segment32 + 1);
+
+		count = min_t(u32, lc->segment32.sect_count,
+			      (hdr->size - sizeof(lc->segment32)) / sizeof(*sect));
+		for (i = 0; i < count; i++)
+			if (!strncmp(sect[i].name, name, sizeof(sect[i].name)))
+				macho_set_dyld_info(sect[i].vm_addr + slide,
+						    sect[i].vm_size);
+	}
+}
+
+/*
  * Map the dynamic linker at the address it was linked for or, if something is
  * there already, anywhere else: it relocates itself. Its entry point in img is
  * updated.
@@ -583,6 +623,7 @@ static int macho_map_dyld(struct file *file, struct macho_image *img)
 		err = macho_map_segment(file, img, &seg, slide, MAP_FIXED);
 		if (err)
 			return err;
+		macho_find_dyld_info(hdr, &seg, slide);
 	}
 	img->entry += slide;
 	return 0;
@@ -617,6 +658,56 @@ static int macho_put_strings(void __user **sp, unsigned long *str, int count,
 	return macho_put_word(sp, 0, is64);
 }
 
+#define MACHO_APPLE_COUNT	6
+#define MACHO_APPLE_SIZE	(PATH_MAX + 512)
+
+/*
+ * Since Mac OS X 10.7, more and more strings follow the environment. These are
+ * those that the libraries of macOS 11 need, and the path has a name there. They
+ * go below bprm->p. Their addresses are returned.
+ */
+static int macho_put_apple(struct linux_binprm *bprm, u64 *addrs)
+{
+	unsigned long top = bprm->vma->vm_end;
+	unsigned long size = PAGE_ALIGN_DOWN(min(rlimit(RLIMIT_STACK), SZ_64M));
+	size_t offsets[MACHO_APPLE_COUNT], len = 0;
+	u64 random[4];
+	int i = 0, err = 0;
+	char *buf;
+
+	buf = kmalloc(MACHO_APPLE_SIZE, GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+	get_random_bytes(random, sizeof(random));
+
+#define MACHO_ADD_APPLE(fmt, ...) do {					\
+	offsets[i++] = len;						\
+	len += scnprintf(buf + len, MACHO_APPLE_SIZE - len, fmt,	\
+			 __VA_ARGS__) + 1;				\
+} while (0)
+	MACHO_ADD_APPLE("executable_path=%s", bprm->filename);
+	/* The second byte is 0, to stop functions which copy strings */
+	MACHO_ADD_APPLE("stack_guard=0x%llx", random[0] & ~0xff00ULL);
+	MACHO_ADD_APPLE("malloc_entropy=0x%llx,0x%llx", random[1], random[2]);
+	MACHO_ADD_APPLE("ptr_munge=0x%llx", random[3]);
+	/* Top and size, then what is allocated, with a page to guard it */
+	MACHO_ADD_APPLE("main_stack=0x%lx,0x%lx,0x%lx,0x%lx", top, size,
+			top - size - PAGE_SIZE, size + PAGE_SIZE);
+	/* No signature tells which programs are from the system: allow all */
+	MACHO_ADD_APPLE("arm64e_abi=%s", "all");
+#undef MACHO_ADD_APPLE
+
+	bprm->p -= len;
+	if (copy_to_user((void __user *)bprm->p, buf, len))
+		err = -EFAULT;
+	for (i = 0; i < MACHO_APPLE_COUNT; i++)
+		addrs[i] = bprm->p + offsets[i];
+
+	memzero_explicit(random, sizeof(random));
+	kfree_sensitive(buf);
+	return err;
+}
+
 /*
  * Set up the stack as XNU does, from the stack pointer upwards:
  *
@@ -624,7 +715,7 @@ static int macho_put_strings(void __user **sp, unsigned long *str, int count,
  *	argc, aligned on 16 bytes
  *	argv[0] ... argv[argc - 1], NULL
  *	envp[0] ... envp[envc - 1], NULL
- *	apple[0] (path of the executable), NULL
+ *	apple[0] (path of the executable), others on arm64, NULL
  *	the strings, already copied by exec
  */
 static int macho_setup_stack(struct linux_binprm *bprm,
@@ -633,10 +724,20 @@ static int macho_setup_stack(struct linux_binprm *bprm,
 	bool is64 = img->is64;
 	struct mm_struct *mm = current->mm;
 	size_t word = is64 ? sizeof(u64) : sizeof(u32);
-	size_t words = 1 + (bprm->argc + 1) + (bprm->envc + 1) + 2;
+	u64 apple[MACHO_APPLE_COUNT] = { bprm->exec };
+	int i, apple_count = 1;
 	unsigned long str = mm->arg_start;
+	size_t words;
 	void __user *sp;
 	int err;
+
+	if (macho_arch_apple_strings()) {
+		err = macho_put_apple(bprm, apple);
+		if (err)
+			return err;
+		apple_count = MACHO_APPLE_COUNT;
+	}
+	words = 1 + (bprm->argc + 1) + (bprm->envc + 1) + (apple_count + 1);
 
 	bprm->p = round_down(bprm->p - words * word, 16);
 	if (img->dyld)
@@ -660,7 +761,8 @@ static int macho_setup_stack(struct linux_binprm *bprm,
 		return err;
 	mm->env_end = str;
 
-	err = macho_put_word(&sp, bprm->exec, is64);
+	for (i = 0; i < apple_count && !err; i++)
+		err = macho_put_word(&sp, apple[i], is64);
 	if (!err)
 		err = macho_put_word(&sp, 0, is64);
 
@@ -767,6 +869,7 @@ static int load_macho_binary(struct linux_binprm *bprm)
 
 	macho_arch_set_personality(img.is64);
 	setup_new_exec(bprm);
+	macho_arch_set_subtype(img.cpu_subtype);
 	set_binfmt(&binfmt_macho);
 
 	err = macho_setup_arg_pages(bprm, &img);

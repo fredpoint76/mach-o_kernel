@@ -280,6 +280,7 @@ struct mig_ndr_record {
 #define TASK_BASIC2_INFO_32		6
 #define TASK_SECURITY_TOKEN		13
 #define TASK_AUDIT_TOKEN		15
+#define TASK_DYLD_INFO			17
 #define TASK_BASIC_INFO_64_2		18	/* What arm64 uses instead of 5 */
 #define MACH_TASK_BASIC_INFO		20
 #define TASK_VM_INFO			22

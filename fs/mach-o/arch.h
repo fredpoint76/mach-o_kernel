@@ -8,8 +8,11 @@
  * macho_arch_thread():		 read pc and sp out of a LC_UNIXTHREAD state,
  *				 false if the state is not the general registers
  * macho_arch_set_personality(): switch the task to 32 or 64 bits
+ * macho_arch_set_subtype():	 the same for the kind of CPU, after setup_new_exec()
  * macho_arch_stack_top():	 end address of the stack
  * macho_arch_start_thread():	 set the registers of the new program
+ * macho_arch_apple_strings():	 whether the program is from a Darwin that gives
+ *				 more than its path after the environment
  */
 
 # include <linux/processor.h>
@@ -40,7 +43,16 @@ static inline int macho_enable_darwin_abi(void)
 {
 	return darwin_abi_enable();
 }
+
+static inline void macho_set_dyld_info(unsigned long addr, unsigned long size)
+{
+	darwin_set_dyld_info(addr, size);
+}
 # else
+static inline void macho_set_dyld_info(unsigned long addr, unsigned long size)
+{
+}
+
 static inline int macho_enable_darwin_abi(void)
 {
 	return 0;
@@ -79,6 +91,15 @@ static inline bool macho_arch_thread(u32 cpu_type, u32 flavor, const u32 *state,
  * not exported. The two functions below do the same with what is available to
  * modules, so that the loader can be built for an unpatched kernel.
  */
+static inline bool macho_arch_apple_strings(void)
+{
+	return false;
+}
+
+static inline void macho_arch_set_subtype(u32 cpu_subtype)
+{
+}
+
 static inline void macho_arch_set_personality(bool is64)
 {
 # ifdef CONFIG_X86_64
@@ -126,6 +147,11 @@ static inline void macho_arch_start_thread(struct pt_regs *regs,
 
 # include <asm/elf.h>
 
+static inline bool macho_arch_apple_strings(void)
+{
+	return true;
+}
+
 static inline bool macho_arch_thread(u32 cpu_type, u32 flavor, const u32 *state,
 				     u32 count, u64 *pc, u64 *sp)
 {
@@ -142,6 +168,14 @@ static inline void macho_arch_set_personality(bool is64)
 {
 	clear_thread_flag(TIF_32BIT);
 	current->personality &= ~READ_IMPLIES_EXEC;
+}
+
+static inline void macho_arch_set_subtype(u32 cpu_subtype)
+{
+# ifdef CONFIG_DARWIN_SYSCALLS
+	darwin_set_arm64e((cpu_subtype & ~MACHO_CPU_SUBTYPE_MASK) ==
+			  MACHO_CPU_SUBTYPE_ARM64_ARM64E);
+# endif
 }
 
 static inline unsigned long macho_arch_stack_top(bool is64)

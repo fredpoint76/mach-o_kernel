@@ -346,6 +346,17 @@ int mach_task_info(u32 flavor, u32 *info, u32 *count)
 	struct usage usage;
 	u64 most;
 
+	if (flavor == TASK_DYLD_INFO) {
+		/* At first there was no word to tell if the list is 64-bit */
+		if (*count < 4)
+			return KERN_INVALID_ARGUMENT;
+		put64(info, current->mm->darwin_dyld_info);
+		put64(info + 2, current->mm->darwin_dyld_info_size);
+		if (*count > 4)
+			info[4] = mach_is_64bit();
+		*count = min(*count, 5U);
+		return KERN_SUCCESS;
+	}
 	if (flavor == TASK_VM_INFO || flavor == TASK_VM_INFO_PURGEABLE)
 		return task_vm_info(info, count);
 

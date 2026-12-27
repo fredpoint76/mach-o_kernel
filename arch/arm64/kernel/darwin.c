@@ -13,6 +13,7 @@
 #include <linux/cpufeature.h>
 #include <linux/darwin.h>
 #include <linux/errno.h>
+#include <linux/prctl.h>
 #include <linux/ptrace.h>
 #include <linux/sched/signal.h>
 #include <linux/sched/task.h>
@@ -23,6 +24,7 @@
 
 #include <asm/cacheflush.h>
 #include <asm/darwin.h>
+#include <asm/pointer_auth.h>
 #include <asm/syscall.h>
 #include <asm/syscall_wrapper.h>
 #include <asm/tlbflush.h>
@@ -310,3 +312,18 @@ void darwin_syscall_enter(struct pt_regs *regs)
 		ret = darwin_linux_syscall(false, ent->linux64, call.args);
 	set_return(regs, &call, ret);
 }
+
+/*
+ * With a key that is off, the instructions to sign and check pointers leave them
+ * as they are, and calls to a signed pointer accept one that is not.
+ */
+void darwin_set_arm64e(bool arm64e)
+{
+#ifdef CONFIG_ARM64_PTR_AUTH
+	const unsigned long keys = PR_PAC_APIAKEY | PR_PAC_APDAKEY | PR_PAC_APDBKEY;
+
+	if (system_supports_address_auth())
+		ptrauth_set_enabled_keys(current, keys, arm64e ? keys : 0);
+#endif
+}
+EXPORT_SYMBOL_GPL(darwin_set_arm64e);
