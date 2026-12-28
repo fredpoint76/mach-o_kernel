@@ -3354,7 +3354,7 @@ static void test_shm(void)
 	FAIL("shm_open, another name", 2, 266, P("/com.apple/shared"), 2L, 0L);
 	FAIL("shm_open, long name", 63, 266, P("1234567890123456789012345678901"), 0x202L, 0600L);
 	OK("shm_unlink", 0, 267, P("com.apple/shared"));
-	FAIL("shm_unlink, missing", 22, 267, P("com.apple/shared"));
+	FAIL("shm_unlink, missing", MACOS11 ? 2 : 22, 267, P("com.apple/shared"));
 	FAIL("shm_open, removed", 2, 266, P("com.apple/shared"), 2L, 0L);
 	OK("still there", 1, 153, b, P(buf), 1L, Q(5));
 	check("contents", buf[0], 'z');
@@ -3635,6 +3635,100 @@ static void test_set_attributes(void)
 	check("mode", mode, 0010600);
 	SYS(10, P("/tmp/fifo"));
 	FAIL("mknod, device", 1, 14, P("/tmp/dev"), 0020600L, 0L);
+}
+
+/* Pipes and sockets have no link, as they have no name */
+static void test_links(void)
+{
+	static union { u8 b[160]; u16 h[80]; } st;
+	int fds[2];
+	long fd;
+
+	fds[0] = SYS(42);
+	fds[1] = trap_rval2;
+	for (int i = 0; i < 2; i++) {
+		st.h[3] = 9;
+		OK("fstat64, pipe", 0, 339, CARG(fds[i]), P(&st));
+		check("type", st.h[2] & 0170000, 0010000);
+		check("links", st.h[3], 0);
+		SYS(6, CARG(fds[i]));
+	}
+	OK("socketpair", 0, 135, 1L, 1L, 0L, P(fds));
+	OK("fstat64, socket", 0, 339, CARG(fds[0]), P(&st));
+	check("links", st.h[3], 0);
+	SYS(6, CARG(fds[0]));
+	SYS(6, CARG(fds[1]));
+
+	SYS(14, P("/tmp/fifo"), 0010600L, 0L);
+	fd = SYS(5, P("/tmp/fifo"), 2L, 0L);
+	OK("fstat64, fifo", 0, 339, fd, P(&st));
+	check("links", st.h[3], 1);
+	SYS(6, fd);
+	SYS(10, P("/tmp/fifo"));
+	FAIL("fstat64, not open", 9, 339, fd, P(&st));
+}
+
+static void test_set_time(void)
+{
+#ifdef __i386__
+	struct { int sec, usec; } then, now, bad = { -1, 0 };
+#else
+	struct { s64 sec; int usec, pad; } then, now, bad = { -1, 0, 0 };
+#endif
+	int zone[2] = {};
+	int pid;
+
+	SYS(116, P(&then), 0L, 0L);
+	then.sec += 3600;
+	OK("settimeofday", 0, 122, P(&then), 0L);
+	SYS(116, P(&now), 0L, 0L);
+	then.sec -= 3600;
+	OK("settimeofday, back", 0, 122, P(&then), P(zone));
+	check("an hour later", now.sec - then.sec >= 3600 && now.sec - then.sec < 3610, 1);
+	SYS(116, P(&now), 0L, 0L);
+	check("as before", now.sec - then.sec >= 0 && now.sec - then.sec < 10, 1);
+
+	OK("settimeofday, nothing", 0, 122, 0L, 0L);
+	FAIL("settimeofday, before 1970", 1, 122, P(&bad), 0L);
+	FAIL("settimeofday, bad address", 14, 122, 1L, 0L);
+	FAIL("settimeofday, bad zone", 14, 122, P(&then), 1L);
+	pid = do_fork();
+	if (!pid) {
+		SYS(23, 1000L);
+		SYS(122, P(&then), 0L);
+		do_exit(trap_cf ? 0 : 1);
+	}
+	check("settimeofday, another user", wait_child(pid), 0);
+}
+
+/* A little of a large area must not take a huge page, which can have 32M */
+static void test_small_pages(void)
+{
+#if MACOS11
+	const long huge = 32L << 20;
+	long area = SYS(197, 0L, 2 * huge, 3L, 0x1002L, -1L, Q(0));
+	long start = (area + huge - 1) & -huge;
+	u8 there[2] = { 9, 9 };
+	int pid;
+
+	check("mmap", trap_cf, 0);
+	*(volatile char *)start = 1;
+	OK("mincore", 0, 78, start, 2L * PAGE, P(there));
+	check("touched", there[0] & 1, 1);
+	check("not touched", there[1] & 1, 0);
+	SYS(73, area, 2 * huge);
+
+	/* This is for a child as well */
+	pid = do_fork();
+	if (!pid) {
+		area = SYS(197, 0L, 2 * huge, 3L, 0x1002L, -1L, Q(0));
+		start = (area + huge - 1) & -huge;
+		*(volatile char *)start = 1;
+		SYS(78, start, 2L * PAGE, P(there));
+		do_exit((there[0] & 1) == 1 && !(there[1] & 1) ? 0 : 1);
+	}
+	check("in a child", wait_child(pid), 0);
+#endif
 }
 
 static void test_pathconf(void)
@@ -4463,6 +4557,12 @@ static void run(const char *name, long (*fn)(long nr, ...))
 	test_attributes();
 	section("setting attributes");
 	test_set_attributes();
+	section("links");
+	test_links();
+	section("setting the time");
+	test_set_time();
+	section("small pages");
+	test_small_pages();
 	section("pathconf");
 	test_pathconf();
 	section("sigwait");
