@@ -37,6 +37,7 @@
 
 #include <asm/darwin.h>
 
+#include "../exit.h"
 #include "internal.h"
 
 static void __user *user_ptr(u64 arg)
@@ -254,6 +255,47 @@ static s64 darwin_wait4(struct darwin_call *call)
 	if (call->args[3] && put_rusage(call->args[3], &ru, call->abi32))
 		return -EFAULT;
 	return pid;
+}
+
+/* waitid(int type, int id, siginfo_t *info, int options) */
+static s64 darwin_waitid(struct darwin_call *call)
+{
+	const u32 states = DARWIN_WEXITED | DARWIN_WSTOPPED | DARWIN_WCONTINUED;
+	int which = call->args[0], id = call->args[1], options = 0;
+	u32 dopts = call->args[3];
+	struct waitid_info wait = {};
+	struct kernel_siginfo info;
+	union darwin_siginfo out = {};
+	size_t size = call->abi32 ? sizeof(out.si32) : sizeof(out.si64);
+	long ret;
+
+	/* The types have the same numbers. XNU has no P_PIDFD. */
+	if (!(dopts & states) || (dopts & ~(states | DARWIN_WNOHANG | DARWIN_WNOWAIT)) ||
+	    which < P_ALL || which > P_PGID)
+		return -EINVAL;
+	if (dopts & DARWIN_WNOHANG)
+		options |= WNOHANG;
+	if (dopts & DARWIN_WEXITED)
+		options |= WEXITED;
+	if (dopts & DARWIN_WSTOPPED)
+		options |= WSTOPPED;
+	if (dopts & DARWIN_WCONTINUED)
+		options |= WCONTINUED;
+	if (dopts & DARWIN_WNOWAIT)
+		options |= WNOWAIT;
+
+	ret = kernel_waitid(which, id, &wait, options, NULL);
+	if (ret < 0)
+		return ret;
+	if (ret) {
+		clear_siginfo(&info);
+		info.si_signo = SIGCHLD;
+		info.si_code = wait.cause;
+		info.si_pid = wait.pid;
+		info.si_status = wait.status;
+		darwin_fill_siginfo(&out, &info, call->abi32, 0, 0);
+	}
+	return copy_to_user(user_ptr(call->args[2]), &out, size) ? -EFAULT : 0;
 }
 
 s64 darwin_put_stat(struct darwin_call *call, const struct kstat *stat, u64 uaddr, bool ino64)
@@ -1340,6 +1382,7 @@ static const struct darwin_sysent darwin_sysent[] = {
 	[158]	= HANDLER("ip", darwin_fstatfs),
 	[165]	= HANDLER("piip", darwin_quotactl),
 	[169]	= HANDLER("iipp", darwin_csops),
+	[173]	= HANDLER("iipi", darwin_waitid),
 	[181]	= LINUX2("i", setgid32, setgid),
 	[182]	= HANDLER("i", darwin_setegid),
 	[183]	= HANDLER("i", darwin_seteuid),
@@ -1441,6 +1484,7 @@ static const struct darwin_sysent darwin_sysent[] = {
 	[412]	= LINUX("ipi", writev),
 	[414]	= HANDLER("ippq", darwin_pread),
 	[415]	= HANDLER("ippq", darwin_pwrite),
+	[416]	= HANDLER("iipi", darwin_waitid),
 	[417]	= LINUX("pii", poll),
 	[420]	= HANDLER("i", darwin_sem_wait),
 	[423]	= HANDLER("iiiiqi", darwin_semwait_signal),

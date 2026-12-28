@@ -429,10 +429,13 @@ bool darwin_has_xattrs(const struct super_block *sb);
 #define DARWIN_SEEK_HOLE	3
 #define DARWIN_SEEK_DATA	4
 
-/* wait4() */
+/* wait4(). The others are for waitid(). */
 #define DARWIN_WNOHANG		0x01
 #define DARWIN_WUNTRACED	0x02
 #define DARWIN_WCONTINUED	0x10
+#define DARWIN_WEXITED		0x04
+#define DARWIN_WSTOPPED		0x08
+#define DARWIN_WNOWAIT		0x20
 
 /* madvise(). DONTNEED does not lose the contents, unlike the Linux one. */
 #define DARWIN_MADV_NORMAL	0

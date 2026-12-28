@@ -27,4 +27,6 @@ long __do_wait(struct wait_opts *wo);
 int kernel_waitid_prepare(struct wait_opts *wo, int which, pid_t upid,
 			  struct waitid_info *infop, int options,
 			  struct rusage *ru);
+long kernel_waitid(int which, pid_t upid, struct waitid_info *infop,
+		   int options, struct rusage *ru);
 #endif
