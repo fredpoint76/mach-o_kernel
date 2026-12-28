@@ -756,7 +756,6 @@ static void start_task(void)
 	reply_port = MACH(26);
 }
 
-/* Attributes of a port, and arrays of ports */
 /* mach_ports_lookup(): an array, or three ports for macOS 14 */
 static u32 lookup(u32 *names)
 {
@@ -783,6 +782,7 @@ static u32 lookup(u32 *names)
 	return 0;
 }
 
+/* Attributes of a port, and arrays of ports */
 static void test_port_state(void)
 {
 	u32 port = new_port(), other = new_port(), set, *names, kept[3], i;
@@ -1623,11 +1623,11 @@ static void test_timers(void)
 	check("late timer", receive(set, RCV_TIMEOUT, sizeof(in), 0), 0);
 	check("only one message", receive(set, RCV_TIMEOUT, sizeof(in), 0), 0x10004003);
 
-	/* Later replaces sooner */
-	MACH(93, (long)timer, TIME_ARG(now() + 20000000));
+	/* Later replaces sooner, which is far enough for a slow machine */
+	MACH(93, (long)timer, TIME_ARG(now() + 500000000));
 	when = now() + 3600000000000ULL;
 	MACH(93, (long)timer, TIME_ARG(when));
-	check("put off", receive(set, RCV_TIMEOUT, sizeof(in), 60), 0x10004003);
+	check("put off", receive(set, RCV_TIMEOUT, sizeof(in), 600), 0x10004003);
 	armed = 1;
 	check("cancel", MACH(94, (long)timer, P(&armed)), 0);
 	check("cancelled time", armed == when, 1);
@@ -3832,9 +3832,11 @@ static void test_msg2(void)
 	check("task_is_self, name", RPC(name, 3455) ?: RESULT(0), 1);
 	RPC(task, 3205, name);
 	child = do_fork();
-	if (!child)
+	if (!child) {
+		start_task();
 		for (;;)
 			msleep(1000);
+	}
 	MACH(44, (long)task, (long)child, P(&name));
 	check("task_is_self, child", RPC(name, 3455) ?: RESULT(0), 0);
 	UNIX(37, (long)child, 9L, 1L);
