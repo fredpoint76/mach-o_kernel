@@ -371,6 +371,15 @@ out:
 	return ret;
 }
 
+static s64 darwin_setattrlistat(struct darwin_call *call)
+{
+	int dfd = at_fd(call->args[0]);
+
+	/* What follows is the same as for setattrlist() */
+	memmove(call->args, call->args + 1, 5 * sizeof(*call->args));
+	return darwin_setattrlist_at(call, dfd);
+}
+
 static s64 darwin_getattrlistat(struct darwin_call *call)
 {
 	int dfd = at_fd(call->args[0]);
@@ -739,6 +748,7 @@ static const struct darwin_sysent sysent[] = {
 	[517]	= HANDLER("iipi", darwin_clonefile),
 	[520]	= HANDLER("iiqpipq", darwin_terminate_with_payload),
 	[521]	= HANDLER("iqpipq", darwin_abort_with_payload),
+	[524]	= HANDLER("ippppp", darwin_setattrlistat),
 	[529]	= HANDLER("iqpipq", darwin_os_fault_with_payload),
 	[536]	= HANDLER("ipip", darwin_shared_region_map),
 	[540]	= LINUX("ipiq", preadv),

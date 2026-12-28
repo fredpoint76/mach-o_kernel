@@ -11,10 +11,12 @@
 #include <linux/fs_struct.h>
 #include <linux/kernel.h>
 #include <linux/limits.h>
+#include <linux/log2.h>
 #include <linux/module.h>
 #include <linux/mount.h>
 #include <linux/namei.h>
 #include <linux/path.h>
+#include <linux/sizes.h>
 #include <linux/slab.h>
 #include <linux/stat.h>
 #include <linux/statfs.h>
@@ -508,6 +510,136 @@ s64 darwin_mkfifo(struct darwin_call *call)
 	if (call->abi32)
 		return darwin_linux_syscall(true, DARWIN_NR32(mknod), call->args);
 	return darwin_linux_syscall(false, DARWIN_NR64(mknod), call->args);
+}
+
+/* mknod(const char *path, int mode, int device). There is no way to make a device. */
+s64 darwin_mknod(struct darwin_call *call)
+{
+	u32 type = call->args[1] & S_IFMT;
+
+	if (type != S_IFIFO)
+		return type == S_IFCHR || type == S_IFBLK || !capable(CAP_MKNOD) ?
+			-EPERM : -EINVAL;
+	return darwin_mkfifo(call);
+}
+
+/*
+ * pathconf()
+ */
+
+enum {
+	PC_LINK_MAX		= 1,
+	PC_MAX_CANON,
+	PC_MAX_INPUT,
+	PC_NAME_MAX,
+	PC_PATH_MAX,
+	PC_PIPE_BUF,
+	PC_CHOWN_RESTRICTED,
+	PC_NO_TRUNC,
+	PC_VDISABLE,
+	PC_NAME_CHARS_MAX,
+	PC_CASE_SENSITIVE,
+	PC_CASE_PRESERVING,
+	PC_EXTENDED_SECURITY,
+	PC_AUTH_OPAQUE,
+	PC_2_SYMLINKS,
+	PC_ALLOC_SIZE_MIN,
+	PC_ASYNC_IO,
+	PC_FILESIZEBITS,
+	PC_PRIO_IO,
+	PC_REC_INCR_XFER_SIZE,
+	PC_REC_MAX_XFER_SIZE,
+	PC_REC_MIN_XFER_SIZE,
+	PC_REC_XFER_ALIGN,
+	PC_SYMLINK_MAX,
+	PC_SYNC_IO,
+	PC_XATTR_SIZE_BITS,
+	PC_MIN_HOLE_SIZE,
+};
+
+#define DARWIN_PIPE_BUF		512
+#define DARWIN_LINK_MAX		32767
+#define DARWIN_MAX_CANON	1024
+#define POSIX_VERSION		200112
+
+static s64 path_conf(const struct path *path, int name)
+{
+	umode_t mode = d_inode(path->dentry)->i_mode;
+	struct kstatfs fs;
+	int ret;
+
+	switch (name) {
+	case PC_MAX_CANON:
+	case PC_MAX_INPUT:
+		return S_ISCHR(mode) ? DARWIN_MAX_CANON : -EINVAL;
+	case PC_VDISABLE:
+		return S_ISCHR(mode) ? 0xff : -EINVAL;
+	case PC_LINK_MAX:
+		return DARWIN_LINK_MAX;
+	case PC_PATH_MAX:
+		return DARWIN_MAXPATHLEN;
+	case PC_PIPE_BUF:
+		return DARWIN_PIPE_BUF;
+	case PC_CHOWN_RESTRICTED:
+	case PC_NO_TRUNC:
+		return POSIX_VERSION;
+	case PC_CASE_SENSITIVE:
+	case PC_CASE_PRESERVING:
+	case PC_2_SYMLINKS:
+	case PC_ALLOC_SIZE_MIN:
+	case PC_ASYNC_IO:
+		return 1;
+	case PC_EXTENDED_SECURITY:
+	case PC_AUTH_OPAQUE:
+	case PC_PRIO_IO:
+	case PC_SYNC_IO:
+		return 0;
+	case PC_FILESIZEBITS:
+		return 64;
+	case PC_REC_INCR_XFER_SIZE:
+	case PC_REC_MIN_XFER_SIZE:
+	case PC_REC_XFER_ALIGN:
+		return SZ_4K;
+	case PC_REC_MAX_XFER_SIZE:
+		return SZ_64K;
+	case PC_SYMLINK_MAX:
+		return 255;
+	case PC_XATTR_SIZE_BITS:
+		return ilog2(XATTR_SIZE_MAX) + 1;
+	case PC_NAME_MAX:
+	case PC_NAME_CHARS_MAX:
+	case PC_MIN_HOLE_SIZE:
+		ret = vfs_statfs(path, &fs);
+		if (ret)
+			return ret;
+		return name == PC_MIN_HOLE_SIZE ? fs.f_bsize : fs.f_namelen;
+	}
+	return -EINVAL;
+}
+
+/* pathconf(const char *path, int name) */
+s64 darwin_pathconf(struct darwin_call *call)
+{
+	struct path path;
+	s64 ret = user_path_at(AT_FDCWD, user_ptr(call->args[0]), LOOKUP_FOLLOW, &path);
+
+	if (ret)
+		return ret;
+	ret = path_conf(&path, call->args[1]);
+	path_put(&path);
+	return ret;
+}
+
+s64 darwin_fpathconf(struct darwin_call *call)
+{
+	CLASS(fd_raw, f)(call->args[0]);
+
+	if (fd_empty(f))
+		return -EBADF;
+	/* Pipes and sockets */
+	if (fd_file(f)->f_path.mnt->mnt_sb->s_flags & SB_NOUSER)
+		return (int)call->args[1] == PC_PIPE_BUF ? DARWIN_PIPE_BUF : -EINVAL;
+	return path_conf(&fd_file(f)->f_path, call->args[1]);
 }
 
 static int get_times(struct darwin_call *call, struct timespec64 *times)

@@ -25,6 +25,13 @@
 #include "internal.h"
 
 #define PROC_INFO_PIDINFO	2
+#define PROC_INFO_SETCONTROL	5
+
+/* Of the latter */
+#define PROC_SELFSET_PCONTROL	1	/* what to do when memory is short */
+#define PROC_SELFSET_THREADNAME	2
+#define PCONTROL_MAX		3
+#define DARWIN_MAXTHREADNAMESIZE 64
 
 #define PROC_PIDTBSDINFO	3
 #define PROC_PIDPATHINFO	11
@@ -263,6 +270,29 @@ static s64 get_program_path(struct darwin_call *call, struct task_struct *task)
 	return ret;
 }
 
+static s64 set_control(struct darwin_call *call)
+{
+	/* Cut to what Linux has room for. User space has it all. */
+	char name[TASK_COMM_LEN] = {};
+	u32 size = call->args[5];
+
+	if ((pid_t)call->args[1] != task_tgid_vnr(current))
+		return -EINVAL;
+	switch ((int)call->args[2]) {
+	case PROC_SELFSET_PCONTROL:
+		return (u32)call->args[3] > PCONTROL_MAX ? -EINVAL : 0;
+	case PROC_SELFSET_THREADNAME:
+		if (size >= DARWIN_MAXTHREADNAMESIZE)
+			return -ENAMETOOLONG;
+		if (copy_from_user(name, (void __user *)(unsigned long)call->args[4],
+				   min(size, sizeof(name) - 1)))
+			return -EFAULT;
+		set_task_comm(current, name);
+		return 0;
+	}
+	return -EINVAL;
+}
+
 /* proc_info(int call, int pid, int flavor, u64 arg, void *buf, int size) */
 s64 darwin_proc_info(struct darwin_call *call)
 {
@@ -270,6 +300,8 @@ s64 darwin_proc_info(struct darwin_call *call)
 	struct task_struct *task;
 	s64 ret;
 
+	if ((int)call->args[0] == PROC_INFO_SETCONTROL)
+		return set_control(call);
 	if ((int)call->args[0] != PROC_INFO_PIDINFO)
 		return -EINVAL;
 	switch (flavor) {

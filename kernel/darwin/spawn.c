@@ -15,6 +15,7 @@
 #include <linux/sched/signal.h>
 #include <linux/sched/task.h>
 #include <linux/slab.h>
+#include <linux/syscalls.h>
 #include <linux/uaccess.h>
 #include <linux/wait.h>
 
@@ -32,6 +33,7 @@
 #define SPAWN_SETEXEC		0x0040
 #define SPAWN_START_SUSPENDED	0x0080
 #define SPAWN_DISABLE_ASLR	0x0100
+#define SPAWN_SETSID		0x0400	/* since macOS 10.15 */
 #define SPAWN_CLOEXEC_DEFAULT	0x4000
 
 enum { ACTION_OPEN, ACTION_CLOSE, ACTION_DUP2, ACTION_INHERIT };
@@ -222,6 +224,8 @@ static int spawn_exec(struct spawn *spawn)
 	ret = spawn_file_actions(spawn);
 	if (!ret && (attr.flags & SPAWN_SETPGROUP))
 		ret = LINUX_SYSCALL(spawn, setpgid, setpgid, 0, attr.pgroup);
+	if (!ret && DARWIN_MACOS11 && (attr.flags & SPAWN_SETSID))
+		ret = min(ksys_setsid(), 0);
 	if (!ret && (attr.flags & SPAWN_RESETIDS))
 		ret = spawn_reset_ids(spawn);
 	if (ret)

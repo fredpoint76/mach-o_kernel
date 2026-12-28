@@ -807,6 +807,42 @@ static s64 darwin_sigpending(struct darwin_call *call)
 	return put_user(linux_to_darwin_sigset(&set), (u32 __user *)user_ptr(call->args[0]));
 }
 
+/*
+ * __sigwait(const sigset_t *set, int *sig)
+ *
+ * The signals do not have to be blocked, as Linux wants, and the other ones stay for
+ * later while this waits.
+ */
+static s64 darwin_sigwait(struct darwin_call *call)
+{
+	sigset_t set, all, old = current->blocked;
+	struct kernel_siginfo info;
+	u32 mask;
+	int sig;
+
+	if (!call->args[0])
+		return -EINVAL;
+	if (get_user(mask, (u32 __user *)user_ptr(call->args[0])))
+		return -EFAULT;
+	darwin_to_linux_sigset(&set, mask);
+	sigdelsetmask(&set, sigmask(SIGKILL) | sigmask(SIGSTOP));
+	if (sigisemptyset(&set))
+		return -EINVAL;
+
+	sigfillset(&all);
+	do {
+		set_current_blocked(&all);
+		sig = do_sigtimedwait(&set, &info, NULL);
+		set_current_blocked(&old);
+	} while (sig < 0 && !signal_pending(current));
+	/* To stop, for example */
+	if (sig < 0)
+		return -ERESTARTNOINTR;
+	if (!call->args[1])
+		return 0;
+	return put_user(linux_to_darwin_signal(sig), (int __user *)user_ptr(call->args[1]));
+}
+
 /* The mask is passed by value */
 static s64 darwin_sigsuspend(struct darwin_call *call)
 {
@@ -1288,6 +1324,7 @@ static const struct darwin_sysent darwin_sysent[] = {
 	[10]	= HANDLER("p", darwin_unlink),
 	[12]	= LINUX("p", chdir),
 	[13]	= LINUX("i", fchdir),
+	[14]	= HANDLER("pii", darwin_mknod),
 	[15]	= LINUX("pi", chmod),
 	[16]	= LINUX2("pii", chown32, chown),
 	[18]	= HANDLER("pii", darwin_getfsstat),
@@ -1368,6 +1405,8 @@ static const struct darwin_sysent darwin_sysent[] = {
 	[127]	= LINUX2("ii", setregid32, setregid),
 	[128]	= LINUX("pp", rename),
 	[131]	= LINUX("ii", flock),
+	[34]	= HANDLER("pi", darwin_chflags),
+	[35]	= HANDLER("ii", darwin_fchflags),
 	[132]	= HANDLER("pi", darwin_mkfifo),
 	[136]	= LINUX("pi", mkdir),
 	[137]	= LINUX("p", rmdir),
@@ -1390,6 +1429,8 @@ static const struct darwin_sysent darwin_sysent[] = {
 	[188]	= HANDLER("pp", darwin_stat),
 	[189]	= HANDLER("ip", darwin_fstat),
 	[190]	= HANDLER("pp", darwin_lstat),
+	[191]	= HANDLER("pi", darwin_pathconf),
+	[192]	= HANDLER("ii", darwin_fpathconf),
 	[194]	= HANDLER("ip", darwin_getrlimit),
 	[195]	= HANDLER("ip", darwin_setrlimit),
 	[196]	= HANDLER("ipip", darwin_getdirentries),
@@ -1401,8 +1442,10 @@ static const struct darwin_sysent darwin_sysent[] = {
 	[203]	= LINUX("pp", mlock),
 	[204]	= LINUX("pp", munlock),
 	[220]	= HANDLER("ppppp", darwin_getattrlist),
+	[221]	= HANDLER("ppppp", darwin_setattrlist),
 	[226]	= HANDLER("p", darwin_delete),
 	[228]	= HANDLER("ipppp", darwin_fgetattrlist),
+	[229]	= HANDLER("ipppp", darwin_fsetattrlist),
 	[230]	= LINUX("pii", poll),
 	[234]	= HANDLER("ppppii", darwin_getxattr),
 	[235]	= HANDLER("ipppii", darwin_fgetxattr),
@@ -1440,6 +1483,7 @@ static const struct darwin_sysent darwin_sysent[] = {
 	[327]	= HANDLER("", darwin_issetugid),
 	[328]	= HANDLER("ii", darwin_pthread_kill),
 	[329]	= HANDLER("ipp", darwin_sigprocmask),
+	[330]	= HANDLER("pp", darwin_sigwait),
 	[331]	= HANDLER("i", darwin_disable_threadsignal),
 	[333]	= HANDLER("i", darwin_pthread_canceled),
 	[334]	= HANDLER("iiiiqi", darwin_semwait_signal),
@@ -1487,6 +1531,7 @@ static const struct darwin_sysent darwin_sysent[] = {
 	[416]	= HANDLER("iipi", darwin_waitid),
 	[417]	= LINUX("pii", poll),
 	[420]	= HANDLER("i", darwin_sem_wait),
+	[422]	= HANDLER("pp", darwin_sigwait),
 	[423]	= HANDLER("iiiiqi", darwin_semwait_signal),
 	[428]	= HANDLER("", darwin_audit_session_self),
 	[429]	= HANDLER("i", darwin_audit_session_join),

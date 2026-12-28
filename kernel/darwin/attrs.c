@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * getattrlist(): the attributes of a file or of a volume that a program chooses.
+ * getattrlist() and setattrlist(): the attributes of a file or of a volume that a
+ * program chooses.
  *
  * A Linux file system does not have all of those of HFS+. As in XNU, what is
  * missing makes the call fail, except for the attributes that have a usual
@@ -26,6 +27,8 @@
 #include <linux/uaccess.h>
 #include <linux/uidgid.h>
 #include <linux/uuid.h>
+
+#include <asm/darwin.h>
 
 #include "internal.h"
 
@@ -779,6 +782,247 @@ static int do_getattrlist(struct darwin_call *call, const struct path *path)
 	kfree(buf);
 	return ret;
 }
+
+/*
+ * setattrlist()
+ */
+
+/* With what follows, all that XNU lets a program change */
+#define SET_CMN		(CMN_SCRIPT | CMN_CRTIME | CMN_MODTIME | CMN_CHGTIME | CMN_ACCTIME | \
+			 CMN_BKUPTIME | CMN_FNDRINFO | CMN_OWNERID | CMN_GRPID |	     \
+			 CMN_ACCESSMASK | CMN_FLAGS | CMN_ADDEDTIME)
+/* Those that nothing here has */
+#define SET_CMN_MISSING	(CMN_EXTENDED_SECURITY | CMN_UUID | CMN_GRPUUID | CMN_DATA_PROTECT_FLAGS)
+
+#define FSOPT_UTIMES_NULL	0x400
+#define FNDRINFO_SIZE		32
+
+/* What the program gives, without any padding */
+struct set_attrs {
+	struct timespec64 times[2];	/* as for utimensat(): access, modification */
+	u32	uid, gid, mode, flags;
+};
+
+static int take_bytes(const u8 **pos, const u8 *end, void *out, size_t size)
+{
+	if (end - *pos < size)
+		return -EINVAL;
+	if (out)
+		memcpy(out, *pos, size);
+	*pos += size;
+	return 0;
+}
+
+static int take_time(const u8 **pos, const u8 *end, struct timespec64 *out, bool abi32)
+{
+	struct { s32 sec, nsec; } t32;
+	struct { s64 sec, nsec; } t64;
+	int ret;
+
+	if (abi32) {
+		ret = take_bytes(pos, end, &t32, sizeof(t32));
+		t64.sec = t32.sec;
+		t64.nsec = t32.nsec;
+	} else {
+		ret = take_bytes(pos, end, &t64, sizeof(t64));
+	}
+	if (ret)
+		return ret;
+	if (t64.nsec < 0 || t64.nsec >= NSEC_PER_SEC)
+		return -EINVAL;
+	if (out)
+		*out = (struct timespec64){ .tv_sec = t64.sec, .tv_nsec = t64.nsec };
+	return 0;
+}
+
+/* In the order of the bits */
+static int unpack_attrs(const u8 *pos, const u8 *end, u32 which, bool abi32,
+			struct set_attrs *set)
+{
+	u8 finder[FNDRINFO_SIZE];
+	int ret = 0;
+
+	set->times[0].tv_nsec = UTIME_OMIT;
+	set->times[1].tv_nsec = UTIME_OMIT;
+
+	/* A Linux file system has no place for most of the times, or keeps them itself */
+	if (which & CMN_SCRIPT)
+		ret = take_bytes(&pos, end, NULL, sizeof(u32));
+	if (!ret && (which & CMN_CRTIME))
+		ret = take_time(&pos, end, NULL, abi32);
+	if (!ret && (which & CMN_MODTIME))
+		ret = take_time(&pos, end, &set->times[1], abi32);
+	if (!ret && (which & CMN_CHGTIME))
+		ret = take_time(&pos, end, NULL, abi32);
+	if (!ret && (which & CMN_ACCTIME))
+		ret = take_time(&pos, end, &set->times[0], abi32);
+	if (!ret && (which & CMN_BKUPTIME))
+		ret = take_time(&pos, end, NULL, abi32);
+	if (!ret && (which & CMN_FNDRINFO)) {
+		ret = take_bytes(&pos, end, finder, sizeof(finder));
+		if (!ret && memchr_inv(finder, 0, sizeof(finder)))
+			ret = -EOPNOTSUPP;
+	}
+	if (!ret && (which & CMN_OWNERID))
+		ret = take_bytes(&pos, end, &set->uid, sizeof(set->uid));
+	if (!ret && (which & CMN_GRPID))
+		ret = take_bytes(&pos, end, &set->gid, sizeof(set->gid));
+	if (!ret && (which & CMN_ACCESSMASK))
+		ret = take_bytes(&pos, end, &set->mode, sizeof(set->mode));
+	if (!ret && (which & CMN_FLAGS))
+		ret = take_bytes(&pos, end, &set->flags, sizeof(set->flags));
+	if (!ret && (which & CMN_ADDEDTIME))
+		ret = take_time(&pos, end, NULL, abi32);
+	return ret;
+}
+
+/* No file has any here, but a program that copies one also copies that it has none */
+static int set_flags(const struct path *path, u32 flags)
+{
+	if (!inode_owner_or_capable(mnt_idmap(path->mnt), d_inode(path->dentry)))
+		return -EPERM;
+	return flags ? -EOPNOTSUPP : 0;
+}
+
+/* The owner and the mode go through the system calls, with all their checks */
+static s64 set_owner(struct darwin_call *call, int dfd, bool by_name, int at_flags,
+		     const struct set_attrs *set)
+{
+	u64 args[DARWIN_MAX_ARGS] = { dfd, call->args[0], set->uid, set->gid, at_flags };
+	u64 fd_args[DARWIN_MAX_ARGS] = { call->args[0], set->uid, set->gid };
+
+	if (by_name)
+		return darwin_linux_syscall(call->abi32, call->abi32 ? DARWIN_NR32(fchownat) :
+								       DARWIN_NR64(fchownat), args);
+	return darwin_linux_syscall(call->abi32, call->abi32 ? DARWIN_NR32(fchown32) :
+							       DARWIN_NR64(fchown), fd_args);
+}
+
+static s64 set_mode(struct darwin_call *call, int dfd, bool by_name, int at_flags, umode_t mode)
+{
+	u64 args[DARWIN_MAX_ARGS] = { dfd, call->args[0], mode, at_flags };
+	u64 fd_args[DARWIN_MAX_ARGS] = { call->args[0], mode };
+
+	if (by_name)
+		return darwin_linux_syscall(call->abi32, call->abi32 ? DARWIN_NR32(fchmodat2) :
+								       DARWIN_NR64(fchmodat2), args);
+	return darwin_linux_syscall(call->abi32, call->abi32 ? DARWIN_NR32(fchmod) :
+							       DARWIN_NR64(fchmod), fd_args);
+}
+
+static s64 do_setattrlist(struct darwin_call *call, const struct path *path, int dfd,
+			  bool by_name)
+{
+	u64 size = call->args[3];
+	u32 options = call->args[4], which;
+	int at_flags = options & FSOPT_NOFOLLOW ? AT_SYMLINK_NOFOLLOW : 0;
+	struct set_attrs set = { .uid = -1, .gid = -1 };
+	struct darwin_attrlist list;
+	u8 *buf;
+	s64 ret;
+
+	if (copy_from_user(&list, (void __user *)(unsigned long)call->args[1], sizeof(list)))
+		return -EFAULT;
+	which = list.attrs[CMN];
+	if (list.bitmapcount != NR_GROUPS || list.attrs[DIR] || list.attrs[REG] ||
+	    list.attrs[FORK] || (which & ~(SET_CMN | SET_CMN_MISSING)))
+		return -EINVAL;
+	/* The name of the volume */
+	if ((which & SET_CMN_MISSING) || (list.attrs[VOL] & ~VOL_INFO))
+		return -EOPNOTSUPP;
+	if (!which)
+		return 0;
+	if (size > ATTR_MAX_BUFFER)
+		return -ENOMEM;
+	buf = memdup_user((void __user *)(unsigned long)call->args[2], size);
+	if (IS_ERR(buf))
+		return PTR_ERR(buf);
+	ret = unpack_attrs(buf, buf + size, which, call->abi32, &set);
+	kfree(buf);
+	if (ret)
+		return ret;
+
+	/* The owner first, as it takes the set-user-ID bit away */
+	if (which & (CMN_OWNERID | CMN_GRPID))
+		ret = set_owner(call, dfd, by_name, at_flags, &set);
+	if (!ret && (which & CMN_ACCESSMASK))
+		ret = set_mode(call, dfd, by_name, at_flags, set.mode & S_IALLUGO);
+	if (!ret && (which & CMN_FLAGS))
+		ret = set_flags(path, set.flags);
+	if (!ret && (which & (CMN_MODTIME | CMN_ACCTIME))) {
+		/* Now is for anyone who can write, another time only for the owner */
+		bool now = (options & FSOPT_UTIMES_NULL) &&
+			   (which & CMN_MODTIME) && (which & CMN_ACCTIME);
+
+		ret = vfs_utimes(path, now ? NULL : set.times);
+	}
+	return ret;
+}
+
+static s64 with_path(struct darwin_call *call, int dfd, unsigned int lookup,
+		     s64 (*set)(struct darwin_call *call, const struct path *path, int dfd,
+				bool by_name))
+{
+	const char __user *name = (const char __user *)(unsigned long)call->args[0];
+	struct path path;
+	s64 ret = user_path_at(dfd, name, lookup, &path);
+
+	if (ret)
+		return ret;
+	ret = set(call, &path, dfd, true);
+	path_put(&path);
+	return ret;
+}
+
+static s64 with_fd(struct darwin_call *call,
+		   s64 (*set)(struct darwin_call *call, const struct path *path, int dfd,
+			      bool by_name))
+{
+	CLASS(fd, f)(call->args[0]);
+
+	if (fd_empty(f))
+		return -EBADF;
+	if (fd_file(f)->f_path.mnt->mnt_sb->s_flags & SB_NOUSER)
+		return -EINVAL;
+	return set(call, &fd_file(f)->f_path, -1, false);
+}
+
+/* The same arguments as for getattrlist() */
+s64 darwin_setattrlist_at(struct darwin_call *call, int dfd)
+{
+	return with_path(call, dfd, call->args[4] & FSOPT_NOFOLLOW ? 0 : LOOKUP_FOLLOW,
+			 do_setattrlist);
+}
+
+s64 darwin_setattrlist(struct darwin_call *call)
+{
+	return darwin_setattrlist_at(call, AT_FDCWD);
+}
+
+s64 darwin_fsetattrlist(struct darwin_call *call)
+{
+	return with_fd(call, do_setattrlist);
+}
+
+static s64 do_chflags(struct darwin_call *call, const struct path *path, int dfd, bool by_name)
+{
+	return set_flags(path, call->args[1]);
+}
+
+/* chflags(const char *path, int flags) */
+s64 darwin_chflags(struct darwin_call *call)
+{
+	return with_path(call, AT_FDCWD, LOOKUP_FOLLOW, do_chflags);
+}
+
+s64 darwin_fchflags(struct darwin_call *call)
+{
+	return with_fd(call, do_chflags);
+}
+
+/*
+ * getattrlist()
+ */
 
 /*
  * getattrlist(const char *path, struct attrlist *list, void *buf, size_t size,
