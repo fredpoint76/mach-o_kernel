@@ -4,16 +4,22 @@
  * macOS 11 has. They only exist for 64-bit programs.
  */
 #include <linux/array_size.h>
+#include <linux/dcache.h>
 #include <linux/fcntl.h>
+#include <linux/file.h>
 #include <linux/fs.h>
+#include <linux/mm.h>
 #include <linux/nospec.h>
 #include <linux/poll.h>
 #include <linux/printk.h>
 #include <linux/ratelimit.h>
 #include <linux/sched.h>
+#include <linux/sched/coredump.h>
 #include <linux/sched/cputime.h>
 #include <linux/sched/signal.h>
+#include <linux/security.h>
 #include <linux/signal.h>
+#include <linux/slab.h>
 #include <linux/stat.h>
 #include <linux/timekeeping.h>
 #include <linux/uaccess.h>
@@ -86,6 +92,8 @@ s64 darwin_macos11_fcntl(struct darwin_call *call)
 #define DARWIN_AT_REALDEV		0x0200
 #define DARWIN_AT_FDONLY		0x0400
 
+#define DARWIN_O_DP_AUTHENTICATE	0x0004
+
 #define DARWIN_RENAME_SWAP		0x2
 #define DARWIN_RENAME_EXCL		0x4
 
@@ -122,6 +130,15 @@ static s64 darwin_openat(struct darwin_call *call)
 static s64 darwin_open_dprotected(struct darwin_call *call)
 {
 	return darwin_open_at(call, AT_FDCWD, call->args[0], call->args[1], call->args[4]);
+}
+
+/* The same next to a directory, and with a descriptor that says who may open it */
+static s64 darwin_openat_dprotected(struct darwin_call *call)
+{
+	if (call->args[4] & DARWIN_O_DP_AUTHENTICATE)
+		return -EOPNOTSUPP;
+	return darwin_open_at(call, at_fd(call->args[0]), call->args[1], call->args[2],
+			      call->args[5]);
 }
 
 static s64 darwin_renameatx(struct darwin_call *call)
@@ -229,6 +246,106 @@ static s64 darwin_symlinkat(struct darwin_call *call)
 static s64 darwin_mkdirat(struct darwin_call *call)
 {
 	return LINUX_CALL(mkdirat, at_fd(call->args[0]), call->args[1], call->args[2]);
+}
+
+static s64 darwin_mkfifoat(struct darwin_call *call)
+{
+	return LINUX_CALL(mknodat, at_fd(call->args[0]), call->args[1],
+			  (call->args[2] & S_IALLUGO) | S_IFIFO, 0);
+}
+
+static s64 darwin_mknodat(struct darwin_call *call)
+{
+	u32 type = call->args[2] & S_IFMT;
+
+	/* There is no way to make a device from here */
+	if (type != S_IFIFO)
+		return type == S_IFCHR || type == S_IFBLK ? -EPERM : -EINVAL;
+	return darwin_mkfifoat(call);
+}
+
+/* The file is a link, that was opened with O_SYMLINK */
+static s64 darwin_freadlink(struct darwin_call *call)
+{
+	CLASS(fd_raw, f)(call->args[0]);
+	struct dentry *dentry;
+	int ret;
+
+	if (fd_empty(f))
+		return -EBADF;
+	dentry = fd_file(f)->f_path.dentry;
+	if (!d_is_symlink(dentry))
+		return -EINVAL;
+	ret = security_inode_readlink(dentry);
+	if (ret)
+		return ret;
+	return vfs_readlink(dentry, u64_to_user_ptr(call->args[1]),
+			    min(call->args[2], INT_MAX));
+}
+
+/*
+ * fsgetpath(char *buf, size_t size, const fsid_t *fsid, uint64_t file_id)
+ *
+ * Nothing finds any file from its number here. But this is what dyld asks about its
+ * own file, that of the program and those of the shared cache, all of which the
+ * process has mapped.
+ */
+static s64 darwin_fsgetpath(struct darwin_call *call)
+{
+	struct mm_struct *mm = current->mm;
+	struct vm_area_struct *vma;
+	struct file *file = NULL;
+	struct inode *inode;
+	char *buf, *name;
+	size_t size;
+	u32 fsid[2];
+	s64 ret;
+
+	VMA_ITERATOR(vmi, mm, 0);
+
+	if (copy_from_user(fsid, u64_to_user_ptr(call->args[2]), sizeof(fsid)))
+		return -EFAULT;
+	if (!call->args[1])
+		return -EINVAL;
+
+	if (mmap_read_lock_killable(mm))
+		return -EINTR;
+	for_each_vma(vmi, vma) {
+		if (!vma->vm_file)
+			continue;
+		inode = file_inode(vma->vm_file);
+		if (darwin_dev(inode->i_sb->s_dev) != fsid[0] || inode->i_ino != call->args[3])
+			continue;
+		file = get_file(vma->vm_file);
+		break;
+	}
+	mmap_read_unlock(mm);
+	if (!file)
+		return -ENOENT;
+
+	buf = kmalloc(PATH_MAX, GFP_KERNEL);
+	if (!buf) {
+		ret = -ENOMEM;
+		goto out;
+	}
+	name = d_path(&file->f_path, buf, PATH_MAX);
+	if (IS_ERR(name)) {
+		ret = PTR_ERR(name);
+	} else if (d_unlinked(file->f_path.dentry)) {
+		ret = -ENOENT;
+	} else {
+		size = strlen(name) + 1;
+		if (size > call->args[1])
+			ret = -ENOSPC;
+		else if (copy_to_user(u64_to_user_ptr(call->args[0]), name, size))
+			ret = -EFAULT;
+		else
+			ret = size;
+	}
+	kfree(buf);
+out:
+	fput(file);
+	return ret;
 }
 
 static s64 darwin_getattrlistat(struct darwin_call *call)
@@ -378,8 +495,62 @@ static s64 darwin_os_fault_with_payload(struct darwin_call *call)
 }
 
 /*
+ * What dyld is allowed to do
+ */
+
+#define AMFI_CHECK_DYLD_POLICY		0x5a
+
+/* What it says about the program */
+#define DYLD_HAS_RESTRICT		0x02	/* its __RESTRICT segment */
+
+/* What the user of the program may choose, and what the program itself may */
+#define DYLD_ALLOW_AT_PATH		0x01	/* paths from where the program is */
+#define DYLD_ALLOW_PATH_VARS		0x02
+#define DYLD_ALLOW_OTHER_CACHE		0x04
+#define DYLD_ALLOW_FALLBACK_PATHS	0x08
+#define DYLD_ALLOW_PRINT_VARS		0x10
+#define DYLD_ALLOW_INTERPOSING		0x40
+#define DYLD_ALLOW_EMBEDDED_VARS	0x80
+
+/*
+ * A program that got rights from its file is not for the user to change, nor one
+ * that the user may not even read.
+ */
+static bool has_file_rights(struct darwin_call *call)
+{
+	return darwin_issetugid(call) ||
+	       task_exec_state_get_dumpable(current) != TASK_DUMPABLE_OWNER;
+}
+
+/*
+ * The call of AppleMobileFileIntegrity from dyld. There is no public source for it:
+ * the first word has the flags for the program, the second one is where the answer
+ * goes. When there is none, as with an older kernel, dyld decides as here.
+ */
+s64 darwin_amfi(struct darwin_call *call)
+{
+	u64 args[2], allowed = DYLD_ALLOW_INTERPOSING;
+
+	if (call->args[1] != AMFI_CHECK_DYLD_POLICY)
+		return -ENOSYS;
+	if (copy_from_user(args, u64_to_user_ptr(call->args[2]), sizeof(args)))
+		return -EFAULT;
+	if (!has_file_rights(call) && !(args[0] & DYLD_HAS_RESTRICT))
+		allowed |= DYLD_ALLOW_AT_PATH | DYLD_ALLOW_PATH_VARS |
+			   DYLD_ALLOW_OTHER_CACHE | DYLD_ALLOW_FALLBACK_PATHS |
+			   DYLD_ALLOW_PRINT_VARS | DYLD_ALLOW_EMBEDDED_VARS;
+	return put_user(allowed, (u64 __user *)u64_to_user_ptr(args[1]));
+}
+
+/*
  * Others
  */
+
+/* For what translates programs of another processor. There is none. */
+static s64 darwin_crossarch_trap(struct darwin_call *call)
+{
+	return call->args[0] ? -EINVAL : -EOPNOTSUPP;
+}
 
 /* The third argument is where mach_absolute_time() goes, for the same moment */
 static s64 darwin_gettimeofday3(struct darwin_call *call)
@@ -485,12 +656,14 @@ static s64 darwin_proc_info_extended_id(struct darwin_call *call)
 }
 
 static const struct darwin_sysent sysent[] = {
+	[38]	= HANDLER("i", darwin_crossarch_trap),
 	[116]	= HANDLER("ppp", darwin_gettimeofday3),
 	[170]	= HANDLER("iipp", darwin_csops),
 	[178]	= HANDLER("", darwin_kdebug_trace),
 	[179]	= HANDLER("", darwin_kdebug_trace),
 	[180]	= HANDLER("", darwin_kdebug_trace),
 	[216]	= HANDLER("piiii", darwin_open_dprotected),
+	[218]	= HANDLER("ipiiiii", darwin_openat_dprotected),
 	[274]	= HANDLER("pppppp", darwin_sysctlbyname),
 	[294]	= HANDLER("p", darwin_shared_region_check),
 	[369]	= HANDLER("ipipiip", darwin_kevent64),
@@ -498,6 +671,7 @@ static const struct darwin_sysent sysent[] = {
 	[375]	= HANDLER("qpipippi", darwin_kevent_id),
 	[394]	= HANDLER("ippppp", darwin_pselect),
 	[395]	= HANDLER("ippppp", darwin_pselect),
+	[427]	= HANDLER("pppq", darwin_fsgetpath),
 	[441]	= HANDLER("ppiii", darwin_guarded_open),
 	[442]	= HANDLER("ip", darwin_close),
 	[443]	= HANDLER("pi", darwin_guarded_kqueue),
@@ -540,6 +714,9 @@ static const struct darwin_sysent sysent[] = {
 	[543]	= LINUX("ipiq", pwritev),
 	[544]	= HANDLER("ipqqq", darwin_ulock_wait2),
 	[545]	= HANDLER("iiiiqqpi", darwin_proc_info_extended_id),
+	[551]	= HANDLER("ipp", darwin_freadlink),
+	[553]	= HANDLER("ipi", darwin_mkfifoat),
+	[554]	= HANDLER("ipii", darwin_mknodat),
 };
 
 const struct darwin_sysent *darwin_macos11_lookup(unsigned int nr)

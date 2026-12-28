@@ -782,7 +782,7 @@ static s64 darwin_sigsuspend(struct darwin_call *call)
 	return -ERESTARTNOHAND;
 }
 
-static s64 darwin_issetugid(struct darwin_call *call)
+s64 darwin_issetugid(struct darwin_call *call)
 {
 	const struct cred *cred = current_cred();
 
@@ -1061,6 +1061,8 @@ static s64 darwin_mac_syscall(struct darwin_call *call)
 		return len;
 	if (len == sizeof(policy))
 		return -ENAMETOOLONG;
+	if (DARWIN_MACOS11 && !strcmp(policy, "AMFI"))
+		return darwin_amfi(call);
 	if (strcmp(policy, "Sandbox"))
 		return -ENOSYS;
 	if (call->args[1] == DARWIN_SANDBOX_CHECK)

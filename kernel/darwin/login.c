@@ -200,9 +200,12 @@ EXPORT_SYMBOL_GPL(darwin_audit_ids);
  * Like the start time, this tells apart processes that had the same pid one after
  * the other. Like self_exec_id, it changes with the program.
  */
-u32 darwin_pid_version(void)
+u32 darwin_pid_version(struct task_struct *task)
 {
-	const struct task_struct *leader = current->group_leader;
+	const struct task_struct *leader;
+
+	guard(rcu)();
+	leader = task->group_leader;
 
 	return (hash_64(leader->start_time, 32) + (u32)READ_ONCE(leader->self_exec_id)) ?: 1;
 }

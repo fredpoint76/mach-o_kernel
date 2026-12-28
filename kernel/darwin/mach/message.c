@@ -491,7 +491,7 @@ static u32 copy_in(struct mach_space *space, const struct msg_args *args,
 	msg->uid = cred->uid;
 	msg->euid = cred->euid;
 	darwin_audit_ids(&msg->auid, &msg->asid);
-	msg->pid_version = darwin_pid_version();
+	msg->pid_version = darwin_pid_version(current);
 	msg->gid = cred->gid;
 	msg->egid = cred->egid;
 

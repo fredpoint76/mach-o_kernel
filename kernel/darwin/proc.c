@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0
 /* proc_info(): what Darwin programs ask about processes, through libproc. */
 #include <linux/cred.h>
+#include <linux/darwin.h>
 #include <linux/err.h>
 #include <linux/fdtable.h>
 #include <linux/file.h>
 #include <linux/fs.h>
 #include <linux/kernel.h>
+#include <linux/pid.h>
 #include <linux/ptrace.h>
 #include <linux/rcupdate.h>
 #include <linux/sched/mm.h>
@@ -27,6 +29,7 @@
 #define PROC_PIDTBSDINFO	3
 #define PROC_PIDPATHINFO	11
 #define PROC_PIDT_SHORTBSDINFO	13
+#define PROC_PIDUNIQIDENTIFIERINFO 17
 
 #define PROC_FLAG_SYSTEM	0x0001
 #define PROC_FLAG_TRACED	0x0002
@@ -211,6 +214,38 @@ static s64 get_bsdinfo(struct darwin_call *call, struct task_struct *task)
 	return copy_to_user(buf, &brief, sizeof(brief)) ? -EFAULT : sizeof(brief);
 }
 
+/* What tells a process from another one that had the same pid */
+struct proc_uniqidentifierinfo {
+	u8	uuid[16];		/* of the program, unknown here */
+	u64	id;
+	u64	parent_id;
+	s32	version;
+	u32	reserved1;
+	u64	reserved2;
+	u64	reserved3;
+};
+
+static_assert(sizeof(struct proc_uniqidentifierinfo) == 56);
+
+static s64 get_unique_ids(struct darwin_call *call, struct task_struct *task)
+{
+	struct proc_uniqidentifierinfo info = {};
+	struct pid *pid;
+
+	scoped_guard(rcu) {
+		pid = task_tgid(task);
+		if (!pid)
+			return -ESRCH;
+		info.id = pid->ino;
+		info.version = darwin_pid_version(task);
+		pid = task_tgid(rcu_dereference(task->real_parent));
+		if (pid)
+			info.parent_id = pid->ino;
+	}
+	return copy_to_user((void __user *)(unsigned long)call->args[4], &info, sizeof(info)) ?
+		-EFAULT : sizeof(info);
+}
+
 /* The path of the program */
 static s64 get_program_path(struct darwin_call *call, struct task_struct *task)
 {
@@ -247,6 +282,9 @@ s64 darwin_proc_info(struct darwin_call *call)
 	case PROC_PIDT_SHORTBSDINFO:
 		min = sizeof(struct proc_bsdshortinfo);
 		break;
+	case PROC_PIDUNIQIDENTIFIERINFO:
+		min = sizeof(struct proc_uniqidentifierinfo);
+		break;
 	default:
 		return -EINVAL;
 	}
@@ -262,6 +300,8 @@ s64 darwin_proc_info(struct darwin_call *call)
 		ret = -ESRCH;
 	else if (flavor == PROC_PIDPATHINFO)
 		ret = get_program_path(call, task);
+	else if (flavor == PROC_PIDUNIQIDENTIFIERINFO)
+		ret = get_unique_ids(call, task);
 	else
 		ret = get_bsdinfo(call, task);
 	put_task_struct(task);

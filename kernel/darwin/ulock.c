@@ -42,9 +42,11 @@
 #define ULF_WAIT_CANCEL_POINT		0x00020000
 #define ULF_WAIT_ADAPTIVE_SPIN		0x00040000
 #define ULF_NO_ERRNO			0x01000000
+#define ULF_DEADLINE			0x02000000	/* a time, not how long */
 
 #define ULF_WAIT_FLAGS	(ULF_OPERATION | ULF_WAIT_WORKQ_DATA_CONTENTION | \
-			 ULF_WAIT_CANCEL_POINT | ULF_WAIT_ADAPTIVE_SPIN | ULF_NO_ERRNO)
+			 ULF_WAIT_CANCEL_POINT | ULF_WAIT_ADAPTIVE_SPIN | ULF_NO_ERRNO | \
+			 ULF_DEADLINE)
 #define ULF_WAKE_FLAGS	(ULF_OPERATION | ULF_WAKE_ALL | ULF_WAKE_THREAD | \
 			 ULF_WAKE_ALLOW_NON_OWNER | ULF_NO_ERRNO)
 
@@ -144,7 +146,10 @@ static int ulock_wait(u32 operation, u64 uaddr, u64 expected, u64 timeout)
 	if (ret)
 		return ret;
 	bucket = get_bucket(&waiter.key);
-	end = ktime_add_safe(ktime_get(), min(timeout, KTIME_MAX));
+	end = min(timeout, KTIME_MAX);
+	/* mach_absolute_time() is this clock */
+	if (!(operation & ULF_DEADLINE))
+		end = ktime_add_safe(ktime_get(), end);
 
 	for (;;) {
 		spin_lock(&bucket->lock);

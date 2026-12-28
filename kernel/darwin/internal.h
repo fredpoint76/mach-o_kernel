@@ -340,6 +340,8 @@ s64 darwin_unlink(struct darwin_call *call);
 s64 darwin_delete(struct darwin_call *call);
 s64 darwin_quotactl(struct darwin_call *call);
 s64 darwin_proc_info(struct darwin_call *call);
+s64 darwin_issetugid(struct darwin_call *call);
+s64 darwin_amfi(struct darwin_call *call);
 s64 darwin_chmod_extended(struct darwin_call *call);
 s64 darwin_fchmod_extended(struct darwin_call *call);
 s64 darwin_utimes(struct darwin_call *call);

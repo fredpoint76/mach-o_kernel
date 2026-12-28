@@ -327,7 +327,7 @@ static void audit_token(u32 *info)
 	info[3] = from_kuid_munged(ns, cred->uid);
 	info[4] = from_kgid_munged(ns, cred->gid);
 	info[5] = task_tgid_vnr(current);
-	info[7] = darwin_pid_version();
+	info[7] = darwin_pid_version(current);
 }
 
 int mach_task_info(u32 flavor, u32 *info, u32 *count)
