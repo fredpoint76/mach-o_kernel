@@ -327,10 +327,11 @@ static void test_new_program(void)
 static void test_startup(void)
 {
 	struct { char uuid[16]; u64 id, parent_id; u32 version, pad[5]; } ids, again;
-	struct { u32 dev, mode; u64 ino, rest[20]; } st;
+	struct { u32 dev, mode; u64 ino, rest[20]; } st, st2;
 	static char path[1024], found[1024];
 	u32 fsid[2];
-	long fd, len, me = SYS(20), parent = SYS(39);
+	u64 value = 1;
+	long size, fd, len, me = SYS(20), parent = SYS(39);
 
 	FAIL("crossarch_trap", 45, 38, 0L);
 	FAIL("crossarch_trap, unknown", 22, 38, 1L);
@@ -358,6 +359,28 @@ static void test_startup(void)
 	FAIL("fsgetpath, no buffer", 22, 427, P(found), 0L, P(fsid), CARG(st.ino));
 	FAIL("fsgetpath, bad address", 14, 427, 1L, 1024L, P(fsid), CARG(st.ino));
 	FAIL("fsgetpath, no such file", 2, 427, P(found), 1024L, P(fsid), CARG(st.ino) + 1000000);
+
+	OK("lstat64_extended", 0, 342, P(path), P(&st2), 0L, 0L);
+	size = 5;
+	OK("lstat64_extended", 0, 342, P(path), P(&st2), P(found), P(&size));
+	check("same file", st2.ino, st.ino);
+	check("no access control list", size, 0);
+	FAIL("lstat64_extended, no size", 14, 342, P(path), P(&st2), P(found), 0L);
+	FAIL("lstat64_extended, no file", 2, 342, P("/none"), P(&st2), P(found), P(&size));
+	FAIL("no identity of the thread", 3, 286, P(found), P(found));
+	size = 8;
+	OK("sysctlbyname", 0, 274, P("kern.osvariant_status"), 21L, P(&value), P(&size), 0L, 0L);
+	check("variant is unknown", value, 0);
+	OK("sysctlbyname", 0, 274, P("kern.secure_kernel"), 18L, P(&value), P(&size), 0L, 0L);
+	check("not a phone", value + size, 4);
+	fd = SYS(5, P("/dev/ptmx"), 2L, 0L);
+	OK("type of a terminal", 0, 54, fd, 0x4004667aL, P(&value));
+	check("type", value, 3);
+	FAIL("type, bad address", 14, 54, fd, 0x4004667aL, 1L);
+	SYS(6, fd);
+	fd = SYS(5, P(path), 0L, 0L);
+	FAIL("type of a file", 25, 54, fd, 0x4004667aL, P(&value));
+	SYS(6, fd);
 
 	fd = SYS(218, -2L, P("/tmp/protected"), 0x202L, 4L, 0L, 0600L, -1L);
 	check("openat_dprotected_np", fd > 0, 1);

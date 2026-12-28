@@ -119,6 +119,8 @@ enum {
 	D_KERN_WQ_THREADS	= KERN(AUTO(1)),
 	D_KERN_WQ_ACTIVE	= KERN(AUTO(2)),
 	D_KERN_OSPRODUCTVERSION	= KERN(AUTO(3)),
+	D_KERN_OSVARIANT	= KERN(AUTO(4)),
+	D_KERN_SECURE_KERNEL	= KERN(AUTO(5)),
 
 	D_VM_LOADAVG		= VM(2),
 
@@ -198,6 +200,8 @@ static const struct darwin_sysctl {
 	{ "kern.wq_max_constrained_threads", D_KERN_WQ_ACTIVE,	KIND_INT },
 #ifdef CONFIG_DARWIN_MACOS11
 	{ "kern.osproductversion",	D_KERN_OSPRODUCTVERSION, KIND_STRING },
+	{ "kern.osvariant_status",	D_KERN_OSVARIANT,	KIND_QUAD },
+	{ "kern.secure_kernel",		D_KERN_SECURE_KERNEL,	KIND_INT },
 	{ "hw.tbfrequency",		D_HW_TBFREQUENCY,	KIND_QUAD },
 	{ "hw.optional.arm64",		D_HW_ARM64,		KIND_INT },
 	{ "hw.optional.neon",		D_HW_NEON,		KIND_INT },
@@ -335,6 +339,10 @@ static u64 get_number(u32 id)
 	case D_HW_CPU64BIT:
 		return IS_ENABLED(CONFIG_64BIT);
 #ifdef CONFIG_DARWIN_MACOS11
+	case D_KERN_OSVARIANT:
+		/* The library looks for itself, as launchd has not set it */
+	case D_KERN_SECURE_KERNEL:
+		return 0;
 	case D_HW_TBFREQUENCY:
 		/* The unit of mach_absolute_time() is what the traps make it */
 		return NSEC_PER_SEC;

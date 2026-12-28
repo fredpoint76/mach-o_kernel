@@ -295,17 +295,17 @@ static s64 darwin_fstat(struct darwin_call *call)
 	return stat_fd(call, false);
 }
 
-static s64 darwin_stat64(struct darwin_call *call)
+s64 darwin_stat64(struct darwin_call *call)
 {
 	return stat_path(call, 0, true);
 }
 
-static s64 darwin_lstat64(struct darwin_call *call)
+s64 darwin_lstat64(struct darwin_call *call)
 {
 	return stat_path(call, AT_SYMLINK_NOFOLLOW, true);
 }
 
-static s64 darwin_fstat64(struct darwin_call *call)
+s64 darwin_fstat64(struct darwin_call *call)
 {
 	return stat_fd(call, true);
 }

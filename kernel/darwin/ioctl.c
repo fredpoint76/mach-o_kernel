@@ -69,6 +69,10 @@ static const struct {
 #define D_TIOCPTYGNAME		D_IOR('t', 83, 128)
 #define D_TIOCPTYGRANT		D_IO('t', 84)
 
+#define D_FIODTYPE		D_IOR('f', 122, 4)
+#define D_DISK			2
+#define D_TTY			3
+
 #define D_TIOCGETA		19
 #define D_TIOCSETA		20
 #define D_TIOCSETAW		21
@@ -177,6 +181,25 @@ static struct tty_struct *file_tty_struct(struct file *file)
 	if (!IS_ENABLED(CONFIG_TTY) || file->f_op->unlocked_ioctl != tty_ioctl)
 		return NULL;
 	return ((struct tty_file_private *)file->private_data)->tty;
+}
+
+/* stdio asks whether something is a terminal before the first line of the output */
+static s64 device_type(struct darwin_call *call)
+{
+	CLASS(fd, f)(call->args[0]);
+	int type = 0;
+	umode_t mode;
+
+	if (fd_empty(f))
+		return -EBADF;
+	mode = file_inode(fd_file(f))->i_mode;
+	if (S_ISBLK(mode))
+		type = D_DISK;
+	else if (!S_ISCHR(mode))
+		return -ENOTTY;
+	else if (file_tty_struct(fd_file(f)))
+		type = D_TTY;
+	return put_user(type, (int __user *)(unsigned long)call->args[2]);
 }
 
 /* Whether this is what opening /dev/ptmx gives */
@@ -294,6 +317,10 @@ s64 darwin_ioctl(struct darwin_call *call)
 	case D_TIOCPTYUNLK:
 	case D_TIOCPTYGNAME:
 		return ptmx_ioctl(call, cmd);
+	case D_FIODTYPE:
+		if (DARWIN_MACOS11)
+			return device_type(call);
+		break;
 	}
 	if (cmd == D_IOR('t', D_TIOCGETA, termios_size))
 		return termios_ioctl(call, D_TIOCGETA);

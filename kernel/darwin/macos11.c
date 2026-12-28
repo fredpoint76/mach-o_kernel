@@ -248,6 +248,29 @@ static s64 darwin_mkdirat(struct darwin_call *call)
 	return LINUX_CALL(mkdirat, at_fd(call->args[0]), call->args[1], call->args[2]);
 }
 
+/* With the access control list, that no file has here. Its size is only asked with it. */
+static s64 no_acl(struct darwin_call *call, s64 ret)
+{
+	if (!ret && call->args[2])
+		ret = put_user(0, (u64 __user *)u64_to_user_ptr(call->args[3]));
+	return ret;
+}
+
+static s64 darwin_stat64_extended(struct darwin_call *call)
+{
+	return no_acl(call, darwin_stat64(call));
+}
+
+static s64 darwin_lstat64_extended(struct darwin_call *call)
+{
+	return no_acl(call, darwin_lstat64(call));
+}
+
+static s64 darwin_fstat64_extended(struct darwin_call *call)
+{
+	return no_acl(call, darwin_fstat64(call));
+}
+
 static s64 darwin_mkfifoat(struct darwin_call *call)
 {
 	return LINUX_CALL(mknodat, at_fd(call->args[0]), call->args[1],
@@ -546,6 +569,12 @@ s64 darwin_amfi(struct darwin_call *call)
  * Others
  */
 
+/* The user that only this thread acts for. There is none. */
+static s64 darwin_gettid(struct darwin_call *call)
+{
+	return -ESRCH;
+}
+
 /* For what translates programs of another processor. There is none. */
 static s64 darwin_crossarch_trap(struct darwin_call *call)
 {
@@ -665,6 +694,10 @@ static const struct darwin_sysent sysent[] = {
 	[216]	= HANDLER("piiii", darwin_open_dprotected),
 	[218]	= HANDLER("ipiiiii", darwin_openat_dprotected),
 	[274]	= HANDLER("pppppp", darwin_sysctlbyname),
+	[286]	= HANDLER("pp", darwin_gettid),
+	[341]	= HANDLER("pppp", darwin_stat64_extended),
+	[342]	= HANDLER("pppp", darwin_lstat64_extended),
+	[343]	= HANDLER("ippp", darwin_fstat64_extended),
 	[294]	= HANDLER("p", darwin_shared_region_check),
 	[369]	= HANDLER("ipipiip", darwin_kevent64),
 	[374]	= HANDLER("ipipippi", darwin_kevent_qos),
