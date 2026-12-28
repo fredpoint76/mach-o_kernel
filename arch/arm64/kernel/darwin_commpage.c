@@ -4,7 +4,11 @@
  *
  * XNU maps it in every process, always at the same address. libSystem and dyld
  * read what the machine is like in it, and the size of a page above all. The
- * layout is version 3, that of macOS 11.
+ * layout is version 3, that of macOS 11 and 14.
+ *
+ * In macOS 14, a second page has what even XNU cannot change after the start: the
+ * sizes of a page, and whether the kernel is one for development. They are at the
+ * same offsets, and the first page still has them, so this can be the same page.
  */
 #include <linux/cpufeature.h>
 #include <linux/cpumask.h>
@@ -98,6 +102,11 @@ static const struct vm_special_mapping data_mapping = {
 	.pages	= data_pages,
 };
 
+static const struct vm_special_mapping ro_mapping = {
+	.name	= "[commpage_ro]",
+	.pages	= data_pages,
+};
+
 static const struct vm_special_mapping text_mapping = {
 	.name	= "[commpage_text]",
 	.pages	= text_pages,
@@ -128,6 +137,8 @@ int darwin_map_commpage(void)
 		return -EINTR;
 
 	ret = map_page(DARWIN_COMMPAGE, VM_READ | VM_MAYREAD, &data_mapping);
+	if (!ret)
+		ret = map_page(DARWIN_COMMPAGE_RO, VM_READ | VM_MAYREAD, &ro_mapping);
 	if (!ret)
 		ret = map_page(DARWIN_COMMPAGE_TEXT,
 			       VM_READ | VM_EXEC | VM_MAYREAD | VM_MAYEXEC, &text_mapping);

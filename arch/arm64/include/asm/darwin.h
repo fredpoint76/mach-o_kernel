@@ -8,6 +8,7 @@
  */
 #define DARWIN_COMMPAGE			0xfffffc000
 #define DARWIN_COMMPAGE_TEXT		(DARWIN_COMMPAGE - PAGE_SIZE)
+#define DARWIN_COMMPAGE_RO		0xfffff4000
 
 /* A system call for that code only, out of the range of Darwin */
 #define DARWIN_COMMPAGE_WORKQ		0x7fff0002
