@@ -74,6 +74,8 @@ int main(void)
 	if (!access("/int81", F_OK))
 		run("/int81");
 	run("/syscall");
+	if (!access("/sysenter", F_OK))
+		run("/msg2");
 	if (!access("/exec32", F_OK))
 		run("/exec32");
 	run("/exec64");
@@ -81,7 +83,7 @@ int main(void)
 	if (syscall(SYS_delete_module, "mach", O_NONBLOCK))
 		printf("not ok unloading\n");
 	load("/mach.ko");
-	run(access("/sysenter", F_OK) ? "/syscall" : "/sysenter");
+	run(access("/sysenter", F_OK) ? "/msg2" : "/sysenter");
 	printf("tests done\n");
 	fflush(stdout);
 	reboot(RB_POWER_OFF);
