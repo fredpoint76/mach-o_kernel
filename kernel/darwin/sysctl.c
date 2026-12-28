@@ -121,6 +121,7 @@ enum {
 	D_KERN_OSPRODUCTVERSION	= KERN(AUTO(3)),
 	D_KERN_OSVARIANT	= KERN(AUTO(4)),
 	D_KERN_SECURE_KERNEL	= KERN(AUTO(5)),
+	D_KERN_SEMMNS		= KERN(AUTO(6)),
 
 	D_VM_LOADAVG		= VM(2),
 
@@ -202,6 +203,7 @@ static const struct darwin_sysctl {
 	{ "kern.osproductversion",	D_KERN_OSPRODUCTVERSION, KIND_STRING },
 	{ "kern.osvariant_status",	D_KERN_OSVARIANT,	KIND_QUAD },
 	{ "kern.secure_kernel",		D_KERN_SECURE_KERNEL,	KIND_INT },
+	{ "kern.sysv.semmns",		D_KERN_SEMMNS,		KIND_INT },
 	{ "hw.tbfrequency",		D_HW_TBFREQUENCY,	KIND_QUAD },
 	{ "hw.optional.arm64",		D_HW_ARM64,		KIND_INT },
 	{ "hw.optional.neon",		D_HW_NEON,		KIND_INT },
@@ -343,6 +345,9 @@ static u64 get_number(u32 id)
 		/* The library looks for itself, as launchd has not set it */
 	case D_KERN_SECURE_KERNEL:
 		return 0;
+	case D_KERN_SEMMNS:
+		/* System V semaphores. Python looks here for the other ones too. */
+		return 87381;
 	case D_HW_TBFREQUENCY:
 		/* The unit of mach_absolute_time() is what the traps make it */
 		return NSEC_PER_SEC;

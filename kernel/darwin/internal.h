@@ -249,6 +249,14 @@ s64 darwin_posix_spawn(struct darwin_call *call);
 s64 darwin_shm_open(struct darwin_call *call);
 s64 darwin_shm_unlink(struct darwin_call *call);
 
+/* sem.c */
+s64 darwin_sem_open(struct darwin_call *call);
+s64 darwin_sem_close(struct darwin_call *call);
+s64 darwin_sem_unlink(struct darwin_call *call);
+s64 darwin_sem_wait(struct darwin_call *call);
+s64 darwin_sem_trywait(struct darwin_call *call);
+s64 darwin_sem_post(struct darwin_call *call);
+
 /* login.c */
 void darwin_login_fork(struct task_struct *child);
 s64 darwin_getlogin(struct darwin_call *call);
