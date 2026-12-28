@@ -66,7 +66,7 @@ static void new_program(u32 parent)
 void start_c(void)
 {
 	static const char *const args[] = { PATH, 0 };
-	u32 port, theirs, array[1];
+	u32 port, theirs, version, array[1];
 	struct msg msg;
 
 	variant = PATH;
@@ -102,10 +102,13 @@ void start_c(void)
 		UNIX(59, P(PATH), P(args), P(&args[1]));
 		do_exit(100);
 	}
-	check("message before exec", receive(port, RCV_TIMEOUT, sizeof(in), 5000), 0);
+	check("message before exec", receive(port, RCV_TIMEOUT | RCV_AUDIT, sizeof(in), 5000), 0);
+	version = PID_VERSION;
+	check("version of the pid", version && version != (RPC(task, 3405, 15, 8) ?: RESULT(8)), 1);
 	theirs = in.body[1];
 	check("port of the child", port_type(theirs), TYPE(SEND));
-	check("message after exec", receive(port, RCV_TIMEOUT, sizeof(in), 5000), 0);
+	check("message after exec", receive(port, RCV_TIMEOUT | RCV_AUDIT, sizeof(in), 5000), 0);
+	check("version of the pid after exec", PID_VERSION != version, 1);
 	check("message after exec, id", in.id, 5);
 	check("port from before exec", port_type(theirs), TYPE(DEAD_NAME));
 	check("exit of the child", wait_for(-1), 0);

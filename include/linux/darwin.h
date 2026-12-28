@@ -215,6 +215,9 @@ bool darwin_may_control(struct task_struct *task);
 /* The audit user of the current process, or -1, and its audit session */
 void darwin_audit_ids(u32 *auid, s32 *asid);
 
+/* For the current process: goes along with its pid. Never 0. */
+u32 darwin_pid_version(void);
+
 /* Memory that can be mapped in any process. The last two have PROT_* flags. */
 struct darwin_memory {
 	struct file	*file;

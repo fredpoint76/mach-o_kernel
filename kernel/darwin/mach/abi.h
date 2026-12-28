@@ -60,6 +60,9 @@
 #define MACH_SEND_TOO_LARGE		0x1000000e
 #define MACH_SEND_INVALID_TYPE		0x1000000f
 #define MACH_SEND_INVALID_HEADER	0x10000010
+#define MACH_SEND_INVALID_OPTIONS	0x10000013
+#define MACH_SEND_AUX_TOO_SMALL		0x10000018
+#define MACH_SEND_AUX_TOO_LARGE		0x10000019
 #define MACH_RCV_INVALID_NAME		0x10004002
 #define MACH_RCV_TIMED_OUT		0x10004003
 #define MACH_RCV_TOO_LARGE		0x10004004
@@ -68,6 +71,7 @@
 #define MACH_RCV_INVALID_DATA		0x10004008
 #define MACH_RCV_PORT_DIED		0x10004009
 #define MACH_RCV_BODY_ERROR		0x1000400c
+#define MACH_RCV_INVALID_ARGUMENTS	0x10004013
 
 /* mach_msg_option_t */
 #define MACH_SEND_MSG			0x00000001
@@ -80,6 +84,15 @@
 #define MACH_RCV_VOUCHER		0x00000800
 #define MACH_RCV_GUARDED_DESC		0x00001000
 #define MACH_RCV_TRAILER_ELEMENTS(opt)	(((opt) >> 24) & 0xf)
+
+/* Those that only mach_msg2_trap() has */
+#define MACH64_MSG_VECTOR		BIT_ULL(32)
+/* What the destination is: a kernel object, a queue, either, or a driver */
+#define MACH64_SEND_KOBJECT_CALL	BIT_ULL(33)
+#define MACH64_SEND_MQ_CALL		BIT_ULL(34)
+#define MACH64_SEND_ANY			BIT_ULL(35)
+#define MACH64_SEND_DK_CALL		BIT_ULL(36)
+#define MACH64_SEND_DEST_MASK		GENMASK_ULL(36, 33)
 
 #define MACH_PORT_NULL			0
 #define MACH_PORT_DEAD			(~0U)
@@ -110,6 +123,8 @@
 #define MACH_PORT_RECEIVE_STATUS		2
 #define MACH_PORT_RECEIVE_STATUS_COUNT	10
 #define MACH_PORT_LIMITS_INFO		1
+#define MACH_PORT_GUARD_INFO		8	/* Only to check it */
+#define MACH_PORT_GUARD_INFO_COUNT	2
 /* The longest of them, in words */
 #define MACH_PORT_INFO_MAX		17U
 
@@ -131,6 +146,12 @@ struct mach_port_options {
 #define MPO_STRICT			0x20
 #define MPO_IMMOVABLE_RECEIVE		0x80
 #define MPO_TG_BLOCK_TRACKING		0x200
+#define MPO_SERVICE_PORT		0x400
+#define MPO_CONNECTION_PORT		0x800
+#define MPO_REPLY_PORT			0x1000
+#define MPO_ENFORCE_REPLY_PORT_SEMANTICS 0x2000
+#define MPO_PROVISIONAL_REPLY_PORT	0x4000
+#define MPO_PROVISIONAL_ID_PROT_OPTOUT	0x8000
 
 /* Flags of a guard */
 #define MPG_STRICT			0x01
@@ -168,10 +189,29 @@ struct mach_msg_header {
 #define MACH_MSGH_BITS_COMPLEX		0x80000000U
 #define MACH_MSGH_BITS_VOUCHER_MASK	0x001f0000U
 #define MACH_MSGH_BITS_USER		0x801fffffU
+#define MACH_MSGH_BITS_USER2		0x801f1f1fU	/* For mach_msg2_trap() */
 #define MACH_MSGH_BITS(remote, local)	((remote) | (local) << 8)
 #define MACH_MSGH_BITS_REMOTE(bits)	((bits) & 0xff)
 #define MACH_MSGH_BITS_LOCAL(bits)	(((bits) >> 8) & 0xff)
 #define MACH_MSGH_BITS_VOUCHER(bits)	(((bits) >> 16) & 0x1f)
+
+/*
+ * With MACH64_MSG_VECTOR, the first of these is for the message and the second for
+ * data that goes along with it, which the kernel does not look at
+ */
+struct mach_msg_vector {
+	u64	data;
+	u64	rcv_data;	/* Where to receive, if it is not the same */
+	u32	send_size;
+	u32	rcv_size;
+};
+
+struct mach_msg_aux_header {
+	u32	size;		/* With this header, or 0 if there was no such data */
+	u32	reserved;
+};
+
+#define MACH_MSG_AUX_MAX		1024
 
 #define MACH_MSG_PORT_DESCRIPTOR	0
 #define MACH_MSG_OOL_DESCRIPTOR		1
@@ -250,6 +290,11 @@ struct mig_ndr_record {
 #define TASK_KERNEL_PORT		1
 #define TASK_HOST_PORT			2
 #define TASK_BOOTSTRAP_PORT		4
+/* These are only kept, for programs that ask for them */
+#define TASK_ACCESS_PORT		9
+#define TASK_DEBUG_CONTROL_PORT		10
+#define TASK_RESOURCE_NOTIFY_PORT	11
+#define NR_TASK_SPECIAL_PORTS		(TASK_RESOURCE_NOTIFY_PORT - TASK_ACCESS_PORT + 1)
 
 #define TASK_PORT_REGISTER_MAX		3
 
@@ -295,6 +340,7 @@ struct mig_ndr_record {
 #define TASK_VM_INFO_REV3_COUNT		84	/* Accounts by kind of memory */
 #define TASK_VM_INFO_REV4_COUNT		86	/* Before the limit is reached */
 #define TASK_VM_INFO_REV5_COUNT		87	/* Pages that were decompressed */
+#define TASK_VM_INFO_REV6_COUNT		89	/* Or came back from swap */
 
 /* host_request_notification() */
 #define HOST_NOTIFY_TYPE_MAX		1
@@ -321,7 +367,9 @@ struct mig_ndr_record {
 
 #define VM_FLAGS_ANYWHERE		0x0001
 #define VM_FLAGS_OVERWRITE		0x4000
+#define VM_FLAGS_RETURN_DATA_ADDR	0x100000
 #define VM_PROT_ALL			7	/* Same bits as PROT_* */
+#define VM_PROT_WX			6	/* At once, which macOS 13 refuses */
 #define VM_PROT_COPY			0x10
 /* Only take what is allowed of the other bits */
 #define VM_PROT_IS_MASK			0x40

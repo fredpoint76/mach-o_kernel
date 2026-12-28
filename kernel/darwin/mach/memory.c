@@ -296,32 +296,46 @@ int mach_memory_map(struct mach_space *space, struct mach_port *task, struct mac
 	return ret;
 }
 
+/* The protections are those of the source, unless they are given */
 int mach_memory_remap(struct mach_space *space, struct mach_port *target, u64 *address, u64 size,
 		      u64 mask, u32 flags, struct mach_port *source, u64 from, bool copy,
 		      u32 *prot, u32 *max_prot, u32 inherit)
 {
 	struct darwin_memory memory;
+	u32 wanted = *prot | *max_prot, into = 0;
 	unsigned long start, len;
 	int ret;
 
+	if (flags & VM_FLAGS_RETURN_DATA_ADDR)
+		into = offset_in_page(from);
 	if (IS_ERR_OR_NULL(source) || source->kind != MACH_PORT_TASK ||
 	    inherit > VM_INHERIT_NONE || !size)
 		return KERN_INVALID_ARGUMENT;
-	/* As in XNU, the size alone is extended to whole pages */
-	if (!mach_page_range(round_down(from, PAGE_SIZE), size, &start, &len))
+	/*
+	 * As in XNU, the size alone is extended to whole pages, unless the address
+	 * asked for is that of the data
+	 */
+	if (check_add_overflow(size, (u64)into, &size) ||
+	    !mach_page_range(round_down(from, PAGE_SIZE), size, &start, &len))
 		return KERN_INVALID_ADDRESS;
 
 	ret = share_memory(space, source, start, len, 0, copy, &memory);
 	if (ret)
 		return ret;
-	*prot = memory.prot;
-	*max_prot = memory.max_prot;
+	if (!wanted) {
+		*prot = memory.prot;
+		*max_prot = memory.max_prot;
+	}
 	/* Sharing several kinds of memory at once is not done */
-	if (memory.len == len)
-		ret = map_file(space, target, address, len, mask, flags, memory.prot, inherit,
+	if (wanted & ~memory.max_prot)
+		ret = KERN_PROTECTION_FAILURE;
+	else if (memory.len == len)
+		ret = map_file(space, target, address, len, mask, flags, *prot, inherit,
 			       memory.file, memory.offset, copy);
 	else
 		ret = KERN_NOT_SUPPORTED;
 	fput(memory.file);
+	if (!ret)
+		*address += into;
 	return ret;
 }

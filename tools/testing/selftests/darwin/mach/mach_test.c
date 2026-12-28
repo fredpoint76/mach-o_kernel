@@ -173,9 +173,41 @@ static int wait_for(int pid)
 
 static u32 task, reply_port;
 
+#ifndef __i386__
+#define trap_simple(...) trap_simple_(__VA_ARGS__, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L)
+#define trap_simple_(nr, a, b, c, d, e, f, g, h, ...) trap_simple8(nr, a, b, c, d, e, f, g, h)
+static long trap_simple8(long nr, long a, long b, long c, long d, long e, long f, long g, long h);
+
+/* What the message is sent to */
+#define TO_KERNEL	0x200000000L
+#define TO_QUEUE	0x400000000L
+#define TO_ANY		0x800000000L
+#define VECTOR		0x100000000L
+#define PAIR(low, high)	((long)((u32)(low) | (u64)(u32)(high) << 32))
+
+/* mach_msg2_trap(), as mach_msg() does since macOS 13: the header is not read */
+static u32 mach_msg2(void *data, long option, const struct msg *msg, u32 send, u32 rcv,
+		     u32 port, u32 timeout)
+{
+	u32 count = option & SEND_MSG && msg->bits & COMPLEX ? msg->body[0] : 0;
+
+	return trap_simple(MACH_NR(47), P(data), option, PAIR(msg->bits, send),
+			   PAIR(msg->remote, msg->local), PAIR(msg->reserved, msg->id),
+			   PAIR(count, port), PAIR(rcv, 0), (long)timeout);
+}
+#endif
+
 static u32 mach_msg(void *msg, u32 option, u32 send, u32 rcv, u32 port, u32 timeout)
 {
+#ifdef MSG2
+	/* Null and the like: this program can't read the header either */
+	if (P(msg) > 0 && P(msg) < PAGE)
+		return MACH(31, P(msg), (long)option, (long)send, (long)rcv, (long)port,
+			    (long)timeout, 0L);
+	return mach_msg2(msg, option | TO_QUEUE, msg, send, rcv, port, timeout);
+#else
 	return MACH(31, P(msg), (long)option, (long)send, (long)rcv, (long)port, (long)timeout, 0L);
+#endif
 }
 
 /*
@@ -265,6 +297,10 @@ static u32 send_simple(u32 port, u32 disposition, u32 id, u32 option, u32 timeou
 
 static struct msg in;
 static u32 task_clock;
+
+/* The last word of the audit trailer that comes after a message */
+#define PID_VERSION	(in.body[(in.size - 24) / 4 + 12])
+enum { RCV_AUDIT = 3 << 24 };
 
 static u32 receive(u32 port, u32 option, u32 size, u32 timeout)
 {
@@ -390,7 +426,7 @@ static void test_task_info_new(void)
 {
 	static const u8 sizes[][2] = {
 		{ 36, 36 }, { 37, 36 }, { 38, 38 }, { 42, 42 }, { 83, 42 },
-		{ 84, 84 }, { 86, 86 }, { 87, 87 }, { 100, 87 },
+		{ 84, 84 }, { 86, 86 }, { 87, 87 }, { 88, 87 }, { 89, 89 }, { 100, 89 },
 	};
 	u32 i, bad = 0;
 	u64 resident;
@@ -444,6 +480,7 @@ static void test_task_info_new(void)
 	check("task_info 15, effective", RESULT(2) == UNIX(25) && RESULT(3) == UNIX(43), 1);
 	check("task_info 15, real", RESULT(4) == UNIX(24) && RESULT(5) == UNIX(47), 1);
 	check("task_info 15, process", RESULT(6), UNIX(20));
+	check("task_info 15, version of the pid", RESULT(8) != 0, 1);
 	check("task_info 15, too short", RPC(task, 3405, 15, 7), 4);
 }
 
@@ -572,6 +609,7 @@ static void test_messages(void)
 	check("trailer sequence", in.body[5], 0);
 	check("trailer pid", in.body[13], UNIX(20));
 	check("trailer, no audit user", in.body[8], -1U);
+	check("trailer, version of the pid", RPC(task, 3405, 15, 8) ?: RESULT(8), in.body[15]);
 	check("trailer, no session", in.body[14], 0);
 	check("reply", send_simple(in.remote, MOVE_SEND_ONCE, 9, 0, 0), 0);
 	check("reply uses the right", port_type(in.remote), 0);
@@ -719,9 +757,35 @@ static void start_task(void)
 }
 
 /* Attributes of a port, and arrays of ports */
+/* mach_ports_lookup(): an array, or three ports for macOS 14 */
+static u32 lookup(u32 *names)
+{
+	u32 i, err = rpc_port(task, 3404, 0, 0, 0, 0);
+	const u32 *array = (const u32 *)OOL_ADDRESS(&reply.body[1]);
+
+	if (err)
+		return err;
+#ifdef MSG2
+	if (reply.body[0] != 3 || reply.size != 24 + 4 + 3 * 12)
+		return 100;
+	for (i = 0; i < 3; i++) {
+		names[i] = reply.body[1 + 3 * i];
+		if (reply.body[3 + 3 * i] != MOVE_SEND << 16)
+			return 101;
+	}
+#else
+	if (OOL_SIZE(&reply.body[1]) != 3 || reply.body[3 + OOL_WORDS] != 3)
+		return 100;
+	for (i = 0; i < 3; i++)
+		names[i] = array[i];
+	return RPC(task, VM_DEALLOCATE, ADDR(array), ADDR(12));
+#endif
+	return 0;
+}
+
 static void test_port_state(void)
 {
-	u32 port = new_port(), other = new_port(), set, *names, i;
+	u32 port = new_port(), other = new_port(), set, *names, kept[3], i;
 	u32 array[3];
 	struct msg msg;
 
@@ -842,19 +906,42 @@ static void test_port_state(void)
 					 reply_port, 0), 0);
 	check("ports_register, id", msg.id, 3503);
 	check("ports_register, result", msg.body[2], 0);
-	check("ports_lookup", rpc_port(task, 3404, 0, 0, 0, 0), 0);
-	check("ports_lookup, count", OOL_SIZE(&reply.body[1]) == 3 &&
-	      reply.body[3 + OOL_WORDS] == 3, 1);
-	names = (u32 *)OOL_ADDRESS(&reply.body[1]);
+	names = kept;
+	check("ports_lookup", lookup(names), 0);
 	check("ports_lookup, first", names[0], port);
 	check("ports_lookup, second", names[1], other);
 	check("ports_lookup, third", names[2], 0);
-	RPC(task, VM_DEALLOCATE, ADDR(names), ADDR(12));
+
+	/* The same in the form of macOS 14, in another order */
+	msg = (struct msg){ .bits = COPY_SEND | MAKE_SEND_ONCE << 8 | COMPLEX, .remote = task,
+			    .local = reply_port, .id = 3403,
+			    .body = { 3, other, 0, COPY_SEND << 16, port, 0, COPY_SEND << 16,
+				      0, 0, COPY_SEND << 16 } };
+	check("ports_register3", mach_msg(&msg, SEND_MSG | RCV_MSG, 64, sizeof(msg), reply_port,
+					  0) ?: msg.body[2], 0);
+	check("ports_lookup again", lookup(names), 0);
+	check("ports_lookup again, ports", names[0] == other && names[1] == port && !names[2], 1);
+	msg = (struct msg){ .bits = COPY_SEND | MAKE_SEND_ONCE << 8 | COMPLEX, .remote = task,
+			    .local = reply_port, .id = 3403,
+			    .body = { 2, other, 0, COPY_SEND << 16, port, 0, COPY_SEND << 16 } };
+	check("ports_register3, too few", mach_msg(&msg, SEND_MSG | RCV_MSG, 52, sizeof(msg),
+						   reply_port, 0) ?: msg.body[2], -304U);
+
+	/* Those that are only kept */
+	check("no debug port", RPC(task, 3409, 10) ?: RESULT_PORT, 0);
+	check("set the debug port", RPC_RIGHT(task, 3410, COPY_SEND, other, 10), 0);
+	check("debug port", RPC(task, 3409, 10) ?: RESULT_PORT, other);
+	check("unset the debug port", RPC_RIGHT(task, 3410, COPY_SEND, 0, 10), 0);
+	check("no debug port again", RPC(task, 3409, 10) ?: RESULT_PORT, 0);
+	check("set the access port", RPC_RIGHT(task, 3410, COPY_SEND, other, 9), 0);
+	check("set an unknown port", RPC_RIGHT(task, 3410, COPY_SEND, other, 12), 4);
 	if (!do_fork()) {
 		start_task();
-		if (rpc_port(task, 3404, 0, 0, 0, 0))
+		if (lookup(names))
 			do_exit(1);
-		names = (u32 *)OOL_ADDRESS(&reply.body[1]);
+		if (RPC(task, 3409, 9) || !RESULT_PORT)
+			do_exit(3);
+		names[1] = names[0];
 		do_exit(send_simple(names[1], COPY_SEND, 321, 0, 0) ? 2 : 0);
 	}
 	check("ports_lookup in a child", wait_for(-1), 0);
@@ -1820,11 +1907,6 @@ static long trap_simple8(long nr, long a, long b, long c, long d, long e, long f
 		     : "memory", "cc");
 	return x0;
 }
-#endif
-
-#ifndef __i386__
-#define trap_simple(...) trap_simple_(__VA_ARGS__, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L)
-#define trap_simple_(nr, a, b, c, d, e, f, g, h, ...) trap_simple8(nr, a, b, c, d, e, f, g, h)
 #endif
 
 /* mach_msg_overwrite_trap() has one more argument: where to receive */
@@ -3157,7 +3239,9 @@ static void test_random(void)
 {
 	static const u32 dispositions[] = { 0, 16, 17, 18, 19, 20, 21, 22, 255 };
 	static const u32 ids[] = { 200, 206, 1000, 3201, 3204, 3205, 3206, 3207, 3208, 3214,
-				   3211, 3212, 3213, 3213, 3213, 3217, 3218, 3226, 3227, 3228, 3229, 3403, 3404, 3409, 3410, 3414, 3418, 3419,
+				   3211, 3212, 3213, 3213, 3213, 3217, 3218, 3226, 3227, 3228, 3229,
+				   3240, 3241, 3242, 3403, 3403, 3404, 3409, 3410, 3414, 3418,
+				   3419, 3455,
 				   3616, VM_ALLOCATE, VM_PROTECT, VM_MAP };
 	u32 words[16], i, j, n;
 	struct msg msg;
@@ -3268,8 +3352,8 @@ static void test_startup(void)
 #ifdef __i386__
 static void test_fast(void)
 {
-	static const u8 newer[] = { 10, 11, 12, 14, 15, 16, 18, 19, 20, 21, 22, 23, 24, 25, 40,
-				    41, 42, 43, 50, 70, 72, 76, 77, 95, 120 };
+	static const u8 newer[] = { 10, 11, 12, 13, 14, 15, 16, 18, 19, 20, 21, 22, 23, 24, 25,
+				    40, 47, 88, 41, 42, 43, 50, 70, 72, 76, 77, 95, 120 };
 	u32 i;
 
 	for (i = 0; i < sizeof(newer); i++)
@@ -3576,7 +3660,10 @@ static void test_vouchers(void)
 	msg.bits = MAKE_SEND | MAKE_SEND << 16;
 	check("make a voucher", mach_msg(&msg, SEND_MSG, 24, 0, 0, 0), 0x10000005);
 	msg.bits = MAKE_SEND | 0x00200000;
+#ifndef MSG2
+	/* Which the newer trap leaves out */
 	check("other bits", mach_msg(&msg, SEND_MSG, 24, 0, 0, 0), 0x10000010);
+#endif
 
 	/* The request goes to the voucher itself, which does not know any */
 	msg = (struct msg){ .bits = MOVE_SEND | MAKE_SEND_ONCE << 8 | MOVE_SEND << 16,
@@ -3615,12 +3702,195 @@ static void test_vouchers(void)
 	RPC(task, 3205, port);
 }
 
+struct vector {
+	u64	data, rcv;
+	u32	send_size, rcv_size;
+};
+
+/* mach_msg2_trap(), and what else came with macOS 12 to 14 */
+static void test_msg2(void)
+{
+	static u32 aux[64], aux_in[64];
+	u32 port = new_port(), name = 0, count = 5, i, child, *p, *q;
+	const long both = SEND_MSG | RCV_MSG | RCV_TIMEOUT;
+	struct port_options options = { .flags = 1 | 0x20 };
+	struct msg msg = {}, header;
+	struct vector v[2];
+	const u64 guard = 0x55;
+
+	/* What the message says does not matter, only what the arguments say */
+	header = (struct msg){ .bits = MAKE_SEND | 0x20000000, .remote = port, .id = 77 };
+	msg.bits = 0xffffffff;
+	msg.remote = 0x7777;
+	msg.body[0] = 1234;
+	check("msg2", mach_msg2(&msg, both | TO_QUEUE, &header, 28, sizeof(msg), port, 0), 0);
+	check("msg2, received", msg.id == 77 && msg.body[0] == 1234 && msg.size == 28, 1);
+	check("msg2, bits", msg.bits, MOVE_SEND << 8);
+	check("msg2, to what", mach_msg2(&msg, SEND_MSG, &header, 28, 0, 0, 0), 0x10000013);
+	check("msg2, to both", mach_msg2(&msg, SEND_MSG | TO_QUEUE | TO_KERNEL, &header, 28, 0, 0,
+					 0), 0x10000013);
+	check("msg2, vector to the kernel", mach_msg2(&msg, SEND_MSG | VECTOR | TO_KERNEL, &header,
+						      1, 0, 0, 0), 0x10000013);
+	check("msg2, to anything", mach_msg2(&msg, SEND_MSG | TO_ANY, &header, 28, 0, 0, 0), 0);
+	check("msg2, bad address", mach_msg2((void *)8, SEND_MSG | TO_ANY, &header, 28, 0, 0, 0),
+	      0x10000002);
+	check("msg2, header not read", mach_msg2((void *)(16 * PAGE - 24), SEND_MSG | TO_ANY,
+						 &header, 24, 0, 0, 0), 0);
+	header.bits |= COMPLEX;
+	header.body[0] = 2;
+	check("msg2, more descriptors than there are", mach_msg2(&msg, SEND_MSG | TO_ANY, &header,
+								 28, 0, 0, 0), 0x10000008);
+	check("msg2, no body", mach_msg2(&msg, SEND_MSG | TO_ANY, &header, 24, 0, 0, 0),
+	      0x10000008);
+	msg.body[0] = 9;
+	msg.body[1] = port;
+	msg.body[2] = 0;
+	msg.body[3] = MAKE_SEND << 16;
+	header.body[0] = 1;
+	check("msg2, one descriptor", mach_msg2(&msg, SEND_MSG | TO_ANY, &header, 40, 0, 0, 0), 0);
+	header.bits = MAKE_SEND;
+	check("msg2, descriptors of a simple message",
+	      trap_simple(MACH_NR(47), P(&msg), SEND_MSG | TO_ANY, PAIR(MAKE_SEND, 40),
+			  PAIR(port, 0), 0L, 1L), 0x1000000e);
+
+	/* Three messages wait. Without room, the size that is written goes no further. */
+	in.size = 0x5555;
+	check("msg2, no room", mach_msg2(&in, RCV_MSG | RCV_LARGE, &header, 0, 0, port, 0),
+	      0x10004004);
+	check("msg2, nothing written", in.size, 0x5555);
+	check("msg2, room for the size", mach_msg2(&in, RCV_MSG | RCV_LARGE, &header, 0, 8, port,
+						   0), 0x10004004);
+	check("msg2, size", in.size, 28);
+	for (i = 0; i < 2; i++)
+		receive(port, RCV_TIMEOUT, sizeof(in), 0);
+	check("msg2, one descriptor received", receive(port, RCV_TIMEOUT, sizeof(in), 0) ?:
+	      in.body[0] == 1 && in.body[1] == port && in.size == 40, 1);
+	check("msg2, no more", receive(port, RCV_TIMEOUT, sizeof(in), 0), 0x10004003);
+	RPC(task, 3208, port, SEND, (u32)-(int)port_refs(port, SEND));
+
+	/* Something that goes along with the message */
+	for (i = 0; i < ARRAY_SIZE(aux); i++)
+		aux[i] = 100 + i;
+	header.id = 78;
+	v[0] = (struct vector){ P(&msg), P(&in), 28, sizeof(in) };
+	v[1] = (struct vector){ P(aux), P(aux_in), 40, sizeof(aux_in) };
+	msg.body[0] = 4321;
+#define VECTORS(option, send, rcv) \
+	mach_msg2(v, (option) | VECTOR | TO_QUEUE, &header, send, rcv, port, 0)
+	check("vectors", VECTORS(both, 2, 2), 0);
+	check("vectors, message", in.id == 78 && in.body[0] == 4321, 1);
+	check("vectors, size of the data", aux_in[0], 40);
+	check("vectors, reserved", aux_in[1], 0);
+	check("vectors, data", aux_in[2] == 102 && aux_in[9] == 109 && !aux_in[10], 1);
+	check("vectors, no data", VECTORS(both, 1, 2), 0);
+	check("vectors, empty data", aux_in[0] | aux_in[1], 0);
+	check("vectors, send data", VECTORS(SEND_MSG, 2, 0), 0);
+	check("vectors, no room for data", VECTORS(RCV_MSG | RCV_LARGE, 0, 1), 0x10004004);
+	v[1].rcv_size = 8;
+	check("vectors, little room for data", VECTORS(RCV_MSG | RCV_LARGE, 0, 2), 0x10004004);
+	check("vectors, size of the data to come", aux_in[0], 40);
+	check("data lost on others", receive(port, RCV_TIMEOUT, sizeof(in), 0) ?: in.id, 78);
+	VECTORS(SEND_MSG, 2, 0);
+	check("vectors, too large", VECTORS(RCV_MSG | RCV_TIMEOUT, 0, 2), 0x10004004);
+	check("vectors, only headers", in.size == 24 && aux_in[0] == 8, 1);
+	check("vectors, gone", VECTORS(RCV_MSG | RCV_TIMEOUT, 0, 2), 0x10004003);
+
+	check("vectors, too many", VECTORS(both, 3, 2), 0x10000002);
+	check("vectors, too many to receive", VECTORS(RCV_MSG, 0, 3), 0x10004013);
+	check("vectors, none", VECTORS(SEND_MSG, 0, 0), 0x10000008);
+	check("vectors, none to receive", VECTORS(RCV_MSG, 0, 0), 0x10004013);
+	check("vectors, bad address", mach_msg2((void *)8, SEND_MSG | VECTOR | TO_ANY, &header, 2,
+						0, 0, 0), 0x10000002);
+	v[1].send_size = 7;
+	check("vectors, little data", VECTORS(SEND_MSG, 2, 0), 0x10000018);
+	v[1].send_size = 1028;
+	check("vectors, much data", VECTORS(SEND_MSG, 2, 0), 0x10000019);
+	v[1].send_size = 40;
+	v[1].data = 8;
+	check("vectors, bad data", VECTORS(SEND_MSG, 2, 0), 0x10000002);
+	v[1].data = 0;
+	check("vectors, null data", VECTORS(SEND_MSG, 2, 0), 0x10000002);
+	v[1].data = P(aux);
+	/* The message is sent before the rest is looked at */
+	v[1].rcv_size = 0;
+	check("vectors, sent, not received", VECTORS(both, 2, 2), 0x10004013);
+	check("vectors, there it is", receive(port, RCV_TIMEOUT, sizeof(in), 0) ?: in.id, 78);
+	v[0].data = 0;
+	check("vectors, null message", VECTORS(SEND_MSG, 2, 0), 0x10000002);
+	RPC(task, 3205, port);
+
+	/* What a debugger waits for */
+	check("dyld notifiers", MACH(13, P(aux_in), P(&count)), 0);
+	check("dyld notifiers, none", count, 0);
+	check("dyld notifiers, no room", MACH(13, P(aux_in), P(&count)), 3);
+	check("dyld notifiers, no array", MACH(13, 0L, P(&count)), 4);
+	check("dyld notifiers, bad count", MACH(13, P(aux_in), 8L), 10);
+	check("exclaves", MACH(88, 0L, 1L), 46);
+
+	check("task_is_self", RPC(task, 3455) ?: RESULT(0), 1);
+	MACH(44, (long)task, (long)UNIX(20), P(&name));
+	check("task_is_self, name", RPC(name, 3455) ?: RESULT(0), 1);
+	RPC(task, 3205, name);
+	child = do_fork();
+	if (!child)
+		for (;;)
+			msleep(1000);
+	MACH(44, (long)task, (long)child, P(&name));
+	check("task_is_self, child", RPC(name, 3455) ?: RESULT(0), 0);
+	UNIX(37, (long)child, 9L, 1L);
+	wait_for(child);
+	RPC(task, 3205, name);
+
+	/* Kinds of ports */
+	check("construct with a strict guard", MACH(24, (long)task, P(&options), (long)guard,
+						    P(&port)), 0);
+	check("assert guard", RPC(task, 3242, port, 8, 2, L64(guard)), 0);
+	check("assert guard, wrong", RPC(task, 3242, port, 8, 2, L64(1)), 4);
+	check("assert guard, short", RPC(task, 3242, port, 8, 1, 0), 5);
+	check("assert something else", RPC(task, 3242, port, 1, 1, 0), 4);
+	check("not a service", RPC(task, 3241, port), 20);
+	check("not for a service", RPC(task, 3240, port, port), 20);
+	check("no such service", RPC(task, 3241, 0x7777), 15);
+	MACH(25, (long)task, (long)port, 0L, (long)guard);
+	options.flags = 0x1000;
+	check("construct a reply port", MACH(24, (long)task, P(&options), 0L, P(&port)), 0);
+	RPC(task, 3205, port);
+	options.flags = 0x1000 | 0x4000;
+	check("construct two kinds at once", MACH(24, (long)task, P(&options), 0L, P(&port)), 4);
+	options.flags = 0x400;
+	check("construct a service", MACH(24, (long)task, P(&options), 0L, P(&port)), 53);
+
+	/* The same memory with less protection, and the address of the data in it */
+	RPC(task, VM_ALLOCATE, ADDR(0), ADDR(2 * PAGE), 1);
+	p = (u32 *)RESULT_ADDR;
+	p[PAGE / 4 - 1] = 31;
+	p[PAGE / 4] = 32;
+#define REMAP_NEW(from, size, copy, prot, max) \
+	RPC_RIGHT(task, 4821, COPY_SEND, task, L64(0), L64(size), L64(0), 1, L64(from), copy, \
+		  prot, max, 1)
+	check("remap_new", REMAP_NEW(P(p) + PAGE - 4, 8, 0, 1, 1), 0);
+	q = (u32 *)RESULT_ADDR;
+	check("remap_new, protections", REMAP_PROT, 0x11);
+	check("remap_new, in the page", P(q) & (PAGE - 1), PAGE - 4);
+	check("remap_new, data", q[0] == 31 && q[1] == 32, 1);
+	p[PAGE / 4] = 33;
+	check("remap_new, shared", q[1], 33);
+	check("remap_new, more than the most", REMAP_NEW(P(p), PAGE, 0, 3, 1), 4);
+	check("remap_new, unknown protection", REMAP_NEW(P(p), PAGE, 0, 1, 9), 4);
+	check("remap_new, write and execute", REMAP_NEW(P(p), PAGE, 0, 1, 7), 2);
+	check("remap_new, copy", REMAP_NEW(P(p), PAGE, 1, 3, 3), 0);
+	q = (u32 *)RESULT_ADDR;
+	q[0] = 5;
+	check("remap_new, copied", p[0] == 0 && q[PAGE / 4 - 1] == 31, 1);
+}
+
 static void test_fast(void)
 {
 	test_fast_memory();
 	test_fast_ports();
 	test_guards();
 	test_vouchers();
+	test_msg2();
 }
 #endif
 
@@ -3716,7 +3986,11 @@ void start_c(void)
 {
 	linux_thread();
 	enable_darwin();
-#ifdef __aarch64__
+#if defined(__aarch64__) && defined(MSG2)
+	run("svc, mach_msg2", trap_svc);
+#elif defined(MSG2)
+	run("syscall, mach_msg2", trap_syscall);
+#elif defined(__aarch64__)
 	run("svc", trap_svc);
 #elif defined(__x86_64__)
 	run("syscall", trap_syscall);

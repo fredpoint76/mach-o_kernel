@@ -41,11 +41,13 @@ macho() {	# name, address, flags
 if [ "$ARCH" = arm64 ]; then
 	cflags="$cflags -mno-outline-atomics"
 	$cc $cflags -o "$tmp/root/syscall" "$src/mach_test.c" "$src/../trap.S"
+	$cc $cflags -DMSG2 -o "$tmp/root/msg2" "$src/mach_test.c" "$src/../trap.S"
 	macho exec64 0x100000000
 else
 	$cc -m32 $cflags -o "$tmp/root/int81" "$src/mach_test.c" "$src/../trap.S"
 	$cc -m32 $cflags -DSYSENTER -o "$tmp/root/sysenter" "$src/mach_test.c" "$src/../trap.S"
 	$cc -m64 -mno-red-zone $cflags -o "$tmp/root/syscall" "$src/mach_test.c" "$src/../trap.S"
+	$cc -m64 -mno-red-zone $cflags -DMSG2 -o "$tmp/root/msg2" "$src/mach_test.c" "$src/../trap.S"
 	macho exec32 0x10000 -m32
 	macho exec64 0x100000000 "-m64 -mno-red-zone -mcmodel=large"
 fi
