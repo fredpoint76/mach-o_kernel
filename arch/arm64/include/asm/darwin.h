@@ -65,18 +65,27 @@ int darwin_setup_frame(struct ksignal *ksig, struct pt_regs *regs);
 
 /* The low bits of TPIDRRO_EL0 are not part of the address that a thread gave */
 #define DARWIN_CPU_MASK			7
+/* Those of TPIDR_EL0. The group of the CPU comes above, and is always 0 here. */
+#define DARWIN_CPU_MASK14		0xfff
 
 /*
- * User space finds the data of the thread, and the CPU it runs on, in
- * TPIDRRO_EL0. The vectors that work around Meltdown and Spectre-BHB lose what
- * it had, so set it each time. A native task has 0 there and uses TPIDR_EL0,
- * which Darwin leaves alone.
+ * User space finds the data of the thread in TPIDRRO_EL0. The vectors that work
+ * around Meltdown and Spectre-BHB lose what it had, so set it each time. A native
+ * task has 0 there and uses TPIDR_EL0. In Darwin, that is the CPU it runs on, but
+ * macOS 11 still had it in TPIDRRO_EL0.
  */
 static __always_inline void darwin_exit_to_user_mode(void)
 {
-	if (unlikely(test_thread_flag(TIF_DARWIN_ABI)))
-		write_sysreg(current->thread.uw.tp2_value |
-			     (raw_smp_processor_id() & DARWIN_CPU_MASK), tpidrro_el0);
+	unsigned int cpu = raw_smp_processor_id();
+
+	if (likely(!test_thread_flag(TIF_DARWIN_ABI)))
+		return;
+	if (IS_ENABLED(CONFIG_DARWIN_MACOS14)) {
+		write_sysreg(current->thread.uw.tp2_value, tpidrro_el0);
+		write_sysreg(cpu & DARWIN_CPU_MASK14, tpidr_el0);
+	} else {
+		write_sysreg(current->thread.uw.tp2_value | (cpu & DARWIN_CPU_MASK), tpidrro_el0);
+	}
 }
 #else
 static inline void darwin_interrupt_syscall(struct pt_regs *regs) { }

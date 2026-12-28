@@ -42,12 +42,19 @@
 /*
  * What the process believes to run on. On x86, the binaries that are targeted
  * come from Mac OS X 10.4 to 10.6: announce the last update of 10.6. On ARM64,
- * there is nothing before macOS 11: announce its last update.
+ * there is nothing before macOS 11: announce its last update, or macOS 14.
  */
-#ifdef CONFIG_DARWIN_MACOS11
+#if defined(CONFIG_DARWIN_MACOS14)
+#define OS_RELEASE	"23.6.0"
+#define OS_VERSION	"14.6.1"
+#define OS_BUILD	"23G93"
+#elif defined(CONFIG_DARWIN_MACOS11)
 #define OS_RELEASE	"20.6.0"
 #define OS_VERSION	"11.7.10"
 #define OS_BUILD	"20G1427"
+#endif
+
+#ifdef CONFIG_DARWIN_MACOS11
 #define CPU_TYPE	0x0100000c	/* CPU_TYPE_ARM64 */
 #define CPU_SUBTYPE	0		/* CPU_SUBTYPE_ARM64_ALL */
 #define MACHINE64	"arm64"

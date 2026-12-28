@@ -24,6 +24,29 @@ config DARWIN_SYSCALLS
 config DARWIN_MACOS11
 	def_bool DARWIN_SYSCALLS && ARM64
 
+choice
+	prompt "Version of macOS that programs see"
+	depends on DARWIN_MACOS11
+	default DARWIN_MACOS14
+	help
+	  The libraries of macOS come with the programs, and are made for one
+	  version of its kernel. Choose the one that they come from.
+
+config DARWIN_MACOS14
+	bool "macOS 14.6.1"
+	help
+	  The programs are told that they run on Darwin 23.6.0. They read the
+	  number of the processor in TPIDR_EL0.
+
+config DARWIN_MACOS11_7
+	bool "macOS 11.7.10"
+	help
+	  The programs are told that they run on Darwin 20.6.0. They read the
+	  number of the processor in the low bits of TPIDRRO_EL0, which later
+	  versions of the libraries do not expect there.
+
+endchoice
+
 config DARWIN_MACH
 	tristate "Mach traps for Darwin processes"
 	depends on DARWIN_SYSCALLS && 64BIT
