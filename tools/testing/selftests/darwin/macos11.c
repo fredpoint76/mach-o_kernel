@@ -277,6 +277,17 @@ static void test_guards(void)
 	OK("close", 0, 6, fd);
 }
 
+static int macos14;
+
+/* Without the number of the processor, which macOS 11 has there too */
+static u64 thread_data(void)
+{
+	u64 data;
+
+	asm volatile("mrs %0, tpidrro_el0" : "=r" (data));
+	return macos14 ? data : data & ~7ULL;
+}
+
 static void test_macos11_calls(void)
 {
 	struct { long sec, nsec; } ts = { 0, 20000000 };
@@ -289,7 +300,17 @@ static void test_macos11_calls(void)
 
 	size = sizeof(buf);
 	OK("sysctlbyname", 0, 274, P("kern.osproductversion"), 21L, P(buf), P(&size), 0L, 0L);
-	check("version", same(buf, "11.7.10"), 1);
+	macos14 = same(buf, "14.6.1");
+	check("version", macos14 || same(buf, "11.7.10"), 1);
+	size = sizeof(buf);
+	OK("sysctlbyname", 0, 274, P("kern.osversion"), 14L, P(buf), P(&size), 0L, 0L);
+	check("build", same(buf, macos14 ? "23G93" : "20G1427"), 1);
+	size = sizeof(buf);
+	OK("sysctlbyname", 0, 274, P("kern.osrelease"), 14L, P(buf), P(&size), 0L, 0L);
+	check("release", same(buf, macos14 ? "23.6.0" : "20.6.0"), 1);
+	asm volatile("mrs %0, tpidr_el0" : "=r" (before));
+	if (macos14)
+		check("cpu number", before < processors(), 1);
 	size = 4;
 	OK("sysctlbyname", 0, 274, P("hw.optional.arm64"), 17L, P(&value), P(&size), 0L, 0L);
 	check("arm64", value, 1);
@@ -393,10 +414,8 @@ static long thread_sync_wait(long port);
 static void macos11_thread(long self, long port, long arg, long stack, long flags, long sp)
 {
 	int nr = arg & 3;
-	u64 data;
 
-	asm volatile("mrs %0, tpidrro_el0" : "=r" (data));
-	m11.data = data & ~7ULL;
+	m11.data = thread_data();
 	m11.port_slot = *(u64 *)(self + TSD_OFFSET + PORT_OFFSET);
 	m11.flags = flags;
 	m11.sp = sp;
@@ -569,7 +588,6 @@ static void events_workq(long self, long flags, long count);
 static void macos11_workq(long self, long port, long stack, long flags, long count, long sp)
 {
 	int mode = pool_mode;
-	u64 data;
 
 	if (count == -1) {
 		pool.flags = flags;
@@ -579,8 +597,7 @@ static void macos11_workq(long self, long port, long stack, long flags, long cou
 	if (flags & 0x80000)
 		events_workq(self, flags, count);
 	if (mode == 1) {
-		asm volatile("mrs %0, tpidrro_el0" : "=r" (data));
-		pool.data = data & ~7ULL;
+		pool.data = thread_data();
 		pool.self = self;
 		pool.port = port;
 		pool.stack = stack;
@@ -1227,7 +1244,7 @@ static void test_region_errors(void)
 	OK("no files", 0, 536, 0L, 0L, 4L, 0L);
 	OK("no mappings", 0, 536, 1L, 0L, 0L, 0L);
 	FAIL("bad address", 14, 536, 1L, 8L, 4L, 8L);
-	check("two files", map_cache_as(cache_maps, 0, 2), 5);
+	check("too many files", map_cache_as(cache_maps, 0, 33), 5);
 
 	__builtin_memcpy(maps, cache_maps, sizeof(maps));
 	maps[3].address = 0x100000000;
@@ -1377,6 +1394,170 @@ static void test_region(const char *path)
 	OK("unlink", 0, 10, P(cache_path));
 }
 
+/*
+ * The two files of macOS 14, and a page of the memory of the process. The first file
+ * does not end with a page.
+ */
+#define REGION2		(REGION + 0x20000)
+#define DYNAMIC		(REGION + 0x40000)
+#define PLAIN5(at, tag, next)	((u64)(at) | (u64)(tag) << 34 | (u64)(next) << 52)
+#define SIGNED5(at, next)	(PLAIN5(at, 0, next) | 0x5a5aUL << 34 | 5UL << 49 | 1UL << 63)
+
+static struct cache_part {
+	char text[0x4000];
+	u64 data[0x1000];		/* 2 pages, or 1 and nothing */
+	struct cache_info info;
+	char rest[0x100];
+} part __attribute__((aligned(16)));
+
+#define PART_AT(field)	__builtin_offsetof(struct cache_part, field)
+
+static const struct cache_map part_maps[7] = {
+	{ REGION, 0x4000, 0, 0, 0, 5, 5 },
+	{ REGION + 0x4000, 0x8000, 0x4000, sizeof(struct cache_info), REGION + PART_AT(info),
+	  0x263, 0x61 },
+	{ REGION + 0xc000, 0x4000, 0xc000, 0, 0, 1, 1 },
+	{ REGION2, 0x4000, 0, 0, 0, 5, 5 },
+	{ REGION2 + 0x4000, 0x4000, 0x4000, sizeof(struct cache_info), REGION2 + PART_AT(info),
+	  0x23, 0x23 },
+	{ REGION2 + 0xc000, 0x4000, 0xc000, 0, 0, 1, 1 },
+	{ DYNAMIC, 0x4000, 0, 0, 0, 1, 1 },
+};
+
+static void make_part(const char *path, u64 mark)
+{
+	long fd = SYS(5, P(path), 0x602L, 0600L);
+
+	*(u64 *)part.text = mark;
+	part.data[1] = PLAIN5(mark, 0x80, 2047 - 1);
+	part.data[2047] = PLAIN5(0x3fffffff0, 0, 0);
+	part.data[2048] = SIGNED5(0xfb320000, 1);
+	part.data[2049] = PLAIN5(mark, 0, 0);
+	part.info = (struct cache_info){ 5, 0x4000, 2, 0, REGION, { 8, 0, NO_POINTER } };
+	OK("write", sizeof(part), 4, fd, P(&part), (long)sizeof(part));
+	OK("close", 0, 6, fd);
+}
+
+static long map_parts(const char *path, const char *path2, const struct cache_map *maps,
+		      long nr)
+{
+	struct { int fd; u32 nr, slide; } files[4] = {
+		{ SYS(5, P(path), 0L, 0L), 3, 0x20000000 },
+		{ -1, 0, 0 },
+		{ SYS(5, P(path2), 0L, 0L), 3, 0 },
+		{ -1, nr - 6, 0 },
+	};
+	long ret = SYS(536, 4L, P(files), nr, P(maps));
+
+	if (!trap_cf)
+		ret = 0;
+	SYS(6, CARG(files[0].fd));
+	SYS(6, CARG(files[2].fd));
+	return ret;
+}
+
+static void check_part(u64 start, u64 at, u64 mark, int pages)
+{
+	const struct cache_part *p = (const void *)at;
+
+	check("code", *(u64 *)p->text, mark);
+	check("pointer with a tag", p->data[1], (0x80UL << 56) + start + mark);
+	check("last pointer", p->data[2047], start + 0x3fffffff0);
+	check("not a pointer", p->data[2], 0);
+	if (pages == 1)
+		return;
+	check("signed pointer", p->data[2048], start + 0xfb320000);
+	check("next one", p->data[2049], start + mark);
+}
+
+static void test_region14_errors(const char *path, const char *path2, u64 *page)
+{
+	struct cache_map maps[8];
+	u64 start;
+
+	__builtin_memcpy(maps, part_maps, sizeof(part_maps));
+	maps[6].offset = 8;
+	check("no memory there", map_parts(path, path2, maps, 7), 14);
+	maps[6].offset = P(page);
+	maps[6].size = 0x100;
+	check("part of a page", map_parts(path, path2, maps, 7), 22);
+	maps[6].size = 0x4000;
+	maps[7] = maps[6];
+	maps[7].address += 0x4000;
+	check("two of them", map_parts(path, path2, maps, 8), 22);
+	maps[4].size = 0x10000;
+	check("after the end", map_parts(path, path2, maps, 7), 22);
+	maps[4].size = 0x4000;
+	/* Each file has its own information */
+	maps[4].info = part_maps[1].info;
+	check("information of the other", map_parts(path, path2, maps, 7), 14);
+	FAIL("nothing is mapped", 12, 294, P(&start));
+}
+
+static void test_region14(const char *path, const char *path2)
+{
+	static u64 page[0x800] __attribute__((aligned(16)));
+	struct cache_map maps[7];
+	volatile u64 *shared;
+	int pid, other;
+	u64 start = 0;
+
+	make_part(path, 0x1111);
+	make_part(path2, 0x2222);
+	page[0] = 0x6174;
+	page[0x7ff] = 9;
+	__builtin_memcpy(maps, part_maps, sizeof(maps));
+	maps[6].offset = P(page);
+	shared = (u64 *)SYS(197, 0L, 0x4000L, 3L, 0x1001L, -1L, 0L);
+
+	other = do_fork();
+	if (!other) {
+		shared[0] = map_parts(path, path2, maps, 7) ? 1 : region_start();
+		while (!shared[1])
+			msleep(1);
+		do_exit(0);
+	}
+	while (!shared[0])
+		msleep(1);
+	pid = do_fork();
+	if (!pid) {
+		int before = failures;
+
+		test_region14_errors(path, path2, page);
+		page[1] = 8;
+		check("two files and a page", map_parts(path, path2, maps, 7), 0);
+		start = region_start();
+		check("same slide", start, shared[0]);
+		check("slide", start >= REGION && start < REGION + 0x20000000, 1);
+		check_part(start, start, 0x1111, 2);
+		check_part(start, start + 0x20000, 0x2222, 1);
+		check("page", *(u64 *)(start + 0x40000), 0x6174);
+		check("own page", *(u64 *)(start + 0x40008), 8);
+		check("its end", *(u64 *)(start + 0x43ff8), 9);
+		*(u64 *)(start + 0x24000) = 7;
+		check("own data", *(u64 *)(start + 0x24000), 7);
+		check("only once", map_parts(path, path2, maps, 7), 12);
+		/* As dyld does when it changes the constant data */
+		OK("mprotect", 0, 74, start + 0x4000, 0x4000L, 3L);
+		*(u64 *)(start + 0x4000) = 7;
+
+		OK("no more linking by the kernel", 0, 294, -1L);
+		check("still there", region_start(), start);
+		OK("remove it", 0, 294, 0L);
+		check("no region", region_start(), 0);
+		FAIL("not mapped", 12, 65, start, 0x4000L, 1L);
+		check("again", map_parts(path, path2, maps, 7), 0);
+		check("same slide", region_start(), start);
+		do_exit(failures != before);
+	}
+	check("region of macOS 14", wait_child(pid), 0);
+	shared[1] = 1;
+	check("other process", wait_child(other), 0);
+	OK("munmap", 0, 73, P(shared), 0x4000L);
+	OK("unlink", 0, 10, P(path));
+	OK("unlink", 0, 10, P(path2));
+}
+
 static void test_macos11(void)
 {
 	int pid;
@@ -1390,6 +1571,8 @@ static void test_macos11(void)
 	section("shared region");
 	test_region("/tmp/cache");
 	test_region("/ram/cache");
+	test_region14("/tmp/cache", "/tmp/cache.01");
+	test_region14("/ram/cache", "/ram/cache.01");
 	section("threads of macOS 11");
 	test_ulock_shared();
 	/* This process has registered in the other way */

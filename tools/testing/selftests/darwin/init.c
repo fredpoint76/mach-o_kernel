@@ -46,16 +46,18 @@ static void run(char *path)
 static void seccomp_test(void)
 {
 	int status;
+	pid_t pid;
 
 	fflush(stdout);
-	if (!fork()) {
+	pid = fork();
+	if (!pid) {
 		int fd = open("/proc/darwin_test", O_WRONLY);
 
 		prctl(PR_SET_SECCOMP, SECCOMP_MODE_STRICT);
 		/* Strict mode allows write() */
 		syscall(SYS_exit, write(fd, "1", 1) < 0 && errno == EPERM ? 0 : 1);
 	}
-	wait(&status);
+	waitpid(pid, &status, 0);
 	printf("%s seccomp\n", status ? "not ok" : "ok");
 }
 

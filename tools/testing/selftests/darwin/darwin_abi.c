@@ -1075,6 +1075,10 @@ static void test_commpage(void)
 	check("active processors", *(u8 *)COMMPAGE(0x34), processors());
 	check("page shift", *(u8 *)COMMPAGE(0x25), 14);
 	check("page shift of the kernel", *(u8 *)COMMPAGE(0x37), 14);
+	/* The page that macOS 14 reads these in */
+	check("page shift there", *(u8 *)(COMMPAGE(0x25) - 0x8000), 14);
+	check("that of the kernel", *(u8 *)(COMMPAGE(0x37) - 0x8000), 14);
+	check("not for development", *(u32 *)(COMMPAGE(0x84) - 0x8000), 0);
 	check("memory", *(u64 *)COMMPAGE(0x38) >> 20 > 200, 1);
 	check("line", *(u16 *)COMMPAGE(0x26) >= 32, 1);
 	/* The time has to be asked for */
