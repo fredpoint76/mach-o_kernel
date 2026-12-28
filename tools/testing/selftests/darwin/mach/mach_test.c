@@ -284,7 +284,7 @@ static void msleep(int ms)
 {
 	if (!never)
 		never = new_semaphore(0);
-	check("sleep", MACH(38, (long)never, 0L, ms * 1000000L), 49);
+	check("sleep", MACH(38, (long)never, ms / 1000L, ms % 1000 * 1000000L), 49);
 }
 
 /* A message without rights but the one it is sent to */
@@ -1663,9 +1663,10 @@ static void test_timers(void)
 	check("wait_until", MACH(90, TIME_ARG(when)), 0);
 	check("waited", now() >= when, 1);
 	check("wait_until, past", MACH(90, TIME_ARG(start)), 0);
-	when = now() + 10000000;
+	when = now() + 20000000;
 	check("thread_switch, wait", MACH(61, 0L, 2L, 20L), 0);
 	check("thread_switch waited", now() >= when, 1);
+	check("thread_switch, no wait", MACH(61, 0L, 2L, 0L), 0);
 	check("thread_switch", MACH(61, 0L, 0L, 0L), 0);
 	check("thread_switch, depress", MACH(61, 0L, 1L, 1L), 0);
 	check("thread_switch, bad option", MACH(61, 0L, 3L, 0L), 4);
