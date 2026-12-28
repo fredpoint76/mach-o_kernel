@@ -3201,6 +3201,15 @@ static void test_proc_info(void)
 	FAIL("no such process", 3, 336, 2L, 99999L, 11L, Q(0), P(path), 1024L);
 	FAIL("something else", 22, 336, 2L, pid, 99L, Q(0), P(path), 1024L);
 
+	/* The name of this thread, which has the one of the process here */
+	OK("thread name", 0, 336, 5L, pid, 2L, Q(0), P("a name that is long"), 19L);
+	SYS(336, 2L, pid, 13L, Q(0), P(path), 64L);
+	check("name", same(path + 16, "a name that is "), 1);
+	OK("thread name again", 0, 336, 5L, pid, 2L, Q(0), P("renamed"), 7L);
+	FAIL("thread name, too long", 63, 336, 5L, pid, 2L, Q(0), P(path), 64L);
+	FAIL("thread name, bad address", 14, 336, 5L, pid, 2L, Q(0), 1L, 7L);
+	FAIL("thread name, other process", 22, 336, 5L, 1L, 2L, Q(0), P(path), 7L);
+
 	test_bsdinfo(pid);
 }
 
@@ -3296,15 +3305,17 @@ static void test_spawn(void)
 	}
 	check("replaced", exit_status(pid), (1 | 8 | 16 | 32 | 64) << 8);
 
-	attr.flags = 0x80;
+	attr.flags = MACOS11 ? 0x480 : 0x80;
 	OK("suspended", 0, 244, P(&child), P(argv[0]), P(&desc), P(argv), P(argv + 2));
 	{
 		int status = 0;
 
 		OK("wait for the stop", child, 7, CARG(child), P(&status), 2L, 0L);
 		check("stopped", status, 17 << 8 | 0x7f);
+		check("its own session", SYS(310, CARG(child)) == child, MACOS11);
 		SYS(37, CARG(child), 19L);
-		check("its status", exit_status(child), (1 | 8 | 16 | 32 | 64) << 8);
+		check("its status", exit_status(child),
+		      (1 | (MACOS11 ? 2 : 0) | 8 | 16 | 32 | 64) << 8);
 	}
 
 	set_handler(2, 0, 0, 0);
@@ -3519,6 +3530,172 @@ static long get_attrs(const char *path, struct attrlist list, long options)
 static char *attr_string(int i)
 {
 	return (char *)(attrs + i) + (int)attrs[i];
+}
+
+/* Some of what lstat64() says */
+static void stat_of(const char *path, long *access, long *modified, u32 *mode, u32 *uid)
+{
+	static union { u8 b[160]; long l[20]; u16 h[80]; u32 w[40]; } st;
+
+	SYS(340, P(path), P(&st));
+	*mode = st.h[2];
+	*uid = st.w[4];
+	/* After the device, mode, links, inode, owner, group and device */
+	*access = *(long *)(st.b + (sizeof(long) == 4 ? 28 : 32));
+	*modified = *(long *)(st.b + (sizeof(long) == 4 ? 36 : 48));
+}
+
+static void test_set_attributes(void)
+{
+	const int t = 2 * sizeof(long);
+	struct attrlist list = { .count = 5 };
+	struct { long sec, nsec; } times[4] = { { 1000, 5 }, { 2000, 6 }, { 3000, 7 }, { 4000, 8 } };
+	struct { u32 uid, gid, mode, flags; } ids = { 7, 8, 04640, 0 };
+	const char *path = "/tmp/setattr";
+	long fd, access, modified;
+	u32 mode, uid;
+	int pid;
+
+	fd = SYS(5, P(path), 0x202L, 0600L);
+	SYS(57, P("setattr"), P("/tmp/setlink"));
+
+	/* Creation, modification, change, access */
+	list.common = 0x1e00;
+	OK("setattrlist, times", 0, 221, P(path), P(&list), P(times), CARG(4 * t), 0L);
+	stat_of(path, &access, &modified, &mode, &uid);
+	check("access", access, 4000);
+	check("modified", modified, 2000);
+	list.common = 0x400;
+	OK("setattrlist, one time", 0, 221, P(path), P(&list), P(times), CARG(t), 0L);
+	stat_of(path, &access, &modified, &mode, &uid);
+	check("access stays", access, 4000);
+	check("modified", modified, 1000);
+	OK("setattrlist, link", 0, 221, P("/tmp/setlink"), P(&list), P(times + 2), CARG(t), 1L);
+	stat_of("/tmp/setlink", &access, &modified, &mode, &uid);
+	check("modified link", modified, 3000);
+	stat_of(path, &access, &modified, &mode, &uid);
+	check("not its file", modified, 1000);
+	times[0].nsec = 1000000000;
+	FAIL("setattrlist, bad time", 22, 221, P(path), P(&list), P(times), CARG(t), 0L);
+	FAIL("setattrlist, short", 22, 221, P(path), P(&list), P(times + 1), CARG(t - 1), 0L);
+	FAIL("setattrlist, no file", 2, 221, P("/nope"), P(&list), P(times + 1), CARG(t), 0L);
+	FAIL("setattrlist, bad address", 14, 221, P(path), P(&list), 1L, CARG(t), 0L);
+
+	/* Owner, group, mode and flags */
+	list.common = 0x78000;
+	OK("fsetattrlist", 0, 229, fd, P(&list), P(&ids), 16L, 0L);
+	stat_of(path, &access, &modified, &mode, &uid);
+	check("mode", mode, 0104640);
+	check("owner", uid, 7);
+	list.common = 0x20000;
+	ids.uid = 0604;
+	OK("setattrlist, mode", 0, 221, P(path), P(&list), P(&ids), 4L, 1L);
+	stat_of(path, &access, &modified, &mode, &uid);
+	check("mode", mode, 0100604);
+
+	list.common = 0x40000;
+	ids.uid = 2;
+	FAIL("setattrlist, flags", 45, 221, P(path), P(&list), P(&ids), 4L, 0L);
+	list.common = 0x800000;
+	FAIL("setattrlist, not here", 45, 221, P(path), P(&list), P(&ids), 16L, 0L);
+	list.common = 1;
+	FAIL("setattrlist, not to change", 22, 221, P(path), P(&list), P(&ids), 16L, 0L);
+	list.common = 0;
+	OK("setattrlist, nothing", 0, 221, P(path), P(&list), 0L, 0L, 0L);
+#ifdef __aarch64__
+	list.common = 0x400;
+	OK("setattrlistat", 0, 524, -2L, P(path), P(&list), P(times + 3), CARG(t), 0L);
+	stat_of(path, &access, &modified, &mode, &uid);
+	check("modified", modified, 4000);
+#endif
+
+	OK("chflags, none", 0, 34, P(path), 0L);
+	FAIL("chflags", 45, 34, P(path), 2L);
+	OK("fchflags, none", 0, 35, fd, 0L);
+	FAIL("fchflags, not open", 9, 35, 99L, 0L);
+	pid = do_fork();
+	if (!pid) {
+		int bad;
+
+		SYS(23, 1000L);
+		SYS(34, P(path), 0L);
+		bad = trap_cf ? 0 : 1;
+		list.common = 0x400;
+		SYS(221, P(path), P(&list), P(times + 3), CARG(t), 0L);
+		bad |= trap_cf ? 0 : 2;
+		do_exit(bad);
+	}
+	check("another user", wait_child(pid), 0);
+	SYS(6, fd);
+	SYS(10, P(path));
+	SYS(10, P("/tmp/setlink"));
+
+	OK("mknod, fifo", 0, 14, P("/tmp/fifo"), 0010600L, 0L);
+	stat_of("/tmp/fifo", &access, &modified, &mode, &uid);
+	check("mode", mode, 0010600);
+	SYS(10, P("/tmp/fifo"));
+	FAIL("mknod, device", 1, 14, P("/tmp/dev"), 0020600L, 0L);
+}
+
+static void test_pathconf(void)
+{
+	int ends[2];
+	long fd;
+
+	OK("pathconf, name", 255, 191, P("/tmp"), 4L);
+	OK("pathconf, path", 1024, 191, P("/tmp"), 5L);
+	OK("pathconf, case", 1, 191, P("/tmp"), 11L);
+	OK("pathconf, size", 64, 191, P("/tmp"), 18L);
+	FAIL("pathconf, terminal", 22, 191, P("/tmp"), 2L);
+	FAIL("pathconf, unknown", 22, 191, P("/tmp"), 99L);
+	FAIL("pathconf, no file", 2, 191, P("/nope"), 4L);
+	fd = SYS(5, P("/dev/ptmx"), 2L, 0L);
+	OK("fpathconf, terminal", 255, 192, fd, 9L);
+	SYS(6, fd);
+	ends[0] = SYS(42);
+	ends[1] = trap_rval2;
+	OK("fpathconf, pipe", 512, 192, CARG(ends[0]), 6L);
+	FAIL("fpathconf, not for a pipe", 22, 192, CARG(ends[0]), 4L);
+	SYS(6, CARG(ends[0]));
+	SYS(6, CARG(ends[1]));
+	FAIL("fpathconf, not open", 9, 192, 99L, 4L);
+}
+
+static void test_sigwait(void)
+{
+	u32 set = 1U << 29 | 1U << 30, mask, old;
+	int sig = 0, parent = SYS(20), pid;
+
+	mask = 1U << 29;
+	SYS(48, 1L, P(&mask), P(&old));
+	SYS(37, CARG(parent), 30L);
+	OK("sigwait, blocked and pending", 0, 330, P(&set), P(&sig));
+	check("signal", sig, 30);
+	SYS(48, 3L, P(&old), 0L);
+
+	/* Not blocked: it would end the process. The other one comes after. */
+	set_handler(16, handler, 0, 0);
+	pid = do_fork();
+	if (!pid) {
+		int before = sig_count, ok;
+
+		SYS(330, P(&set), P(&sig));
+		ok = !trap_cf && sig == 31;
+		do_exit((ok ? 1 : 0) | (sig_count == before + 1 ? 2 : 0));
+	}
+	msleep(50);
+	SYS(37, CARG(pid), 16L);
+	SYS(37, CARG(pid), 17L);
+	msleep(20);
+	SYS(37, CARG(pid), 19L);
+	msleep(20);
+	SYS(37, CARG(pid), 31L);
+	check("sigwait, not blocked", wait_child(pid), 3 << 8);
+	set_handler(16, 0, 0, 0);
+	set = 0;
+	FAIL("sigwait, nothing", 22, 422, P(&set), P(&sig));
+	FAIL("sigwait, no set", 22, 330, 0L, P(&sig));
+	FAIL("sigwait, bad address", 14, 330, 1L, P(&sig));
 }
 
 static void test_attributes(void)
@@ -4284,6 +4461,12 @@ static void run(const char *name, long (*fn)(long nr, ...))
 	test_mounts();
 	section("attributes");
 	test_attributes();
+	section("setting attributes");
+	test_set_attributes();
+	section("pathconf");
+	test_pathconf();
+	section("sigwait");
+	test_sigwait();
 	test_xattrs();
 	section("pseudo-terminals");
 	test_pty();
