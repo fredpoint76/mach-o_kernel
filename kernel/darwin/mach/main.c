@@ -285,8 +285,12 @@ static int thread_switch(u32 option, u32 ms)
 {
 	switch (option) {
 	case SWITCH_OPTION_WAIT:
-		schedule_timeout_interruptible(msecs_to_jiffies(ms));
-		return KERN_SUCCESS;
+		if (ms) {
+			/* Only a signal ends it early, and the caller is not told */
+			mach_wait_until(ktime_get_ns() + (u64)ms * NSEC_PER_MSEC);
+			return KERN_SUCCESS;
+		}
+		fallthrough;
 	case SWITCH_OPTION_NONE:
 	case SWITCH_OPTION_DEPRESS:
 		yield();
