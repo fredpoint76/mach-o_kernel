@@ -237,6 +237,7 @@ static inline s64 darwin_netif_sysctl(struct darwin_call *call)
 
 /* syscalls.c */
 s64 darwin_open_at(struct darwin_call *call, int dfd, u64 path, int dflags, umode_t mode);
+int darwin_get_fstat(int fd, struct kstat *stat);
 s64 darwin_put_stat(struct darwin_call *call, const struct kstat *stat, u64 uaddr, bool ino64);
 s64 darwin_gettimeofday(struct darwin_call *call);
 s64 darwin_close(struct darwin_call *call);

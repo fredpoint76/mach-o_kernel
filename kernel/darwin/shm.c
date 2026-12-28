@@ -94,8 +94,10 @@ s64 darwin_shm_unlink(struct darwin_call *call)
 		end_removing(dentry);
 	}
 	mnt_drop_write(shm_mount);
-	/* As XNU does, whatever its manual says */
-	return ret == -ENOENT ? -EINVAL : ret;
+	/* As XNU did for long, whatever its manual says */
+	if (!DARWIN_MACOS11 && ret == -ENOENT)
+		return -EINVAL;
+	return ret;
 }
 
 static int __init shm_init(void)

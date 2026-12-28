@@ -193,7 +193,7 @@ static s64 fstatat(struct darwin_call *call, bool ino64)
 	if (flags < 0)
 		return flags;
 	if (call->args[3] & DARWIN_AT_FDONLY)
-		ret = vfs_fstat(call->args[0], &stat);
+		ret = darwin_get_fstat(call->args[0], &stat);
 	else
 		ret = vfs_fstatat(at_fd(call->args[0]), u64_to_user_ptr(call->args[1]), &stat,
 				  flags);

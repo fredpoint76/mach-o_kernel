@@ -33,6 +33,7 @@
 #include <linux/time64.h>
 #include <linux/timekeeping.h>
 #include <linux/uaccess.h>
+#include <uapi/linux/magic.h>
 #include <uapi/linux/wait.h>
 
 #include <asm/darwin.h>
@@ -298,6 +299,27 @@ static s64 darwin_waitid(struct darwin_call *call)
 	return copy_to_user(user_ptr(call->args[2]), &out, size) ? -EFAULT : 0;
 }
 
+/*
+ * XNU counts no link for a pipe or a socket, as these have no name. A pipe with a
+ * name, which is a FIFO, does have one: programs tell them apart by this.
+ */
+int darwin_get_fstat(int fd, struct kstat *stat)
+{
+	CLASS(fd_raw, f)(fd);
+	unsigned long magic;
+	int ret;
+
+	if (fd_empty(f))
+		return -EBADF;
+	ret = vfs_getattr(&fd_file(f)->f_path, stat, STATX_BASIC_STATS, AT_STATX_SYNC_AS_STAT);
+	if (ret)
+		return ret;
+	magic = file_inode(fd_file(f))->i_sb->s_magic;
+	if (magic == PIPEFS_MAGIC || magic == SOCKFS_MAGIC)
+		stat->nlink = 0;
+	return 0;
+}
+
 s64 darwin_put_stat(struct darwin_call *call, const struct kstat *stat, u64 uaddr, bool ino64)
 {
 	union darwin_stat_buf buf;
@@ -317,7 +339,7 @@ static s64 stat_path(struct darwin_call *call, int flags, bool ino64)
 static s64 stat_fd(struct darwin_call *call, bool ino64)
 {
 	struct kstat stat;
-	int error = vfs_fstat(call->args[0], &stat);
+	int error = darwin_get_fstat(call->args[0], &stat);
 
 	return error ?: darwin_put_stat(call, &stat, call->args[1], ino64);
 }
@@ -629,6 +651,47 @@ s64 darwin_gettimeofday(struct darwin_call *call)
 		return 0;
 	call->rval2 = ts.tv_nsec / NSEC_PER_USEC;
 	return ts.tv_sec;
+}
+
+/*
+ * settimeofday(tv, tz)
+ *
+ * The time zone is only checked: setting that of Linux can move the clock.
+ */
+static s64 darwin_settimeofday(struct darwin_call *call)
+{
+	struct darwin_timeval32 tv32;
+	struct darwin_timeval64 tv64;
+	struct timespec64 ts;
+	struct timezone tz;
+	time64_t sec = 0;
+	s32 usec = 0;
+
+	if (!capable(CAP_SYS_TIME))
+		return -EPERM;
+	if (call->args[0] && call->abi32) {
+		if (copy_from_user(&tv32, user_ptr(call->args[0]), sizeof(tv32)))
+			return -EFAULT;
+		sec = tv32.tv_sec;
+		usec = tv32.tv_usec;
+	} else if (call->args[0]) {
+		if (copy_from_user(&tv64, user_ptr(call->args[0]), sizeof(tv64)))
+			return -EFAULT;
+		sec = tv64.tv_sec;
+		usec = tv64.tv_usec;
+	}
+	if (call->args[1] && copy_from_user(&tz, user_ptr(call->args[1]), sizeof(tz)))
+		return -EFAULT;
+	if (!call->args[0])
+		return 0;
+
+	/* XNU has no EINVAL here. Lion borrows a second for the microseconds. */
+	if (sec < 0 || sec >= TIME_SETTOD_SEC_MAX || (DARWIN_MACOS11 && usec < 0))
+		return -EPERM;
+	set_normalized_timespec64(&ts, sec, (s64)usec * NSEC_PER_USEC);
+	if (ts.tv_sec < 0)
+		return -EPERM;
+	return do_sys_settimeofday64(&ts, NULL);
 }
 
 static s64 darwin_sigprocmask(struct darwin_call *call)
@@ -1399,6 +1462,7 @@ static const struct darwin_sysent darwin_sysent[] = {
 	[117]	= HANDLER("ip", darwin_getrusage),
 	[120]	= HANDLER("ipi", darwin_readv),
 	[121]	= LINUX("ipi", writev),
+	[122]	= HANDLER("pp", darwin_settimeofday),
 	[123]	= LINUX2("iii", fchown32, fchown),
 	[124]	= LINUX("ii", fchmod),
 	[126]	= LINUX2("ii", setreuid32, setreuid),
