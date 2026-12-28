@@ -134,10 +134,11 @@ static const struct {
 	{ 0x040, MSG_WAITALL },
 	{ 0x080, MSG_DONTWAIT },
 	{ 0x200, MSG_WAITALL },		/* MSG_WAITSTREAM */
+	{ 0x80000, MSG_NOSIGNAL },	/* since macOS 13 */
 };
 
 /* MSG_TRUNC and MSG_CTRUNC are only for results. On Linux the first asks for more. */
-#define DARWIN_MSG_INPUT	0x2cf
+#define DARWIN_MSG_INPUT	(DARWIN_MACOS11 ? 0x802cf : 0x2cf)
 
 static int msg_flags_to_linux(u32 flags, struct file *file)
 {
@@ -159,7 +160,7 @@ static u32 msg_flags_to_darwin(u32 flags)
 	u32 ret = 0;
 
 	for (int i = 0; i < ARRAY_SIZE(msg_flags); i++)
-		if ((flags & msg_flags[i].native) && msg_flags[i].darwin != 0x200)
+		if ((flags & msg_flags[i].native) && msg_flags[i].darwin < 0x200)
 			ret |= msg_flags[i].darwin;
 	return ret;
 }
