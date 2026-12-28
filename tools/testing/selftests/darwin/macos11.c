@@ -277,8 +277,6 @@ static void test_guards(void)
 	OK("close", 0, 6, fd);
 }
 
-static int macos14;
-
 /* Without the number of the processor, which macOS 11 has there too */
 static u64 thread_data(void)
 {
@@ -286,6 +284,103 @@ static u64 thread_data(void)
 
 	asm volatile("mrs %0, tpidrro_el0" : "=r" (data));
 	return macos14 ? data : data & ~7ULL;
+}
+
+/*
+ * What dyld is allowed to do. This comes first: with other rights, even for a time,
+ * a process is not like a new one any more.
+ */
+static void test_new_program(void)
+{
+	struct { u64 in, out; } amfi;
+	static char version[16];
+	long size = sizeof(version);
+	u64 flags = 0;
+	int pid;
+
+	SYS(274, P("kern.osproductversion"), 21L, P(version), P(&size), 0L, 0L);
+	macos14 = same(version, "14.6.1");
+
+	amfi.in = 0;
+	amfi.out = P(&flags);
+	OK("amfi", 0, 381, P("AMFI"), 0x5aL, P(&amfi));
+	check("variables of dyld", flags, 0xdf);
+	amfi.in = 2;
+	OK("amfi, restricted", 0, 381, P("AMFI"), 0x5aL, P(&amfi));
+	check("no variables", flags, 0x40);
+	FAIL("amfi, another call", 78, 381, P("AMFI"), 1L, P(&amfi));
+	FAIL("amfi, bad address", 14, 381, P("AMFI"), 0x5aL, 1L);
+	amfi.out = 1;
+	FAIL("amfi, bad answer", 14, 381, P("AMFI"), 0x5aL, P(&amfi));
+	pid = do_fork();
+	if (!pid) {
+		amfi.in = 0;
+		amfi.out = P(&flags);
+		SYS(183, 1000L);
+		SYS(381, P("AMFI"), 0x5aL, P(&amfi));
+		do_exit(flags == 0x40 ? 1 : 2);
+	}
+	check("no variables with other rights", wait_child(pid), 1 << 8);
+}
+
+/* What dyld and the libraries of macOS 14 ask when a program starts */
+static void test_startup(void)
+{
+	struct { char uuid[16]; u64 id, parent_id; u32 version, pad[5]; } ids, again;
+	struct { u32 dev, mode; u64 ino, rest[20]; } st;
+	static char path[1024], found[1024];
+	u32 fsid[2];
+	long fd, len, me = SYS(20), parent = SYS(39);
+
+	FAIL("crossarch_trap", 45, 38, 0L);
+	FAIL("crossarch_trap, unknown", 22, 38, 1L);
+
+	OK("unique ids", 56, 336, 2L, me, 17L, 0L, P(&ids), 56L);
+	check("id", ids.id != 0 && ids.parent_id != 0 && ids.id != ids.parent_id, 1);
+	check("version", ids.version != 0, 1);
+	OK("unique ids again", 56, 336, 2L, me, 17L, 0L, P(&again), 56L);
+	check("same id", again.id, ids.id);
+	check("same version", again.version, ids.version);
+	OK("unique ids of another one", 56, 336, 2L, parent, 17L, 0L, P(&again), 56L);
+	check("id of the parent", again.id, ids.parent_id);
+	FAIL("unique ids, too short", 12, 336, 2L, me, 17L, 0L, P(&ids), 55L);
+	FAIL("unique ids, bad address", 14, 336, 2L, me, 17L, 0L, 1L, 56L);
+
+	SYS(336, 2L, me, 11L, 0L, P(path), 1024L);
+	OK("stat of the program", 0, 338, P(path), P(&st));
+	fsid[0] = st.dev;
+	fsid[1] = 0;
+	for (len = 0; path[len]; len++)
+		;
+	OK("fsgetpath", len + 1, 427, P(found), 1024L, P(fsid), CARG(st.ino));
+	check("path", same(found, path), 1);
+	FAIL("fsgetpath, small buffer", 28, 427, P(found), len, P(fsid), CARG(st.ino));
+	FAIL("fsgetpath, no buffer", 22, 427, P(found), 0L, P(fsid), CARG(st.ino));
+	FAIL("fsgetpath, bad address", 14, 427, 1L, 1024L, P(fsid), CARG(st.ino));
+	FAIL("fsgetpath, no such file", 2, 427, P(found), 1024L, P(fsid), CARG(st.ino) + 1000000);
+
+	fd = SYS(218, -2L, P("/tmp/protected"), 0x202L, 4L, 0L, 0600L, -1L);
+	check("openat_dprotected_np", fd > 0, 1);
+	SYS(6, fd);
+	FAIL("openat_dprotected_np, to check", 45, 218, -2L, P("/tmp/protected"), 0L, 4L, 4L, 0L,
+	     -1L);
+	SYS(10, P("/tmp/protected"));
+	OK("symlink", 0, 57, P("target"), P("/tmp/alink"));
+	fd = SYS(5, P("/tmp/alink"), 0x200000L, 0L);
+	OK("freadlink", 6, 551, fd, P(found), 100L);
+	check("target", found[0] == 't' && found[5] == 't', 1);
+	SYS(6, fd);
+	SYS(10, P("/tmp/alink"));
+	FAIL("freadlink, no file", 9, 551, 99L, P(found), 100L);
+	fd = SYS(5, P("/tmp"), 0L, 0L);
+	FAIL("freadlink, no link", 22, 551, fd, P(found), 100L);
+	OK("mkfifoat", 0, 553, fd, P("fifo"), 0600L);
+	FAIL("mkfifoat again", 17, 553, fd, P("fifo"), 0600L);
+	OK("unlink", 0, 10, P("/tmp/fifo"));
+	OK("mknodat", 0, 554, fd, P("fifo"), 0010600L, 0L);
+	OK("unlink", 0, 10, P("/tmp/fifo"));
+	FAIL("mknodat, device", 1, 554, fd, P("dev"), 0020600L, 0L);
+	SYS(6, fd);
 }
 
 static void test_macos11_calls(void)
@@ -300,8 +395,7 @@ static void test_macos11_calls(void)
 
 	size = sizeof(buf);
 	OK("sysctlbyname", 0, 274, P("kern.osproductversion"), 21L, P(buf), P(&size), 0L, 0L);
-	macos14 = same(buf, "14.6.1");
-	check("version", macos14 || same(buf, "11.7.10"), 1);
+	check("version", same(buf, macos14 ? "14.6.1" : "11.7.10"), 1);
 	size = sizeof(buf);
 	OK("sysctlbyname", 0, 274, P("kern.osversion"), 14L, P(buf), P(&size), 0L, 0L);
 	check("build", same(buf, macos14 ? "23G93" : "20G1427"), 1);
@@ -407,6 +501,7 @@ static char m11_stacks[4][8192] __attribute__((aligned(16)));
 #define WAKE_ALL		0x100L
 #define WAKE_THREAD		0x200L
 #define NO_ERRNO		0x1000000L
+#define DEADLINE		0x2000000L
 
 static long thread_sync_wait(long port);
 
@@ -455,7 +550,7 @@ static void m11_start(int count, int what)
 
 static void test_ulock(void)
 {
-	long ret;
+	long ret, at;
 
 	m11.word = 1;
 	OK("ulock_wait, other value", 0, 515, COMPARE_AND_WAIT, P(&m11.word), 2L, 0L);
@@ -469,6 +564,12 @@ static void test_ulock(void)
 	check("no error", trap_cf, 0);
 	check("negative error", (int)ret, -60);
 	FAIL("ulock_wait2, too late", 60, 544, COMPARE_AND_WAIT, P(&m11.word), 1L, 5000000L, 0L);
+	at = trap(MACH(3), 0L);
+	FAIL("ulock_wait2, until a time", 60, 544, COMPARE_AND_WAIT | DEADLINE, P(&m11.word), 1L,
+	     at + 5000000, 0L);
+	check("it was that time", trap(MACH(3), 0L) >= at + 5000000, 1);
+	FAIL("ulock_wait2, time in the past", 60, 544, COMPARE_AND_WAIT | DEADLINE, P(&m11.word),
+	     1L, at, 0L);
 	FAIL("ulock_wake, nobody", 2, 516, COMPARE_AND_WAIT, P(&m11.word), 0L);
 
 	/* One at a time: each is told how many others there are */
@@ -539,7 +640,7 @@ static void test_macos11_threads(void)
 	FAIL("register, bad version", 22, 366, P(thread_entry), P(workq_entry), PTHREAD_SIZE,
 	     P(&data), (long)sizeof(data), 0L);
 	data.version++;
-	OK("register", 0x400000df, 366, P(thread_entry), P(workq_entry), PTHREAD_SIZE,
+	OK("register", FEATURES, 366, P(thread_entry), P(workq_entry), PTHREAD_SIZE,
 	   P(&data), (long)sizeof(data), 0L);
 	check("version", data.version, 52);
 	check("priority of this thread", data.priority, 0x8ff);
@@ -564,6 +665,9 @@ static void test_macos11_threads(void)
 	FAIL("override reset", 1, 478, 0x200L, 0L, 0L, 0L);
 	check("parallelism", SYS(478, 0x800L, 4L, 0L, 0L) > 0, 1);
 	FAIL("parallelism, bad priority", 22, 478, 0x800L, 7L, 0L, 0L);
+	FAIL("parallelism of a cluster", 45, 478, 0x800L, 4L, 4L, 0L);
+	FAIL("parallelism, bad flag", 22, 478, 0x800L, 4L, 8L, 0L);
+	FAIL("mask of signals", 45, 478, 0x4000L, 0L, 0L, 0L);
 	FAIL("no longer supported", 45, 478, 0x401L, 0L, 0L, 0L);
 	FAIL("bad command", 22, 478, 1L, 0L, 0L, 0L);
 }
@@ -573,11 +677,12 @@ static void test_macos11_threads(void)
  */
 
 #define REQUEST		0x20L
+#define COOPERATIVE	0x30L
 #define PRIORITY(qos)	((1L << (7 + (qos))) | 0xff)
 #define OVERCOMMIT	0x80000000L
 
 static volatile int pool_mode;
-static volatile u32 pool_entered, pool_left, pool_ended;
+static volatile u32 pool_entered, pool_left, pool_ended, pool_cooperative;
 static volatile struct {
 	long self, port, stack, flags, sp, narrow, override;
 	u64 data;
@@ -606,6 +711,8 @@ static void macos11_workq(long self, long port, long stack, long flags, long cou
 		pool.narrow = TSYS(368, 0x200L, 0L, PRIORITY(4), 0L);
 		pool.override = TSYS(478, 0x200L, 0L, 0L, 0L);
 	}
+	if (mode == 4 && (flags & 0x1000000))
+		__atomic_add_fetch(&pool_cooperative, 1, __ATOMIC_SEQ_CST);
 	__atomic_add_fetch(&pool_entered, 1, __ATOMIC_SEQ_CST);
 	if (mode == 2) {
 		/* Each needs the others, without giving up the processor */
@@ -657,6 +764,26 @@ static void test_macos11_workq(void)
 	check("thread runs", wait_for(&pool_left, 2), 2);
 	check("flags", pool.flags, 0x64002);
 	check("data stays", pool.data, pool.self + TSD_OFFSET);
+
+	/* Threads for Swift, among others for the same priority */
+	FAIL("cooperative, two", 45, 368, COOPERATIVE, 0L, 2L, PRIORITY(4));
+	FAIL("cooperative, overcommit", 22, 368, COOPERATIVE, 0L, 1L, PRIORITY(4) | OVERCOMMIT);
+	msleep(20);
+	pool_start(1);
+	OK("cooperative", 0, 368, COOPERATIVE, 0L, 1L, PRIORITY(4) | 0x08000000);
+	check("thread runs", wait_for(&pool_left, 1), 1);
+	check("flags", pool.flags, 0x1064004);
+	msleep(20);
+	OK("request", 0, 368, REQUEST, 0L, 1L, PRIORITY(4));
+	check("thread runs", wait_for(&pool_left, 2), 2);
+	check("flags", pool.flags, 0x64004);
+	pool_start(4);
+	pool_cooperative = 0;
+	OK("request many", 0, 368, REQUEST, 0L, 100L, PRIORITY(4));
+	for (int i = 0; i < 50; i++)
+		SYS(368, COOPERATIVE, 0L, 1L, PRIORITY(4));
+	check("many threads", wait_for(&pool_left, 150), 150);
+	check("cooperative ones", pool_cooperative, 50);
 
 	pool_start(2);
 	OK("request, overcommit", 0, 368, REQUEST, 0L, 3L, PRIORITY(4) | OVERCOMMIT);
@@ -1567,6 +1694,7 @@ static void test_macos11(void)
 	test_bulk();
 	test_guards();
 	test_macos11_calls();
+	test_startup();
 	test_kevent_qos();
 	section("shared region");
 	test_region("/tmp/cache");

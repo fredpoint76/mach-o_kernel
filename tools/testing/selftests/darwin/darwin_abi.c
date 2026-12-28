@@ -1521,7 +1521,8 @@ void workq_entry(void);
 #define PTHREAD_SIZE	0x1000L
 /* What Libc is told when it registers */
 #ifdef __aarch64__
-#define FEATURES	0x400000df
+static int macos14;
+#define FEATURES	(macos14 ? 0x400001df : 0x400000df)
 #else
 #define FEATURES	0
 #endif
@@ -4050,6 +4051,10 @@ static void run(const char *name, long (*fn)(long nr, ...))
 
 	variant = name;
 	trap = fn;
+#ifdef __aarch64__
+	section("new program");
+	test_new_program();
+#endif
 	section("convention");
 	test_convention();
 	section("errors");
