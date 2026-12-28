@@ -16,6 +16,29 @@
 
 #include "internal.h"
 
+/* What a program gives to send a message, receive one, or both */
+struct msg_args {
+	u32			option;
+	u32			timeout;
+	/* All that follows is as mach_msg2_trap() has it */
+	bool			msg2;
+	bool			vector;
+
+	void __user		*send;
+	u32			send_size;
+	u32			send_aux_size;
+	void __user		*send_aux;
+	/* In registers, and not read from the message */
+	struct mach_msg_header	header;
+	u32			nr_descriptors;
+
+	u32			rcv_name;
+	void __user		*rcv;
+	u32			rcv_size;
+	u32			rcv_aux_size;	/* At least the header, or 0 */
+	struct mach_msg_aux_header __user *rcv_aux;
+};
+
 /* The sizes are multiples of 4 */
 struct mach_message *mach_message_alloc(u32 body_size, gfp_t gfp)
 {
@@ -38,6 +61,7 @@ void mach_message_free(struct mach_message *msg)
 		kvfree(msg->descriptors[i].ports);
 	}
 	kvfree(msg->descriptors);
+	kfree(msg->aux);
 	put_pid(msg->pid);
 	kvfree(msg);
 }
@@ -397,12 +421,49 @@ static void deallocate_sent(struct mach_message *msg)
 	}
 }
 
-static u32 copy_in(struct mach_space *space, void __user *user, u32 size, bool notify,
+static u32 copy_in_header(struct mach_message *msg, const struct msg_args *args)
+{
+	if (!args->msg2) {
+		if (copy_from_user(&msg->header, args->send, sizeof(msg->header)))
+			return MACH_SEND_INVALID_DATA;
+		return msg->header.bits & ~MACH_MSGH_BITS_USER ? MACH_SEND_INVALID_HEADER : 0;
+	}
+
+	msg->msg2 = true;
+	msg->header = args->header;
+	msg->header.bits &= MACH_MSGH_BITS_USER2;
+	if (msg->header.bits & MACH_MSGH_BITS_COMPLEX) {
+		if (msg->body_size < sizeof(u32))
+			return MACH_SEND_MSG_TOO_SMALL;
+		msg->data[0] = args->nr_descriptors;
+	} else if (args->nr_descriptors) {
+		return MACH_SEND_TOO_LARGE;
+	}
+	return 0;
+}
+
+static u32 copy_in_aux(struct mach_message *msg, const struct msg_args *args)
+{
+	if (!args->send_aux_size)
+		return 0;
+	msg->aux = memdup_user(args->send_aux, args->send_aux_size);
+	if (IS_ERR(msg->aux)) {
+		u32 err = PTR_ERR(msg->aux) == -EFAULT ? MACH_SEND_INVALID_DATA :
+							 MACH_SEND_NO_BUFFER;
+
+		msg->aux = NULL;
+		return err;
+	}
+	*msg->aux = (struct mach_msg_aux_header){ .size = args->send_aux_size };
+	return 0;
+}
+
+static u32 copy_in(struct mach_space *space, const struct msg_args *args,
 		   struct mach_message **ret)
 {
 	const struct cred *cred = current_cred();
 	struct mach_message *msg;
-	u32 err;
+	u32 err, size = args->send_size;
 
 	if (size < sizeof(struct mach_msg_header) || size % sizeof(u32))
 		return MACH_SEND_MSG_TOO_SMALL;
@@ -413,11 +474,13 @@ static u32 copy_in(struct mach_space *space, void __user *user, u32 size, bool n
 		return MACH_SEND_NO_BUFFER;
 
 	err = MACH_SEND_INVALID_DATA;
-	if (copy_from_user(&msg->header, user, sizeof(msg->header)) ||
-	    copy_from_user(msg->data, user + sizeof(msg->header), msg->body_size))
+	if (copy_from_user(msg->data, args->send + sizeof(msg->header), msg->body_size))
 		goto free;
-	err = MACH_SEND_INVALID_HEADER;
-	if (msg->header.bits & ~MACH_MSGH_BITS_USER)
+	err = copy_in_header(msg, args);
+	if (err)
+		goto free;
+	err = copy_in_aux(msg, args);
+	if (err)
 		goto free;
 	if (msg->header.bits & MACH_MSGH_BITS_COMPLEX) {
 		err = copy_in_descriptors(msg);
@@ -433,7 +496,7 @@ static u32 copy_in(struct mach_space *space, void __user *user, u32 size, bool n
 	msg->egid = cred->egid;
 
 	mach_lock();
-	err = take_header_rights(space, msg, notify);
+	err = take_header_rights(space, msg, args->option & MACH_SEND_NOTIFY);
 	if (err) {
 		mach_unlock();
 		goto free;
@@ -745,13 +808,12 @@ static void return_message(struct mach_space *space, struct mach_message *msg,
 	mach_message_free(msg);
 }
 
-static u32 send(struct mach_space *space, void __user *user, u32 size, bool notify,
-		ktime_t *deadline)
+static u32 send(struct mach_space *space, const struct msg_args *args, ktime_t *deadline)
 {
 	struct mach_message *msg;
 	u32 err;
 
-	err = copy_in(space, user, size, notify, &msg);
+	err = copy_in(space, args, &msg);
 	if (err)
 		return err;
 	if (msg->dest.port->kind != MACH_PORT_QUEUE) {
@@ -760,18 +822,33 @@ static u32 send(struct mach_space *space, void __user *user, u32 size, bool noti
 	}
 	err = queue_message(msg, deadline);
 	if (err)
-		return_message(space, msg, user);
+		return_message(space, msg, args->send);
 	return err;
 }
 
-/*
- * Wait for a message that fits. If it does not, *@size gets the size it needs and
- * *@from_name the port that has it.
- */
-static u32 dequeue_message(struct mach_space *space, u32 name, u32 option, u32 *size,
-			   u32 trailer, ktime_t *deadline, struct mach_message **ret,
-			   u32 *from_name)
+/* What to tell about a message that is too large */
+struct msg_needs {
+	u32	size;
+	u32	aux_size;
+	u32	name;		/* Of the port that has it */
+};
+
+/* The data that goes along is only for programs that know of it */
+static bool fits(const struct mach_message *msg, const struct msg_args *args, u32 trailer,
+		 struct msg_needs *needs)
 {
+	needs->size = mach_message_size(msg);
+	needs->aux_size = msg->aux ? msg->aux->size : 0;
+	return (u64)needs->size + trailer <= args->rcv_size &&
+	       (!args->vector || needs->aux_size <= args->rcv_aux_size);
+}
+
+/* Wait for a message that fits. If it does not, this is an error. */
+static u32 dequeue_message(struct mach_space *space, const struct msg_args *args,
+			   u32 trailer, ktime_t *deadline, struct mach_message **ret,
+			   struct msg_needs *needs)
+{
+	u32 name = args->rcv_name;
 	struct mach_port *port, *from;
 	struct mach_message *msg;
 	struct mach_entry *entry;
@@ -814,18 +891,16 @@ static u32 dequeue_message(struct mach_space *space, u32 name, u32 option, u32 *
 
 	if (!err) {
 		msg = list_first_entry(&from->messages, struct mach_message, node);
-		*from_name = from == port ? name : mach_port_name(space, from);
+		needs->name = from == port ? name : mach_port_name(space, from);
+		if (!fits(msg, args, trailer, needs))
+			err = MACH_RCV_TOO_LARGE;
 	}
-	if (!err && (u64)mach_message_size(msg) + trailer > *size) {
-		err = MACH_RCV_TOO_LARGE;
-		*size = mach_message_size(msg);
-	}
-	if (!err || (err == MACH_RCV_TOO_LARGE && !(option & MACH_RCV_LARGE))) {
+	if (!err || (err == MACH_RCV_TOO_LARGE && !(args->option & MACH_RCV_LARGE))) {
 		list_del(&msg->node);
 		from->nr_messages--;
 		msg->seqno = from->seqno++;
 		msg->context = from->context;
-		msg->name = *from_name;
+		msg->name = needs->name;
 		*ret = msg;
 		if (from != port)
 			mach_set_rotate(port, from);
@@ -846,26 +921,48 @@ static u32 dequeue_message(struct mach_space *space, u32 name, u32 option, u32 *
 	return err;
 }
 
-static u32 receive(struct mach_space *space, void __user *user, u32 option, u32 size,
-		   u32 name, ktime_t *deadline)
+/*
+ * The message is still there, for a second try with more space. macOS 13 takes care
+ * not to write out of what there is, older versions do not.
+ */
+static u32 tell_needs(const struct msg_args *args, const struct msg_needs *needs)
 {
+	u32 room = args->msg2 ? args->rcv_size : sizeof(struct mach_msg_header);
+	struct mach_msg_header __user *to = args->rcv;
+
+	if ((room >= offsetofend(struct mach_msg_header, size) &&
+	     put_user(needs->size, &to->size)) ||
+	    (room >= offsetofend(struct mach_msg_header, local_port) &&
+	     args->option & MACH_RCV_LARGE_IDENTITY && put_user(needs->name, &to->local_port)) ||
+	    (args->rcv_aux_size && put_user(needs->aux_size, &args->rcv_aux->size)))
+		return MACH_RCV_INVALID_DATA;
+	return MACH_RCV_TOO_LARGE;
+}
+
+/* A receiver that expects such data finds a header even if there is none */
+static int copy_out_aux(const struct mach_message *msg, const struct msg_args *args)
+{
+	static const struct mach_msg_aux_header none;
+	const struct mach_msg_aux_header *aux = msg->aux ?: &none;
+	u32 size = max_t(u32, aux->size, sizeof(none));
+
+	if (!args->rcv_aux_size)
+		return 0;
+	return copy_to_user(args->rcv_aux, aux, size) ? -EFAULT : 0;
+}
+
+static u32 receive(struct mach_space *space, const struct msg_args *args, ktime_t *deadline)
+{
+	u32 err, err2, option = args->option, trailer_len = trailer_size(option);
+	void __user *user = args->rcv;
 	struct mach_message *msg = NULL;
 	struct mach_msg_trailer trailer;
 	struct mach_msg_header *header;
-	u32 err, err2, trailer_len = trailer_size(option), needed = size, from;
+	struct msg_needs needs;
 
-	err = dequeue_message(space, name, option, &needed, trailer_len, deadline, &msg,
-			      &from);
-	if (!msg) {
-		struct mach_msg_header __user *to = user;
-
-		/* The message is still there, for a second try with more space */
-		if (err == MACH_RCV_TOO_LARGE &&
-		    (put_user(needed, &to->size) ||
-		     (option & MACH_RCV_LARGE_IDENTITY && put_user(from, &to->local_port))))
-			return MACH_RCV_INVALID_DATA;
-		return err;
-	}
+	err = dequeue_message(space, args, trailer_len, deadline, &msg, &needs);
+	if (!msg)
+		return err == MACH_RCV_TOO_LARGE ? tell_needs(args, &needs) : err;
 
 	header = &msg->header;
 	if (!(option & MACH_RCV_VOUCHER))
@@ -879,7 +976,7 @@ static u32 receive(struct mach_space *space, void __user *user, u32 option, u32 
 	mach_right_used(&msg->dest);
 	if (err) {
 		/* Only the header is left, if it fits at all */
-		if (size < sizeof(*header) + trailer_len) {
+		if (args->rcv_size < sizeof(*header) + trailer_len) {
 			mach_message_drop(msg);
 			mach_unlock();
 			return err;
@@ -891,6 +988,8 @@ static u32 receive(struct mach_space *space, void __user *user, u32 option, u32 
 		}
 		msg->nr_descriptors = 0;
 		msg->body_size = 0;
+		if (msg->aux)
+			msg->aux->size = sizeof(*msg->aux);
 		header->bits &= ~MACH_MSGH_BITS_COMPLEX;
 	}
 	if (mach_right_insert(space, &msg->reply, &header->remote_port)) {
@@ -909,30 +1008,138 @@ static u32 receive(struct mach_space *space, void __user *user, u32 option, u32 
 	err2 = map_out_of_line(msg);
 	err = err ?: err2;
 	fill_trailer(&trailer, msg, trailer_len);
-	if (copy_out(msg, user, &trailer))
+	if (copy_out(msg, user, &trailer) || copy_out_aux(msg, args))
 		err = MACH_RCV_INVALID_DATA;
 	mach_message_free(msg);
 	return err;
 }
 
-u32 mach_msg(struct mach_space *space, void __user *send_msg, u32 option, u32 send_size,
-	     u32 rcv_size, u32 rcv_name, u32 timeout, void __user *rcv_msg)
+static u32 send_and_receive(struct mach_space *space, const struct msg_args *args)
 {
 	ktime_t deadline;
 	u32 err;
 
 	/* The time given is for each part */
-	if (option & MACH_SEND_MSG) {
-		deadline = ktime_add_ms(ktime_get(), timeout);
-		err = send(space, send_msg, send_size, option & MACH_SEND_NOTIFY,
-			   option & MACH_SEND_TIMEOUT ? &deadline : NULL);
+	if (args->option & MACH_SEND_MSG) {
+		deadline = ktime_add_ms(ktime_get(), args->timeout);
+		err = send(space, args, args->option & MACH_SEND_TIMEOUT ? &deadline : NULL);
 		if (err)
 			return err;
 	}
-	if (option & MACH_RCV_MSG) {
-		deadline = ktime_add_ms(ktime_get(), timeout);
-		return receive(space, rcv_msg, option, rcv_size, rcv_name,
-			       option & MACH_RCV_TIMEOUT ? &deadline : NULL);
+	if (args->option & MACH_RCV_MSG) {
+		if (args->vector && !args->rcv)
+			return MACH_RCV_INVALID_ARGUMENTS;
+		deadline = ktime_add_ms(ktime_get(), args->timeout);
+		return receive(space, args, args->option & MACH_RCV_TIMEOUT ? &deadline : NULL);
 	}
 	return MACH_MSG_SUCCESS;
+}
+
+/* mach_msg_overwrite_trap(), and mach_msg_trap() with a last argument that is 0 */
+u32 mach_msg(struct mach_space *space, const unsigned long *args)
+{
+	/* args[6] is for notifications that no longer exist */
+	struct msg_args msg = {
+		.option		= args[1],
+		.timeout	= args[5],
+		.send		= (void __user *)args[0],
+		.send_size	= args[2],
+		.rcv		= (void __user *)(args[7] ?: args[0]),
+		.rcv_size	= args[3],
+		.rcv_name	= args[4],
+	};
+
+	return send_and_receive(space, &msg);
+}
+
+/*
+ * The message, or the message and what goes along with it. What is wrong for the
+ * receiver does not keep the message from being sent.
+ */
+static u32 copy_in_vectors(struct msg_args *msg, const void __user *user, u32 nr_send,
+			   u32 nr_rcv)
+{
+	bool sends = msg->option & MACH_SEND_MSG;
+	struct mach_msg_vector vecs[2] = {}, *aux = &vecs[1];
+	u32 nr = max(nr_send, nr_rcv);
+
+	if (!nr)
+		return sends ? MACH_SEND_MSG_TOO_SMALL : MACH_RCV_INVALID_ARGUMENTS;
+	if (nr > ARRAY_SIZE(vecs) || copy_from_user(vecs, user, nr * sizeof(vecs[0])))
+		return sends ? MACH_SEND_INVALID_DATA : MACH_RCV_INVALID_ARGUMENTS;
+
+	if (sends) {
+		if (!nr_send)
+			return MACH_SEND_MSG_TOO_SMALL;
+		if (!vecs[0].data)
+			return MACH_SEND_INVALID_DATA;
+		msg->send = u64_to_user_ptr(vecs[0].data);
+		msg->send_size = vecs[0].send_size;
+	}
+	if (sends && nr_send == 2 && aux->send_size) {
+		if (!aux->data)
+			return MACH_SEND_INVALID_DATA;
+		if (aux->send_size < sizeof(struct mach_msg_aux_header))
+			return MACH_SEND_AUX_TOO_SMALL;
+		if (aux->send_size > MACH_MSG_AUX_MAX)
+			return MACH_SEND_AUX_TOO_LARGE;
+		msg->send_aux = u64_to_user_ptr(aux->data);
+		msg->send_aux_size = aux->send_size;
+	}
+
+	/* Nowhere to receive is an error, but only once the message has been sent */
+	if (!nr_rcv)
+		return 0;
+	if (nr_rcv == 2) {
+		msg->rcv_aux = u64_to_user_ptr(aux->rcv_data ?: aux->data);
+		msg->rcv_aux_size = aux->rcv_size;
+		if (!msg->rcv_aux || aux->rcv_size < sizeof(struct mach_msg_aux_header))
+			return 0;
+	}
+	msg->rcv = u64_to_user_ptr(vecs[0].rcv_data ?: vecs[0].data);
+	msg->rcv_size = vecs[0].rcv_size;
+	return 0;
+}
+
+/*
+ * What macOS 13 and later use for all messages. The program tells what it sends to,
+ * but this is not checked: XNU only does it to find out programs that were misled.
+ */
+u32 mach_msg2(struct mach_space *space, const unsigned long *args)
+{
+	void __user *data = (void __user *)args[0];
+	u64 option = args[1];
+	struct msg_args msg = {
+		.option		= option,
+		.timeout	= args[7],
+		.msg2		= true,
+		.vector		= option & MACH64_MSG_VECTOR,
+		.header		= {
+			.bits		= args[2],
+			.remote_port	= args[3],
+			.local_port	= (u64)args[3] >> 32,
+			.voucher	= args[4],
+			.id		= (u64)args[4] >> 32,
+		},
+		.nr_descriptors	= args[5],
+		.rcv_name	= (u64)args[5] >> 32,
+	};
+	u32 send_size = (u64)args[2] >> 32, rcv_size = args[6], err;
+
+	if (option & MACH_SEND_MSG &&
+	    (hweight64(option & MACH64_SEND_DEST_MASK) != 1 ||
+	     (msg.vector && !(option & (MACH64_SEND_MQ_CALL | MACH64_SEND_ANY)))))
+		return MACH_SEND_INVALID_OPTIONS;
+
+	if (msg.vector) {
+		err = copy_in_vectors(&msg, data, send_size, rcv_size);
+		if (err)
+			return err;
+	} else {
+		msg.send = data;
+		msg.send_size = send_size;
+		msg.rcv = data;
+		msg.rcv_size = rcv_size;
+	}
+	return send_and_receive(space, &msg);
 }

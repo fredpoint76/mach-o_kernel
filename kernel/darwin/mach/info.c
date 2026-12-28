@@ -277,8 +277,9 @@ static u64 memory_of_kind(int kind)
 static int task_vm_info(u32 *info, u32 *count)
 {
 	static const u8 revisions[] = {
-		TASK_VM_INFO_REV5_COUNT, TASK_VM_INFO_REV4_COUNT, TASK_VM_INFO_REV3_COUNT,
-		TASK_VM_INFO_REV2_COUNT, TASK_VM_INFO_REV1_COUNT, TASK_VM_INFO_REV0_COUNT,
+		TASK_VM_INFO_REV6_COUNT, TASK_VM_INFO_REV5_COUNT, TASK_VM_INFO_REV4_COUNT,
+		TASK_VM_INFO_REV3_COUNT, TASK_VM_INFO_REV2_COUNT, TASK_VM_INFO_REV1_COUNT,
+		TASK_VM_INFO_REV0_COUNT,
 	};
 	u64 internal = memory_of_kind(MM_ANONPAGES) + memory_of_kind(MM_SHMEMPAGES);
 	u64 external = memory_of_kind(MM_FILEPAGES), swapped = memory_of_kind(MM_SWAPENTS);

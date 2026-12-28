@@ -202,6 +202,7 @@ struct mach_space {
 	struct mach_port	*task;
 	struct mach_port	*task_name;	/* NULL until it is asked for */
 	struct mach_right	bootstrap;
+	struct mach_right	special[NR_TASK_SPECIAL_PORTS];
 	/* Whom to tell that the time was set, by kind of notification */
 	struct mach_right	calendar[HOST_NOTIFY_TYPE_MAX + 1];
 	struct mach_right	registered[TASK_PORT_REGISTER_MAX];
@@ -258,6 +259,9 @@ struct mach_message {
 	u64			context;
 	unsigned int		nr_descriptors;
 	struct mach_descriptor	*descriptors;
+	bool			msg2;	/* Sent by mach_msg2_trap() */
+	/* What goes along with the message for programs that ask, with its header */
+	struct mach_msg_aux_header *aux;
 	/* Names and the size have no meaning in here */
 	struct mach_msg_header	header;
 	/* What follows the descriptors, which is the same for all programs */
@@ -354,6 +358,7 @@ int mach_port_destruct(struct mach_space *space, u32 name, s32 srdelta, u64 guar
 void mach_port_set_guard(struct mach_port *port, u64 guard, u64 flags);
 int mach_port_guard(struct mach_space *space, u32 name, u64 guard, u64 flags);
 int mach_port_unguard(struct mach_space *space, u32 name, u64 guard);
+int mach_port_assert_guard(struct mach_space *space, u32 name, u64 guard);
 int mach_port_swap_guard(struct mach_space *space, u32 name, u64 old, u64 guard);
 /* @count is the room at @info in words, and then what is used */
 int mach_port_get_attributes(struct mach_space *space, u32 name, u32 flavor, u32 *info,
@@ -362,8 +367,9 @@ int mach_port_get_attributes(struct mach_space *space, u32 name, u32 flavor, u32
 /* message.c */
 bool mach_is_circular(struct mach_port *port, struct mach_port *dest);
 bool mach_port_is_full(const struct mach_port *port);
-u32 mach_msg(struct mach_space *space, void __user *send, u32 option, u32 send_size,
-	     u32 rcv_size, u32 rcv_name, u32 timeout, void __user *rcv);
+/* As the traps have them */
+u32 mach_msg(struct mach_space *space, const unsigned long *args);
+u32 mach_msg2(struct mach_space *space, const unsigned long *args);
 struct mach_message *mach_message_alloc(u32 body_size, gfp_t gfp);
 void mach_message_free(struct mach_message *msg);	/* Its rights are gone */
 void mach_message_queue(struct mach_message *msg);	/* Lock held */
@@ -379,6 +385,7 @@ enum {
 	TRAP_VM_ALLOCATE		= 10,
 	TRAP_VM_PURGABLE_CONTROL	= 11,
 	TRAP_VM_DEALLOCATE		= 12,
+	TRAP_DYLD_NOTIFY_GET		= 13,
 	TRAP_VM_PROTECT			= 14,
 	TRAP_VM_MAP			= 15,
 	TRAP_PORT_ALLOCATE		= 16,
@@ -399,6 +406,7 @@ enum {
 	TRAP_VOUCHER_EXTRACT_RECIPE	= 72,
 	TRAP_PORT_TYPE			= 76,
 	TRAP_PORT_REQUEST_NOTIFICATION	= 77,
+	TRAP_EXCLAVES_CTL		= 88,
 	TRAP_MK_TIMER_ARM_LEEWAY	= 95,
 };
 

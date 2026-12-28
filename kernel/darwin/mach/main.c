@@ -37,6 +37,7 @@ enum {
 	TRAP_TASK_NAME_FOR_PID		= 44,
 	TRAP_TASK_FOR_PID		= 45,
 	TRAP_PID_FOR_TASK		= 46,
+	TRAP_MACH_MSG2			= 47,
 	TRAP_SWTCH_PRI			= 59,
 	TRAP_SWTCH			= 60,
 	TRAP_THREAD_SWITCH		= 61,
@@ -52,6 +53,7 @@ static const u8 trap_nr_args[] = {
 	[TRAP_VM_ALLOCATE]			= 4,
 	[TRAP_VM_PURGABLE_CONTROL]		= 4,
 	[TRAP_VM_DEALLOCATE]			= 3,
+	[TRAP_DYLD_NOTIFY_GET]			= 2,
 	[TRAP_VM_PROTECT]			= 5,
 	[TRAP_VM_MAP]				= 6,
 	[TRAP_PORT_ALLOCATE]			= 3,
@@ -74,6 +76,7 @@ static const u8 trap_nr_args[] = {
 	[TRAP_MK_TIMER_ARM_LEEWAY]		= 4,
 	[TRAP_MACH_MSG]				= 7,
 	[TRAP_MACH_MSG_OVERWRITE]		= 8,
+	[TRAP_MACH_MSG2]			= 8,
 	[TRAP_SEMAPHORE_SIGNAL]			= 1,
 	[TRAP_SEMAPHORE_SIGNAL_ALL]		= 1,
 	[TRAP_SEMAPHORE_WAIT]			= 1,
@@ -350,9 +353,11 @@ static long mach_trap(unsigned int nr, struct pt_regs *regs)
 		args[7] = 0;
 		fallthrough;
 	case TRAP_MACH_MSG_OVERWRITE:
-		/* args[6] is for notifications that no longer exist */
-		return mach_msg(space, (void __user *)args[0], args[1], args[2], args[3],
-				args[4], args[5], (void __user *)(args[7] ?: args[0]));
+		return mach_msg(space, args);
+	case TRAP_MACH_MSG2:
+		if (mach_is_64bit())
+			return mach_msg2(space, args);
+		break;
 	case TRAP_SEMAPHORE_SIGNAL:
 	case TRAP_SEMAPHORE_SIGNAL_ALL:
 		return mach_semaphore_signal(space, args[0], nr == TRAP_SEMAPHORE_SIGNAL_ALL);
@@ -390,13 +395,14 @@ static long mach_trap(unsigned int nr, struct pt_regs *regs)
 		return mach_timer_arm(space, args[0], time_arg(&args[1]));
 	case TRAP_MK_TIMER_CANCEL:
 		return mach_timer_cancel(space, args[0], (void __user *)args[1]);
-	case TRAP_VM_ALLOCATE ... TRAP_VM_DEALLOCATE:
+	case TRAP_VM_ALLOCATE ... TRAP_DYLD_NOTIFY_GET:
 	case TRAP_VM_PROTECT ... TRAP_PORT_ALLOCATE:
 	case TRAP_PORT_DEALLOCATE ... TRAP_PORT_DESTRUCT:
 	case TRAP_PORT_GET_ATTRIBUTES ... TRAP_GENERATE_ACTIVITY_ID:
 	case TRAP_THREAD_GET_SPECIAL_REPLY_PORT:
 	case TRAP_HOST_CREATE_VOUCHER:
 	case TRAP_VOUCHER_EXTRACT_RECIPE:
+	case TRAP_EXCLAVES_CTL:
 	case TRAP_PORT_TYPE ... TRAP_PORT_REQUEST_NOTIFICATION:
 	case TRAP_MK_TIMER_ARM_LEEWAY:
 		/* The 32-bit programs that are supported are older than these */
@@ -419,6 +425,8 @@ static void mach_fork(struct task_struct *child)
 	inherits = parent && mach_right_valid(&parent->bootstrap);
 	for (i = 0; parent && i < TASK_PORT_REGISTER_MAX; i++)
 		inherits |= mach_right_valid(&parent->registered[i]);
+	for (i = 0; parent && i < NR_TASK_SPECIAL_PORTS; i++)
+		inherits |= mach_right_valid(&parent->special[i]);
 	if (inherits)
 		/* Another thread may have asked for the port of the child already */
 		space = mach_space_find(child->signal) ?: mach_space_create(child->signal);
@@ -428,6 +436,10 @@ static void mach_fork(struct task_struct *child)
 		for (i = 0; i < TASK_PORT_REGISTER_MAX; i++)
 			if (mach_right_valid(&parent->registered[i]))
 				space->registered[i] = mach_make_send(parent->registered[i].port);
+		for (i = 0; i < NR_TASK_SPECIAL_PORTS; i++)
+			if (mach_right_valid(&parent->special[i]) &&
+			    i != TASK_RESOURCE_NOTIFY_PORT - TASK_ACCESS_PORT)
+				space->special[i] = mach_make_send(parent->special[i].port);
 	}
 	mach_unlock();
 }

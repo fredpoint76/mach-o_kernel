@@ -23,7 +23,7 @@
 #include "internal.h"
 
 /* The size of an array, and the largest there is */
-#define MAX_RESULTS	(1 + MAX(DARWIN_THREAD_STATE_MAX, TASK_VM_INFO_REV5_COUNT))
+#define MAX_RESULTS	(1 + MAX(DARWIN_THREAD_STATE_MAX, TASK_VM_INFO_REV6_COUNT))
 
 /* The reference has 64-bit values */
 #define IO_ADD_NOTIFICATION_64 2868
@@ -42,6 +42,7 @@ struct call {
 	struct mach_port	*port;
 	const u32		*args;
 	unsigned int		nr_args;
+	bool			msg2;	/* The request is from macOS 13 or later */
 	/* In the request: a right, or an array of them */
 	struct mach_right	*right;
 	unsigned int		nr_rights;
@@ -50,6 +51,7 @@ struct call {
 		REPLY_RESULTS,
 		REPLY_RIGHT,	/* And the results, if there are any */
 		REPLY_PORTS,	/* An array of rights, and its size */
+		REPLY_RIGHTS,	/* The same rights one by one, and nothing else */
 		REPLY_NAMES,	/* An array of names, and its size */
 		REPLY_BYTES,	/* An array of bytes, and its size */
 		REPLY_HANDLERS,	/* No port, for the exceptions in results[0] */
@@ -320,6 +322,34 @@ static int port_set_attributes(struct call *call)
 	return ret;
 }
 
+/* Only of ports that launchd made for a service, of which there are none */
+static int port_get_service_info(struct call *call)
+{
+	struct mach_port *port;
+	int ret;
+
+	mach_lock();
+	/* For 3240, the service comes after the connection */
+	port = mach_port_find_receive(call->space, call->args[call->nr_args - 1], &ret);
+	mach_unlock();
+	return port ? KERN_INVALID_CAPABILITY : ret;
+}
+
+/* name, flavor, size of the information, information */
+static int port_assert_attributes(struct call *call)
+{
+	int ret;
+
+	if (call->args[1] != MACH_PORT_GUARD_INFO)
+		return KERN_INVALID_ARGUMENT;
+	if (call->args[2] < MACH_PORT_GUARD_INFO_COUNT)
+		return KERN_FAILURE;
+	mach_lock();
+	ret = mach_port_assert_guard(call->space, call->args[0], arg64(call, 3));
+	mach_unlock();
+	return ret;
+}
+
 static int port_get_context(struct call *call)
 {
 	struct mach_port *port;
@@ -526,13 +556,11 @@ static int restartable_ranges_synchronize(struct call *call)
 }
 
 /* Send rights that a task keeps for its children */
-static int ports_register(struct call *call)
+static int register_rights(struct call *call)
 {
 	struct mach_right *registered = call->space->registered;
 	unsigned int i;
 
-	if (call->args[0] != call->nr_rights || call->nr_rights > TASK_PORT_REGISTER_MAX)
-		return KERN_INVALID_ARGUMENT;
 	for (i = 0; i < call->nr_rights; i++)
 		if (call->right[i].type != MACH_MSG_TYPE_MOVE_SEND)
 			return KERN_INVALID_ARGUMENT;
@@ -546,6 +574,41 @@ static int ports_register(struct call *call)
 	return KERN_SUCCESS;
 }
 
+static int ports_register(struct call *call)
+{
+	if (call->args[0] != call->nr_rights || call->nr_rights > TASK_PORT_REGISTER_MAX)
+		return KERN_INVALID_ARGUMENT;
+	return register_rights(call);
+}
+
+/* macOS 14 has a descriptor for each port, rather than an array */
+static int ports_register3(struct call *call, struct mach_message *request)
+{
+	struct mach_right rights[TASK_PORT_REGISTER_MAX] = {};
+	unsigned int i;
+	int ret;
+
+	if (request->nr_descriptors != ARRAY_SIZE(rights) || request->body_size)
+		return MIG_BAD_ARGUMENTS;
+	for (i = 0; i < ARRAY_SIZE(rights); i++)
+		if (request->descriptors[i].type != MACH_MSG_PORT_DESCRIPTOR)
+			return MIG_BAD_ARGUMENTS;
+	for (i = 0; i < ARRAY_SIZE(rights); i++)
+		rights[i] = request->descriptors[i].right;
+	call->right = rights;
+	call->nr_rights = ARRAY_SIZE(rights);
+	ret = register_rights(call);
+	/* What has not been taken goes away with the request */
+	for (i = 0; i < ARRAY_SIZE(rights); i++)
+		request->descriptors[i].right = rights[i];
+	return ret;
+}
+
+/*
+ * The answer has had the same form as the request to register since macOS 14, but
+ * nothing in this request tells it from that of macOS 13, whose programs do not use
+ * this.
+ */
 static int ports_lookup(struct call *call)
 {
 	unsigned int i;
@@ -553,7 +616,7 @@ static int ports_lookup(struct call *call)
 	call->ports = kvcalloc(TASK_PORT_REGISTER_MAX, sizeof(*call->ports), GFP_KERNEL_ACCOUNT);
 	if (!call->ports)
 		return KERN_RESOURCE_SHORTAGE;
-	call->reply = REPLY_PORTS;
+	call->reply = call->msg2 ? REPLY_RIGHTS : REPLY_PORTS;
 	call->count = TASK_PORT_REGISTER_MAX;
 	mach_lock();
 	for (i = 0; i < TASK_PORT_REGISTER_MAX; i++)
@@ -793,8 +856,20 @@ static int task_policy_set(struct call *call)
 		KERN_SUCCESS : KERN_INVALID_ARGUMENT;
 }
 
+static struct mach_right *special_port(struct mach_space *space, u32 which)
+{
+	switch (which) {
+	case TASK_BOOTSTRAP_PORT:
+		return &space->bootstrap;
+	case TASK_ACCESS_PORT ... TASK_RESOURCE_NOTIFY_PORT:
+		return &space->special[which - TASK_ACCESS_PORT];
+	}
+	return NULL;
+}
+
 static int task_get_special_port(struct call *call)
 {
+	struct mach_right *special;
 	int ret = KERN_SUCCESS;
 
 	mach_lock();
@@ -805,11 +880,12 @@ static int task_get_special_port(struct call *call)
 	case TASK_HOST_PORT:
 		set_right(call, mach_host_port);
 		break;
-	case TASK_BOOTSTRAP_PORT:
-		set_right(call, call->space->bootstrap.port);
-		break;
 	default:
-		ret = KERN_INVALID_ARGUMENT;
+		special = special_port(call->space, call->args[0]);
+		if (special)
+			set_right(call, special->port);
+		else
+			ret = KERN_INVALID_ARGUMENT;
 	}
 	mach_unlock();
 	return ret;
@@ -817,19 +893,25 @@ static int task_get_special_port(struct call *call)
 
 static int task_set_special_port(struct call *call)
 {
-	int ret = KERN_INVALID_ARGUMENT;
+	/* The others are those of the kernel */
+	struct mach_right *special = special_port(call->space, call->args[0]);
 
+	if (!special || (call->right->port && call->right->type != MACH_MSG_TYPE_MOVE_SEND))
+		return KERN_INVALID_ARGUMENT;
 	mach_lock();
-	/* The others are those of the kernel. A dead port is like none. */
-	if (call->args[0] == TASK_BOOTSTRAP_PORT &&
-	    (!call->right->port || call->right->type == MACH_MSG_TYPE_MOVE_SEND)) {
-		mach_right_drop(&call->space->bootstrap);
-		if (mach_right_valid(call->right))
-			swap(call->space->bootstrap, *call->right);
-		ret = KERN_SUCCESS;
-	}
+	mach_right_drop(special);
+	/* A dead port is like none */
+	if (mach_right_valid(call->right))
+		swap(*special, *call->right);
 	mach_unlock();
-	return ret;
+	return KERN_SUCCESS;
+}
+
+/* Of its own port or name, or of those of another process */
+static int task_is_self(struct call *call)
+{
+	set_result(call, READ_ONCE(call->port->space) == call->space);
+	return KERN_SUCCESS;
 }
 
 static int semaphore_create(struct call *call)
@@ -1075,6 +1157,53 @@ static int vm_remap(struct call *call)
 	ret = mach_memory_remap(call->space, call->port, &address, args[1], args[2], args[3],
 				call->right->port, args[4], args[5], &prot, &max_prot, args[6]);
 	set_result(call, address);
+	set_result(call, prot);
+	set_result(call, max_prot);
+	return ret;
+}
+
+/* These have two more arguments: the protections, which are not those of the source */
+static bool valid_protections(u32 prot, u32 max_prot)
+{
+	return !(max_prot & ~VM_PROT_ALL) && !(prot & ~max_prot);
+}
+
+static int vm_remap_new(struct call *call)
+{
+	const u32 *args = call->args;
+	u32 prot = args[6], max_prot = args[7];
+	u64 address = args[0];
+	int ret;
+
+	if (mach_is_64bit() || !valid_protections(prot, max_prot))
+		return KERN_INVALID_ARGUMENT;
+	if ((max_prot & VM_PROT_WX) == VM_PROT_WX)
+		return KERN_PROTECTION_FAILURE;
+	ret = mach_memory_remap(call->space, call->port, &address, args[1], args[2],
+				args[3] | VM_FLAGS_RETURN_DATA_ADDR, call->right->port, args[4],
+				args[5], &prot, &max_prot, args[8]);
+	set_result(call, address);
+	set_result(call, prot);
+	set_result(call, max_prot);
+	return ret;
+}
+
+static int vm_remap_new64(struct call *call)
+{
+	const u32 *args = call->args;
+	u32 prot = args[10], max_prot = args[11];
+	u64 address = arg64(call, 0);
+	int ret;
+
+	if (!valid_protections(prot, max_prot))
+		return KERN_INVALID_ARGUMENT;
+	if ((max_prot & VM_PROT_WX) == VM_PROT_WX)
+		return KERN_PROTECTION_FAILURE;
+	ret = mach_memory_remap(call->space, call->port, &address, arg64(call, 2),
+				arg64(call, 4), args[6] | VM_FLAGS_RETURN_DATA_ADDR,
+				call->right->port, arg64(call, 7), args[9], &prot, &max_prot,
+				args[12]);
+	set_result64(call, address);
 	set_result(call, prot);
 	set_result(call, max_prot);
 	return ret;
@@ -1395,6 +1524,9 @@ static const struct service services[] = {
 	{ 3236,	MACH_PORT_TASK,		NO_RIGHT,	1, .handler = port_reset_link },
 	{ 3237,	MACH_PORT_TASK,		NO_RIGHT,	5, .handler = port_guard_with_flags },
 	{ 3238,	MACH_PORT_TASK,		NO_RIGHT,	5, .handler = port_swap_guard },
+	{ 3240,	MACH_PORT_TASK,		NO_RIGHT,	2, .handler = port_get_service_info },
+	{ 3241,	MACH_PORT_TASK,		NO_RIGHT,	1, .handler = port_get_service_info },
+	{ 3242,	MACH_PORT_TASK,		NO_RIGHT,	3, 2, 17, port_assert_attributes },
 	{ 3402,	MACH_PORT_TASK,		NO_RIGHT,	0, .handler = task_threads },
 	{ 3403,	MACH_PORT_TASK,		RIGHTS,		1, .handler = ports_register },
 	{ 3404,	MACH_PORT_TASK,		NO_RIGHT,	0, .handler = ports_lookup },
@@ -1406,6 +1538,10 @@ static const struct service services[] = {
 	{ 3418,	MACH_PORT_TASK,		NO_RIGHT,	2, .handler = semaphore_create },
 	{ 3419,	MACH_PORT_TASK,		ONE_RIGHT,	0, .handler = semaphore_destroy },
 	{ 3420,	MACH_PORT_TASK,		NO_RIGHT,	2, 1, 16, task_policy_set },
+	{ 3455,	MACH_PORT_TASK,		NO_RIGHT,	0,
+	  .handler = task_is_self, .remote = true },
+	{ 3455,	MACH_PORT_TASK_NAME,	NO_RIGHT,	0,
+	  .handler = task_is_self, .remote = true },
 	{ 3600,	MACH_PORT_THREAD,	NO_RIGHT,	0, .handler = thread_terminate },
 	{ 3603,	MACH_PORT_THREAD,	NO_RIGHT,	2, .handler = thread_get_state },
 	{ 3605,	MACH_PORT_THREAD,	NO_RIGHT,	0, .handler = thread_suspend },
@@ -1429,6 +1565,8 @@ static const struct service services[] = {
 	{ 3825,	MACH_PORT_TASK,		ONE_RIGHT,	5, .handler = make_memory_entry64, .remote = true },
 	{ VM_MAP_64, MACH_PORT_TASK,	ONE_RIGHT,	10, .handler = vm_map, .remote = true },
 	{ 3830,	MACH_PORT_TASK,		NO_RIGHT,	3, .handler = vm_purgable },
+	{ 3832,	MACH_PORT_TASK,		ONE_RIGHT,	9,
+	  .handler = vm_remap_new, .remote = true },
 	{ 4800,	MACH_PORT_TASK,		NO_RIGHT,	5, .handler = vm_allocate64 },
 	{ 4801,	MACH_PORT_TASK,		NO_RIGHT,	4, .handler = vm_deallocate64, .remote = true },
 	{ 4802,	MACH_PORT_TASK,		NO_RIGHT,	6, .handler = vm_protect64 },
@@ -1442,6 +1580,8 @@ static const struct service services[] = {
 	{ 4816,	MACH_PORT_TASK,		NO_RIGHT,	4, .handler = vm_region64 },
 	{ 4817,	MACH_PORT_TASK,		ONE_RIGHT,	5, .handler = make_memory_entry64, .remote = true },
 	{ 4818,	MACH_PORT_TASK,		NO_RIGHT,	4, .handler = vm_purgable64 },
+	{ 4821,	MACH_PORT_TASK,		ONE_RIGHT,	13,
+	  .handler = vm_remap_new64, .remote = true },
 	{ 8000,	MACH_PORT_TASK,		NO_RIGHT,	1, .variable = true,
 	  .handler = restartable_ranges_register },
 	{ 8001,	MACH_PORT_TASK,		NO_RIGHT,	0,
@@ -1449,6 +1589,18 @@ static const struct service services[] = {
 };
 
 #define NDR_WORDS	(sizeof(struct mig_ndr_record) / sizeof(u32))
+
+static int check_object(const struct call *call, const struct service *service)
+{
+	if (call->port->kind != service->kind)
+		return KERN_INVALID_ARGUMENT;
+	/* Other than for a few requests, no process can act on another one */
+	if (!service->remote &&
+	    (service->kind == MACH_PORT_TASK || service->kind == MACH_PORT_THREAD) &&
+	    READ_ONCE(call->port->space) != call->space)
+		return KERN_FAILURE;
+	return KERN_SUCCESS;
+}
 
 static int do_call(struct call *call, struct mach_message *request)
 {
@@ -1466,6 +1618,9 @@ static int do_call(struct call *call, struct mach_message *request)
 				    current->comm, task_pid_nr(current), request->header.id);
 		return MIG_BAD_ID;
 	}
+
+	if (service->rights == RIGHTS && request->nr_descriptors != 1)
+		return check_object(call, service) ?: ports_register3(call, request);
 
 	nr_descriptors = service->rights == RIGHT_AND_MEMORY ? 2 : service->rights != NO_RIGHT;
 	nr_args = service->nr_args;
@@ -1493,14 +1648,7 @@ static int do_call(struct call *call, struct mach_message *request)
 
 	call->nr_args = size - words;
 
-	if (call->port->kind != service->kind)
-		return KERN_INVALID_ARGUMENT;
-	/* Other than for a few requests, no process can act on another one */
-	if (!service->remote &&
-	    (service->kind == MACH_PORT_TASK || service->kind == MACH_PORT_THREAD) &&
-	    READ_ONCE(call->port->space) != call->space)
-		return KERN_FAILURE;
-	return service->handler(call);
+	return check_object(call, service) ?: service->handler(call);
 }
 
 static struct mach_message *make_reply(struct call *call, u32 id, int ret)
@@ -1515,7 +1663,9 @@ static struct mach_message *make_reply(struct call *call, u32 id, int ret)
 		call->nr_results = 0;
 		call->reply = REPLY_RESULTS;
 	}
-	if (call->reply == REPLY_RIGHT)
+	if (call->reply == REPLY_RIGHTS)
+		words = 0;
+	else if (call->reply == REPLY_RIGHT)
 		words = call->nr_results ? NDR_WORDS + call->nr_results : 0;
 	else if (call->reply == REPLY_RESULTS)
 		words = NDR_WORDS + 1 + call->nr_results;
@@ -1530,10 +1680,21 @@ static struct mach_message *make_reply(struct call *call, u32 id, int ret)
 	if (call->reply != REPLY_RESULTS) {
 		if (call->reply == REPLY_HANDLERS)
 			nr_descs = EXC_TYPES_MAX;
+		else if (call->reply == REPLY_RIGHTS)
+			nr_descs = call->count;
 		desc = kvcalloc(nr_descs, sizeof(*desc), GFP_KERNEL_ACCOUNT | __GFP_NOFAIL);
 		reply->descriptors = desc;
 		reply->nr_descriptors = nr_descs;
 		reply->header.bits = MACH_MSGH_BITS_COMPLEX;
+	}
+	if (call->reply == REPLY_RIGHTS) {
+		for (i = 0; i < nr_descs; i++) {
+			desc[i].right = call->ports[i];
+			desc[i].right.type = MACH_MSG_TYPE_MOVE_SEND;
+			desc[i].type = MACH_MSG_PORT_DESCRIPTOR;
+		}
+		kvfree(call->ports);
+		return reply;
 	}
 	if (call->reply == REPLY_RIGHT) {
 		desc->right = call->result;
@@ -1589,6 +1750,7 @@ void mach_service(struct mach_space *space, struct mach_message *request)
 {
 	struct call call = {
 		.id = request->header.id, .space = space, .port = request->dest.port,
+		.msg2 = request->msg2,
 	};
 	struct mach_message *reply;
 	int ret;

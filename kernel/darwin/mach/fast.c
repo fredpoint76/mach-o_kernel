@@ -342,6 +342,21 @@ static int on_ports(struct mach_space *space, unsigned int nr, const unsigned lo
 	return ret;
 }
 
+/* The ports that a debugger gave, to be told of what dyld loads: there are none */
+static u32 dyld_notify_get(const unsigned long *args)
+{
+	u32 __user *count = (u32 __user *)args[1];
+	u32 room;
+
+	if (!args[0] || !count)
+		return KERN_INVALID_ARGUMENT;
+	if (get_user(room, count))
+		return KERN_MEMORY_ERROR;
+	if (!room)
+		return KERN_NO_SPACE;
+	return put_user(0, count) ? KERN_MEMORY_ERROR : KERN_SUCCESS;
+}
+
 u32 mach_fast_trap(struct mach_space *space, unsigned int nr, const unsigned long *args)
 {
 	switch (nr) {
@@ -353,6 +368,11 @@ u32 mach_fast_trap(struct mach_space *space, unsigned int nr, const unsigned lon
 		return create_voucher(space, args);
 	case TRAP_VOUCHER_EXTRACT_RECIPE:
 		return extract_recipe(space, args);
+	case TRAP_DYLD_NOTIFY_GET:
+		return dyld_notify_get(args);
+	case TRAP_EXCLAVES_CTL:
+		/* As on a Mac that has no such second kernel */
+		return KERN_NOT_SUPPORTED;
 	case TRAP_MK_TIMER_ARM_LEEWAY:
 		/* name, flags, time, how late it can be */
 		return mach_timer_arm(space, args[0], args[2]);

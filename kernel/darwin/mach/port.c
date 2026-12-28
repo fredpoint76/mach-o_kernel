@@ -1023,6 +1023,19 @@ int mach_port_unguard(struct mach_space *space, u32 name, u64 guard)
 	return KERN_SUCCESS;
 }
 
+int mach_port_assert_guard(struct mach_space *space, u32 name, u64 guard)
+{
+	struct mach_port *port;
+	int err;
+
+	port = mach_port_find_receive(space, name, &err);
+	if (!port)
+		return err;
+	if (!port->guarded || !port->strict || port->context != guard)
+		return KERN_INVALID_ARGUMENT;
+	return KERN_SUCCESS;
+}
+
 int mach_port_swap_guard(struct mach_space *space, u32 name, u64 old, u64 guard)
 {
 	struct mach_port *port;
@@ -1040,12 +1053,21 @@ int mach_port_swap_guard(struct mach_space *space, u32 name, u64 old, u64 guard)
 int mach_port_construct(struct mach_space *space, const struct mach_port_options *options,
 			u64 context, u32 *name)
 {
+	static const u32 only_one[] = {
+		MPO_SERVICE_PORT | MPO_CONNECTION_PORT | MPO_TG_BLOCK_TRACKING,
+		MPO_REPLY_PORT | MPO_ENFORCE_REPLY_PORT_SEMANTICS |
+			MPO_PROVISIONAL_REPLY_PORT | MPO_PROVISIONAL_ID_PROT_OPTOUT,
+	};
 	struct mach_entry *entry;
 	struct mach_right send;
 	struct mach_port *port;
 	int ret;
 
-	if (options->flags & MPO_TG_BLOCK_TRACKING)
+	if (hweight32(options->flags & only_one[0]) > 1 ||
+	    hweight32(options->flags & only_one[1]) > 1)
+		return KERN_INVALID_ARGUMENT;
+	/* The second is for launchd */
+	if (options->flags & (MPO_TG_BLOCK_TRACKING | MPO_SERVICE_PORT))
 		return KERN_DENIED;
 	if (options->flags & MPO_QLIMIT && options->limit > MACH_PORT_QLIMIT_MAX)
 		return KERN_INVALID_VALUE;
@@ -1489,6 +1511,8 @@ void mach_space_free(struct mach_space *space)
 	list_for_each_entry_safe(port, next, &space->objects, object)
 		mach_object_destroy(port);
 	mach_right_drop(&space->bootstrap);
+	for (i = 0; i < NR_TASK_SPECIAL_PORTS; i++)
+		mach_right_drop(&space->special[i]);
 	for (i = 0; i < ARRAY_SIZE(space->calendar); i++)
 		mach_right_drop(&space->calendar[i]);
 	for (i = 0; i < TASK_PORT_REGISTER_MAX; i++)
