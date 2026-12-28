@@ -251,6 +251,7 @@ struct mach_message {
 	kgid_t			gid, egid;
 	u32			auid;	/* For audit, as is the session */
 	s32			asid;
+	u32			pid_version;
 	/* From the port, when it is received */
 	u32			name;
 	u32			seqno;

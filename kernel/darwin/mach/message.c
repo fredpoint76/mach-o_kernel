@@ -428,6 +428,7 @@ static u32 copy_in(struct mach_space *space, void __user *user, u32 size, bool n
 	msg->uid = cred->uid;
 	msg->euid = cred->euid;
 	darwin_audit_ids(&msg->auid, &msg->asid);
+	msg->pid_version = darwin_pid_version();
 	msg->gid = cred->gid;
 	msg->egid = cred->egid;
 
@@ -675,6 +676,7 @@ static void fill_trailer(struct mach_msg_trailer *trailer, const struct mach_mes
 	trailer->audit[4] = from_kgid_munged(ns, msg->gid);
 	trailer->audit[5] = pid_vnr(msg->pid);
 	trailer->audit[6] = msg->asid;
+	trailer->audit[7] = msg->pid_version;
 }
 
 static u32 copy_out(struct mach_message *msg, void __user *user,

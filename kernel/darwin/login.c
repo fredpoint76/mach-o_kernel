@@ -15,6 +15,7 @@
 #include <linux/capability.h>
 #include <linux/cred.h>
 #include <linux/darwin.h>
+#include <linux/hash.h>
 #include <linux/list.h>
 #include <linux/module.h>
 #include <linux/refcount.h>
@@ -194,6 +195,18 @@ void darwin_audit_ids(u32 *auid, s32 *asid)
 	*asid = login ? login->audit.asid : DARWIN_AU_DEFAUDITSID;
 }
 EXPORT_SYMBOL_GPL(darwin_audit_ids);
+
+/*
+ * Like the start time, this tells apart processes that had the same pid one after
+ * the other. Like self_exec_id, it changes with the program.
+ */
+u32 darwin_pid_version(void)
+{
+	const struct task_struct *leader = current->group_leader;
+
+	return (hash_64(leader->start_time, 32) + (u32)READ_ONCE(leader->self_exec_id)) ?: 1;
+}
+EXPORT_SYMBOL_GPL(darwin_pid_version);
 
 /* A number of -1 or 0 is for a new session, and is replaced */
 static int set_audit(struct darwin_auditinfo_addr *audit)
