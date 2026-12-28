@@ -14,14 +14,6 @@
 #define O_CLOEXEC	0x1000000L
 #define O_DIRECTORY	0x100000L
 
-static int wait_child(int pid)
-{
-	int status = -1;
-
-	SYS(7, CARG(pid), P(&status), 0L, 0L);
-	return status;
-}
-
 static void test_at_calls(void)
 {
 	struct { u32 fields[36]; } st, other;	/* 144 bytes */
@@ -627,6 +619,65 @@ static void test_ulock(void)
 	check("interrupted", wait_for(&m11.done, 1), 1);
 	check("result", m11.results[0], -4);
 	set_handler(30, 0, 0, 0);
+}
+
+/*
+ * Two threads unlock a first fit mutex before the two that they are for are asleep.
+ * Neither can be forgotten.
+ */
+static void test_mutex_passes(void)
+{
+	static u64 word;
+	int pid = do_fork();
+
+	if (!pid) {
+		/* If a pass is lost, this ends the process */
+		struct { long every[2], first[2]; } timer = { {}, { 5, 0 } };
+
+		SYS(83, 0L, P(&timer), 0L);
+		SYS(302, P(&word), 0x301L, 0x100L, 0L, CARG(FIRST_FIT));
+		SYS(302, P(&word), 0x301L, 0x200L, 0L, CARG(FIRST_FIT));
+		SYS(302, P(&word), 0x301L, 0x300L, 0L, CARG(FIRST_FIT));
+		SYS(301, P(&word), 0x102L, 0L, 0L, CARG(FIRST_FIT));
+		SYS(301, P(&word), 0x302L, 0x100L, 0L, CARG(FIRST_FIT));
+		SYS(301, P(&word), 0x202L, 0L, 0L, CARG(FIRST_FIT));
+		do_exit(trap_cf ? 1 : 3);
+	}
+	check("each unlock counts", wait_child(pid), 3 << 8);
+	pid = do_fork();
+	if (!pid) {
+		SYS(302, P(&word), 0x101L, 0x100L, 0L, CARG(FIRST_FIT));
+		SYS(301, P(&word), 0x102L, 0L, 0L, CARG(FIRST_FIT));
+		SYS(301, P(&word), 0x202L, 0L, 0L, CARG(FIRST_FIT));
+		do_exit(4);
+	}
+	msleep(100);
+	SYS(37, CARG(pid), 9L);
+	check("and no more than once", wait_child(pid), 9);
+}
+
+/* A socket that is closed at the other end */
+static void test_no_signal(void)
+{
+	int pair[2], pid = do_fork();
+
+	if (!pid) {
+		int bad;
+
+		SYS(135, 1L, 1L, 0L, P(pair));
+		SYS(6, CARG(pair[1]));
+		bad = SYS(133, CARG(pair[0]), P("x"), 1L, 0x80000L, 0L, 0L) != 32;
+		do_exit(bad ? 1 : 2);
+	}
+	check("send without a signal", wait_child(pid), 2 << 8);
+	pid = do_fork();
+	if (!pid) {
+		SYS(135, 1L, 1L, 0L, P(pair));
+		SYS(6, CARG(pair[1]));
+		SYS(133, CARG(pair[0]), P("x"), 1L, 0L, 0L, 0L);
+		do_exit(1);
+	}
+	check("send with a signal", wait_child(pid), 13);
 }
 
 static void test_ulock_shared(void)
@@ -1724,7 +1775,9 @@ static void test_macos11(void)
 	test_region("/ram/cache");
 	test_region14("/tmp/cache", "/tmp/cache.01");
 	test_region14("/ram/cache", "/ram/cache.01");
+	test_no_signal();
 	section("threads of macOS 11");
+	test_mutex_passes();
 	test_ulock_shared();
 	/* This process has registered in the other way */
 	pid = do_fork();

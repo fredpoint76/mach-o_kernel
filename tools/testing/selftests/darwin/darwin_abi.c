@@ -1615,10 +1615,50 @@ static void mutex_clear(struct mutex *m, u32 asked, u32 used)
 		psynch_errors++;
 }
 
+/* Of macOS 11: a thread only takes a ticket to sleep, and each unlock wakes one */
+static void first_fit_lock(struct mutex *m)
+{
+	struct mutex old, new;
+
+	for (;;) {
+		do {
+			old.both = m->both;
+			new = old;
+			if (old.asked & 2)
+				new.asked += 0x100;
+			else
+				new.asked |= 2;
+		} while (!CAS(&m->both, old.both, new.both));
+		if (!(old.asked & 2))
+			return;
+		mutex_wait(m, new.asked, new.used);
+	}
+}
+
+static int first_fit_release(struct mutex *m, struct mutex *new)
+{
+	struct mutex old;
+	int wake;
+
+	do {
+		old.both = m->both;
+		*new = old;
+		wake = (int)(SEQ(old.asked) - SEQ(old.used)) > 0;
+		new->asked &= ~2;
+		if (wake)
+			new->used += 0x100;
+	} while (!CAS(&m->both, old.both, new->both));
+	return wake;
+}
+
 static void mutex_lock(struct mutex *m)
 {
 	struct mutex old, new;
 
+	if (MACOS11 && m->flags) {
+		first_fit_lock(m);
+		return;
+	}
 	do {
 		old.both = m->both;
 		new = old;
@@ -1650,6 +1690,8 @@ static int mutex_release(struct mutex *m, struct mutex *new)
 	struct mutex old;
 	int clear;
 
+	if (MACOS11 && m->flags)
+		return first_fit_release(m, new);
 	do {
 		old.both = m->both;
 		*new = old;
@@ -3309,6 +3351,132 @@ static void test_shm(void)
 	SYS(6, b);
 }
 
+static int wait_child(int pid)
+{
+	int status = -1;
+
+	SYS(7, CARG(pid), P(&status), 0L, 0L);
+	return status;
+}
+
+/* Each of these waits for the other one */
+static void sem_turns(long mine, long other)
+{
+	for (int i = 0; i < 200; i++) {
+		SYS(271, mine);
+		SYS(273, other);
+	}
+}
+
+static void test_named_semaphores(void)
+{
+	long a, b, c;
+	int pid;
+
+	SYS(270, P("/a sem"));
+	SYS(270, P("b/sem"));
+	FAIL("sem_open, missing", 2, 268, P("/a sem"), 0L, 0L, 0L);
+	FAIL("sem_open, bad value", 22, 268, P("/a sem"), 0x200L, 0600L, 32768L);
+	a = SYS(268, P("/a sem"), 0xa00L, 0600L, 2L);
+	check("sem_open", trap_cf, 0);
+	check("not closed by exec", SYS(92, a, 1L, 0L), 0);
+	FAIL("sem_open, exists", 17, 268, P("/a sem"), 0xa00L, 0600L, 2L);
+	b = SYS(268, P("/a sem"), 0x200L, 0600L, 7L);
+	check("sem_open, again", trap_cf, 0);
+	FAIL("sem_open, long name", 63, 268, P("1234567890123456789012345678901"), 0x200L,
+	     0600L, 0L);
+	OK("sem_wait", 0, 271, a);
+	OK("sem_wait_nocancel", 0, 420, b);
+	FAIL("sem_trywait", 35, 272, a);
+	OK("sem_post", 0, 273, b);
+	OK("sem_trywait", 0, 272, a);
+	FAIL("sem_post, no semaphore", 9, 273, 1L);
+	FAIL("sem_wait, not open", 9, 271, 99L);
+	FAIL("sem_close, no semaphore", 9, 269, 1L);
+
+	c = SYS(268, P("b/sem"), 0x200L, 0600L, 0L);
+	pid = do_fork();
+	if (!pid) {
+		sem_turns(a, c);
+		do_exit(5);
+	}
+	SYS(273, a);
+	sem_turns(c, a);
+	check("two processes", wait_child(pid), 5 << 8);
+	OK("the last one", 0, 272, a);
+
+	pid = do_fork();
+	if (!pid) {
+		set_handler(30, handler, 0, 0);
+		SYS(271, c);
+		do_exit(trap_cf ? 4 : 0);
+	}
+	msleep(50);
+	SYS(37, CARG(pid), 30L);
+	check("interrupted", wait_child(pid), 4 << 8);
+	pid = do_fork();
+	if (!pid) {
+		int bad = 0;
+
+		SYS(23, 1000L);
+		SYS(268, P("/a sem"), 0L, 0L, 0L);
+		bad |= trap_cf ? 0 : 1;
+		SYS(270, P("/a sem"));
+		bad |= trap_cf ? 0 : 2;
+		do_exit(bad);
+	}
+	check("another user", wait_child(pid), 0);
+
+	OK("sem_unlink", 0, 270, P("/a sem"));
+	FAIL("sem_unlink, missing", 2, 270, P("/a sem"));
+	OK("sem_post, no name", 0, 273, a);
+	OK("sem_close", 0, 269, a);
+	FAIL("sem_post, closed", 9, 273, a);
+	OK("sem_trywait, no name", 0, 272, b);
+	SYS(6, b);
+	SYS(6, c);
+	OK("sem_unlink", 0, 270, P("b/sem"));
+}
+
+static void test_waitid(void)
+{
+	struct { int signo, error, code, pid; u32 uid; int status; long rest[20]; } info;
+	int pid;
+
+	pid = do_fork();
+	if (!pid)
+		do_exit(300 & 0xff);
+	OK("waitid, leave it", 0, 173, 1L, CARG(pid), P(&info), 0x24L);
+	check("signal", info.signo, 20);
+	check("code", info.code, 1);
+	check("pid", info.pid, pid);
+	check("status", info.status, 44);
+	OK("waitid", 0, 173, 0L, 0L, P(&info), 4L);
+	check("pid", info.pid, pid);
+	FAIL("waitid, no child", 10, 416, 0L, 0L, P(&info), 4L);
+
+	pid = do_fork();
+	if (!pid)
+		for (;;)
+			msleep(1000);
+	OK("waitid, nothing yet", 0, 173, 1L, CARG(pid), P(&info), 5L);
+	check("nothing", info.signo | info.pid, 0);
+	SYS(37, CARG(pid), 17L);
+	OK("waitid, stopped", 0, 173, 1L, CARG(pid), P(&info), 8L);
+	check("code", info.code, 5);
+	check("signal", info.status, 17);
+	SYS(37, CARG(pid), 19L);
+	OK("waitid, continued", 0, 173, 1L, CARG(pid), P(&info), 0x10L);
+	check("code", info.code, 6);
+	SYS(37, CARG(pid), 30L);
+	OK("waitid, killed", 0, 173, 1L, CARG(pid), P(&info), 4L);
+	check("code", info.code, 2);
+	check("signal", info.status, 30);
+	FAIL("waitid, no state", 22, 173, 0L, 0L, P(&info), 0L);
+	FAIL("waitid, bad flag", 22, 173, 0L, 0L, P(&info), 0x44L);
+	FAIL("waitid, bad type", 22, 173, 3L, 0L, P(&info), 4L);
+}
+
 static void test_mounts(void)
 {
 	static u8 list[8][2168];
@@ -4108,6 +4276,10 @@ static void run(const char *name, long (*fn)(long nr, ...))
 	test_kevent_signals();
 	section("shared memory");
 	test_shm();
+	section("named semaphores");
+	test_named_semaphores();
+	section("waitid");
+	test_waitid();
 	section("mounts");
 	test_mounts();
 	section("attributes");
