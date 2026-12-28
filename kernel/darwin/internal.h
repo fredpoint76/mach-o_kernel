@@ -89,6 +89,7 @@ const struct darwin_mach_ops *darwin_mach_ops_get(void);
 struct darwin_workq_items {
 	unsigned int		first;
 	unsigned int		count;
+	unsigned int		cooperative;	/* how many of them are */
 	u64			item[WORKQ_MAX_ITEMS];
 };
 

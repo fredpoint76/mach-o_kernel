@@ -58,11 +58,13 @@
 #define FEATURE_MAINTENANCE	0x10		/* that quality of service */
 #define FEATURE_KEVENT		0x40		/* threads that come with events */
 #define FEATURE_WORKLOOP	0x80
+#define FEATURE_COOPERATIVE	0x100		/* since macOS 12: its own requests */
 #define FEATURE_DEFAULT_QOS	0x40000000
 
 #define FEATURES		(FEATURE_DISPATCH | FEATURE_FINE_PRIORITY | FEATURE_CTL | \
 				 FEATURE_SET_SELF | FEATURE_MAINTENANCE | FEATURE_KEVENT | \
-				 FEATURE_WORKLOOP | FEATURE_DEFAULT_QOS)
+				 FEATURE_WORKLOOP | FEATURE_DEFAULT_QOS | \
+				 (IS_ENABLED(CONFIG_DARWIN_MACOS14) ? FEATURE_COOPERATIVE : 0))
 
 /* Commands of bsdthread_ctl() */
 #define CTL_OVERRIDE_START	0x40
@@ -74,6 +76,8 @@
 #define CTL_ASYNC_OVERRIDE_RESET 0x402
 #define CTL_MAX_PARALLELISM	0x800
 #define CTL_ALLOW_KILL		0x1000
+#define CTL_APPLY_ATTR		0x2000
+#define CTL_ALLOW_SIGNALS	0x4000
 
 /* Flags of CTL_SET_SELF */
 #define SELF_QOS		0x01
@@ -85,6 +89,7 @@
 /* Flags of CTL_MAX_PARALLELISM */
 #define PARALLELISM_LOGICAL	0x1
 #define PARALLELISM_REALTIME	0x2
+#define PARALLELISM_CLUSTER	0x4		/* processors that share something */
 
 /*
  * A priority, since OS X 10.10: a bit for the quality of service, and how far
@@ -113,6 +118,7 @@ enum qos {
 #define WORKQ_SETCONC		8
 #define WORKQ_NEW_INTERFACE	0x10
 #define WORKQ_REQUEST_THREADS	0x20
+#define WORKQ_REQUEST_COOPERATIVE 0x30
 #define WORKQ_KEVENT_RETURN	0x40
 #define WORKQ_MANAGER_PRIORITY	0x80
 #define WORKQ_WORKLOOP_RETURN	0x100
@@ -125,6 +131,7 @@ enum qos {
 #define UPCALL_REUSE		0x00020000
 #define UPCALL_NEW_INTERFACE	0x00040000
 #define UPCALL_DATA_SET		0x00200000	/* as for THREAD_DATA_SET */
+#define UPCALL_COOPERATIVE	0x01000000
 
 #define UPCALL_EXIT		(-1)		/* a number of events: end the thread */
 
@@ -657,6 +664,11 @@ static void workq_take(struct darwin_workq *wq, struct workq_thread *t)
 			continue;
 		if (wq->requests) {
 			t->item = request_item(i);
+			/* The other ones come first */
+			if (items->cooperative == items->count) {
+				t->item |= UPCALL_COOPERATIVE;
+				items->cooperative--;
+			}
 		} else {
 			t->item = items->item[items->first];
 			items->first = (items->first + 1) % WORKQ_MAX_ITEMS;
@@ -902,8 +914,13 @@ static int workq_add(struct darwin_process *process, bool abi32, u64 item,
 /*
  * Since OS X 10.10. A request that cannot have a thread now is not an error: it
  * waits for one that is done, or for the next call.
+ *
+ * Since macOS 12, the ones for the tasks of Swift are cooperative: there are as many
+ * threads as processors for them, and each has to know that it is one, to look for
+ * work in the right place.
  */
-static int workq_request(struct darwin_process *process, u32 count, u32 priority)
+static int workq_request(struct darwin_process *process, u32 count, u32 priority,
+			 bool cooperative)
 {
 	struct darwin_workq *wq = &process->workq;
 	enum qos qos = priority_qos(priority);
@@ -911,6 +928,10 @@ static int workq_request(struct darwin_process *process, u32 count, u32 priority
 	int ret;
 
 	if (!count || count > U16_MAX || !qos)
+		return -EINVAL;
+	if (cooperative && count > 1)
+		return -EOPNOTSUPP;
+	if (cooperative && (priority & PRIORITY_OVERCOMMIT))
 		return -EINVAL;
 	queue = qos_queue(qos);
 	WRITE_ONCE(wq->requests, true);
@@ -925,6 +946,8 @@ static int workq_request(struct darwin_process *process, u32 count, u32 priority
 		return 0;
 	scoped_guard(spinlock_irq, &wq->lock) {
 		wq->items[queue].count += count;
+		if (cooperative)
+			wq->items[queue].cooperative += count;
 		wq->nr_items += count;
 	}
 	ret = workq_run(process, false);
@@ -936,6 +959,8 @@ static int workq_request(struct darwin_process *process, u32 count, u32 priority
 	if (wq->nr_threads || wq->items[queue].count < count)
 		return 0;
 	wq->items[queue].count -= count;
+	if (cooperative)
+		wq->items[queue].cooperative -= count;
 	wq->nr_items -= count;
 	return ret;
 }
@@ -1376,7 +1401,9 @@ s64 darwin_workq_kernreturn(struct darwin_call *call)
 	case WORKQ_WORKLOOP_RETURN:
 		return workq_return(call);
 	case WORKQ_REQUEST_THREADS:
-		return workq_request(process, count, priority);
+		return workq_request(process, count, priority, false);
+	case WORKQ_REQUEST_COOPERATIVE:
+		return workq_request(process, count, priority, true);
 	case WORKQ_MANAGER_PRIORITY:
 		return (count & PRIORITY_SCHED) || priority_qos(count) ? 0 : -EINVAL;
 	case WORKQ_SHOULD_NARROW:
@@ -1493,8 +1520,11 @@ s64 darwin_bsdthread_ctl(struct darwin_call *call)
 	case CTL_SET_SELF:
 		return thread_set_self(arg1, arg3);
 	case CTL_MAX_PARALLELISM:
-		if (arg3 || (arg2 & ~(PARALLELISM_LOGICAL | PARALLELISM_REALTIME)))
+		if (arg3 || (arg2 & ~(PARALLELISM_LOGICAL | PARALLELISM_REALTIME |
+				      PARALLELISM_CLUSTER)))
 			return -EINVAL;
+		if (arg2 & PARALLELISM_CLUSTER)
+			return -EOPNOTSUPP;
 		/* A quality of service here, not a priority */
 		if (arg2 & PARALLELISM_REALTIME ? arg1 : !arg1 || arg1 >= NR_QOS)
 			return -EINVAL;
@@ -1503,6 +1533,8 @@ s64 darwin_bsdthread_ctl(struct darwin_call *call)
 		return arg2 || arg3 ? -EINVAL : 0;
 	case CTL_ASYNC_OVERRIDE_ADD:
 	case CTL_ASYNC_OVERRIDE_RESET:
+	case CTL_APPLY_ATTR:
+	case CTL_ALLOW_SIGNALS:
 		return -EOPNOTSUPP;
 	}
 	return -EINVAL;
