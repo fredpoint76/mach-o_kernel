@@ -68,6 +68,7 @@ struct psynch {
 	enum psynch_type	type;
 	struct list_head	waiters;	/* by ticket, unless first fit */
 	bool			has_pass;
+	u32			passes;		/* how many, for a first fit mutex */
 	u32			pass;		/* ticket; for a condition, the last one */
 	bool			counting;	/* the counters below are valid */
 	u32			asked;		/* L of a condition */
@@ -240,6 +241,11 @@ static int psynch_wait(struct darwin_process *process, struct psynch_waiter *wai
 /*
  * A mutex goes to the ticket that follows @ugen, or to anyone if it is a first
  * fit one. Returns what the unlocking thread has to know.
+ *
+ * With the first fit mutexes of Mac OS X 10.7, any unlock can come here, so there is
+ * one pass at most and user space removes the one that is left over. Those of macOS
+ * 11, which are the default there, count the threads on their way: a lost pass would
+ * leave one asleep for good.
  */
 static s64 mutex_drop(struct darwin_process *process, u64 addr, u32 mgen, u32 ugen,
 		      u32 flags)
@@ -261,11 +267,17 @@ static s64 mutex_drop(struct darwin_process *process, u64 addr, u32 mgen, u32 ug
 			goto out;
 		}
 	}
-	if (first_fit) {
+	if (first_fit && DARWIN_MACOS11) {
+		/* User space only gets here when a thread is on its way: each has its own */
+		obj->passes = obj->has_pass ? obj->passes + 1 : 1;
+		obj->pass = mgen & SEQ_MASK;
+	} else if (first_fit) {
+		obj->passes = 1;
 		if (!obj->has_pass || seq_before(obj->pass, mgen))
 			obj->pass = mgen & SEQ_MASK;
 		ret = mgen | MUTEX_PASS;
 	} else {
+		obj->passes = 1;
 		obj->pass = next;
 	}
 	obj->has_pass = true;
@@ -293,7 +305,7 @@ s64 darwin_psynch_mutexwait(struct darwin_call *call)
 
 	if (obj->has_pass &&
 	    (first_fit || (waiter.ticket & SEQ_MASK) == obj->pass)) {
-		obj->has_pass = false;
+		obj->has_pass = --obj->passes;
 		waiter.ret = (waiter.ticket & SEQ_MASK) | MUTEX_KERNEL | MUTEX_LOCKED;
 		psynch_unlock(process, obj);
 		ret = 0;
