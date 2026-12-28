@@ -1722,6 +1722,9 @@ int darwin_abi_enable(void)
 	if (ret)
 		return ret;
 
+	/* What a program reserves is often much more than what it uses */
+	if (DARWIN_MACOS11)
+		current->mm->darwin_no_thp = true;
 	darwin_set_abi(true);
 	return 0;
 }

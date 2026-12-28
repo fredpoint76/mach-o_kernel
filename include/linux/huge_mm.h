@@ -379,6 +379,15 @@ static inline bool vma_thp_disabled(struct vm_area_struct *vma,
 	 */
 	if (forced_collapse)
 		return false;
+#ifdef CONFIG_DARWIN_MACOS11
+	/*
+	 * Programs of macOS reserve large areas and only use a little of them,
+	 * and a huge page takes 32M when pages have 16K. This is not one of the
+	 * flags below because Linux programs would inherit it on exec.
+	 */
+	if (vma->vm_mm->darwin_no_thp)
+		return true;
+#endif
 	return mm_flags_test(MMF_DISABLE_THP_EXCEPT_ADVISED, vma->vm_mm);
 }
 

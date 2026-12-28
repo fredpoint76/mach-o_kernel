@@ -1415,6 +1415,8 @@ struct mm_struct {
 		/* Where the dynamic linker of Darwin lists the libraries */
 		unsigned long darwin_dyld_info;
 		unsigned long darwin_dyld_info_size;
+		/* No huge pages unless advised. Kept by fork, but not by exec. */
+		bool darwin_no_thp;
 #endif
 #ifdef CONFIG_PREEMPT_RT
 		struct rcu_head delayed_drop;
