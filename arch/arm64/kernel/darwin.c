@@ -13,6 +13,8 @@
 #include <linux/cpufeature.h>
 #include <linux/darwin.h>
 #include <linux/errno.h>
+#include <linux/mm.h>
+#include <linux/personality.h>
 #include <linux/prctl.h>
 #include <linux/ptrace.h>
 #include <linux/sched/signal.h>
@@ -331,3 +333,11 @@ void darwin_disable_pointer_auth(void)
 #endif
 }
 EXPORT_SYMBOL_GPL(darwin_disable_pointer_auth);
+
+void darwin_randomize_exec(void)
+{
+	if (!(current->personality & ADDR_NO_RANDOMIZE) &&
+	    READ_ONCE(randomize_va_space))
+		current->flags |= PF_RANDOMIZE;
+}
+EXPORT_SYMBOL_GPL(darwin_randomize_exec);

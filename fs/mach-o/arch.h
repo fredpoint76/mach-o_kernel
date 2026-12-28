@@ -145,6 +145,7 @@ static inline void macho_arch_start_thread(struct pt_regs *regs,
 
 #elif defined(CONFIG_ARM64)
 
+# include <linux/random.h>
 # include <asm/elf.h>
 
 static inline bool macho_arch_apple_strings(void)
@@ -168,6 +169,9 @@ static inline void macho_arch_set_personality(bool is64)
 {
 	clear_thread_flag(TIF_32BIT);
 	current->personality &= ~READ_IMPLIES_EXEC;
+# ifdef CONFIG_DARWIN_SYSCALLS
+	darwin_randomize_exec();
+# endif
 }
 
 static inline void macho_arch_setup_exec(void)
@@ -179,7 +183,12 @@ static inline void macho_arch_setup_exec(void)
 
 static inline unsigned long macho_arch_stack_top(bool is64)
 {
-	return STACK_TOP;
+	unsigned long gap = 0;
+
+	/* randomize_stack_top() is not for modules */
+	if (current->flags & PF_RANDOMIZE)
+		gap = (get_random_long() & STACK_RND_MASK) << PAGE_SHIFT;
+	return STACK_TOP - gap;
 }
 
 static inline void macho_arch_start_thread(struct pt_regs *regs,

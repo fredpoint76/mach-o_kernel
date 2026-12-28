@@ -131,6 +131,12 @@ static inline void darwin_set_dyld_info(unsigned long address, unsigned long siz
  * cache has no signed pointers either, so this is for arm64e programs too.
  */
 void darwin_disable_pointer_auth(void);
+
+/*
+ * Choose random addresses for the stack, the dynamic linker and the shared cache
+ * of the new program, if the system does. Call it before setup_new_exec().
+ */
+void darwin_randomize_exec(void);
 #endif
 
 int darwin_mach_register(const struct darwin_mach_ops *ops);
