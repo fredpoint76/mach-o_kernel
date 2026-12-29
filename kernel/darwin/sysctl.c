@@ -25,10 +25,8 @@
 #include <linux/uaccess.h>
 #include <linux/utsname.h>
 
-#include <asm/darwin.h>
-#ifdef CONFIG_DARWIN_MACOS11
 #include <asm/cpufeature.h>
-#endif
+#include <asm/darwin.h>
 #include <crypto/sha2.h>
 
 #include <generated/utsrelease.h>
@@ -153,6 +151,14 @@ enum {
 	D_HW_NEON		= HW(AUTO(11)),
 	D_HW_CRC32		= HW(AUTO(12)),
 	D_HW_ATOMICS		= HW(AUTO(13)),
+	D_HW_MMX		= HW(AUTO(14)),
+	D_HW_SSE		= HW(AUTO(15)),
+	D_HW_SSE2		= HW(AUTO(16)),
+	D_HW_SSE3		= HW(AUTO(17)),
+	D_HW_SSSE3		= HW(AUTO(18)),
+	D_HW_SSE4_1		= HW(AUTO(19)),
+	D_HW_SSE4_2		= HW(AUTO(20)),
+	D_HW_X86_64		= HW(AUTO(21)),
 };
 
 enum kind {
@@ -209,6 +215,16 @@ static const struct darwin_sysctl {
 	{ "hw.optional.neon",		D_HW_NEON,		KIND_INT },
 	{ "hw.optional.armv8_crc32",	D_HW_CRC32,		KIND_INT },
 	{ "hw.optional.armv8_1_atomics", D_HW_ATOMICS,		KIND_INT },
+#endif
+#ifdef CONFIG_X86
+	{ "hw.optional.mmx",		D_HW_MMX,		KIND_INT },
+	{ "hw.optional.sse",		D_HW_SSE,		KIND_INT },
+	{ "hw.optional.sse2",		D_HW_SSE2,		KIND_INT },
+	{ "hw.optional.sse3",		D_HW_SSE3,		KIND_INT },
+	{ "hw.optional.supplementalsse3", D_HW_SSSE3,		KIND_INT },
+	{ "hw.optional.sse4_1",		D_HW_SSE4_1,		KIND_INT },
+	{ "hw.optional.sse4_2",		D_HW_SSE4_2,		KIND_INT },
+	{ "hw.optional.x86_64",		D_HW_X86_64,		KIND_INT },
 #endif
 	{ "vfs.generic.noremotehang",	D_VFS_NOREMOTEHANG,	KIND_HINT },
 	{ "vm.loadavg",			D_VM_LOADAVG,		KIND_STRUCT },
@@ -358,6 +374,28 @@ static u64 get_number(u32 id)
 		return cpu_have_named_feature(CRC32);
 	case D_HW_ATOMICS:
 		return cpu_have_named_feature(ATOMICS);
+#endif
+#ifdef CONFIG_X86
+	/*
+	 * Without sse3, the rate converter of CoreAudio in Mac OS X 10.7 never
+	 * ends. Without x86_64, LaunchServices refuses 64-bit applications.
+	 */
+	case D_HW_MMX:
+		return boot_cpu_has(X86_FEATURE_MMX);
+	case D_HW_SSE:
+		return boot_cpu_has(X86_FEATURE_XMM);
+	case D_HW_SSE2:
+		return boot_cpu_has(X86_FEATURE_XMM2);
+	case D_HW_SSE3:
+		return boot_cpu_has(X86_FEATURE_XMM3);
+	case D_HW_SSSE3:
+		return boot_cpu_has(X86_FEATURE_SSSE3);
+	case D_HW_SSE4_1:
+		return boot_cpu_has(X86_FEATURE_XMM4_1);
+	case D_HW_SSE4_2:
+		return boot_cpu_has(X86_FEATURE_XMM4_2);
+	case D_HW_X86_64:
+		return IS_ENABLED(CONFIG_X86_64);
 #endif
 	}
 	/* Including the PowerPC emulation (D_KERN_CLASSIC), which is not in use */

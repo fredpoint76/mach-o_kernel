@@ -821,6 +821,17 @@ static void test_sysctl(void)
 	size = 4;
 	check("hw.cputype", sysctl_name("hw.cputype", &value, &size), 0);
 	check("cputype", value, CPU_TYPE);
+#if defined(__x86_64__) || defined(__i386__)
+	/* CoreAudio and LaunchServices need these two */
+	size = 4;
+	check("hw.optional.sse3", sysctl_name("hw.optional.sse3", &value, &size), 0);
+	check("sse3", value, 1);
+	size = 4;
+	check("hw.optional.x86_64", sysctl_name("hw.optional.x86_64", &value, &size), 0);
+	/* an i386 test can also run on an i386 kernel */
+	if (sizeof(long) == 8)
+		check("x86_64", value, 1);
+#endif
 	size = 4;
 	check("kern.wq_max_threads", sysctl_name("kern.wq_max_threads", &value, &size), 0);
 	check("threads", value, 512);
