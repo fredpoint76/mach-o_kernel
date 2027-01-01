@@ -1759,11 +1759,40 @@ static void test_region14(const char *path, const char *path2)
 	OK("unlink", 0, 10, P(path2));
 }
 
+/* No event ever comes, but the services that want them start */
+static void test_fsevents(void)
+{
+	static u8 wanted[11];
+	struct {
+		u64 events;
+		int count, depth;
+		u64 fd;
+	} clone = { (unsigned long)wanted, sizeof(wanted), 4096, 0 };
+	int fd, stream = -1;
+	char c;
+
+	clone.fd = (unsigned long)&stream;
+	fd = SYS(5, P("/dev/fsevents"), 0L);
+	check("open /dev/fsevents", trap_cf, 0);
+	OK("FSEVENTS_CLONE", 0, 54, CARG(fd), 0x80187301L, P(&clone));
+	check("stream of events", stream > fd, 1);
+	OK("FSEVENTS_WANT_COMPACT_EVENTS", 0, 54, CARG(stream), 0x20007365L, 0L);
+	OK("FSEVENTS_WANT_EXTENDED_INFO", 0, 54, CARG(stream), 0x20007366L, 0L);
+	OK("FSEVENTS_DEVICE_FILTER", 0, 54, CARG(stream), 0x800c7364L, P(&clone));
+	OK("do not wait", 0, 92, CARG(stream), 4L, 4L);
+	FAIL("no event", 35, 3, CARG(stream), P(&c), 1L);
+	clone.count = 0;
+	FAIL("FSEVENTS_CLONE, no list", 22, 54, CARG(fd), 0x80187301L, P(&clone));
+	SYS(6, CARG(stream));
+	SYS(6, CARG(fd));
+}
+
 static void test_macos11(void)
 {
 	int pid;
 
 	section("calls of macOS 11");
+	test_fsevents();
 	test_at_calls();
 	test_bulk();
 	test_guards();

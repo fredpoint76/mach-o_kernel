@@ -3512,10 +3512,61 @@ static void test_mounts(void)
 	for (int i = 0; i < count; i++)
 		small += same((char *)list[i] + 88, "/tmp") && same((char *)list[i] + 72, "tmpfs");
 	check("/tmp", small, 1);
+	small = 0;
+	for (int i = 0; i < count; i++)
+		small += same((char *)list[i] + 88, "/bound");
+	check("second mount of a file system", small, 0);
 	OK("getfsstat64, cut", 1, 347, P(list), 2168L + 100, 2L);
 	FAIL("getfsstat64, bad address", 14, 347, 1L, 2168L, 2L);
 	OK("getfsstat", count, 18, P(list), CARG(sizeof(list)), 2L);
 	check("root", same((char *)list + (sizeof(long) == 4 ? 75 : 119), "/"), 1);
+}
+
+/* What -[NSFileManager replaceItemAtURL:] calls */
+static void test_access_extended(void)
+{
+	struct {
+		struct { u32 name, flags, pad[2]; } entries[6];
+		char names[64];
+	} ask = { {
+		{ 96, 0 }, { 0, 4 }, { 0, 1 << 9 | 1 << 12 }, { 96 + 16, 0 }, { 96 + 32, 1 << 12 },
+		{ 0, 1 << 10 },
+	}, "/tmp/acc" };
+	int results[6], i, pid;
+
+	for (i = 0; i < 9; i++) {
+		ask.names[16 + i] = "/nothing"[i];
+		ask.names[32 + i] = ask.names[i];
+	}
+	i = SYS(5, P("/tmp/acc"), 0x201L, 0600L);
+	SYS(6, CARG(i));
+	OK("access_extended", 0, 284, P(&ask), CARG(sizeof(ask)), P(results), 0L);
+	for (i = 0; i < 6; i++)
+		check("access_extended, root", results[i], i == 3 ? 2 : 0);
+	pid = do_fork();
+	if (!pid) {
+		SYS(23, 10L);
+		SYS(284, P(&ask), CARG(sizeof(ask)), P(results), 0L);
+		if (trap_cf)
+			SYS(1, 1L);
+		/* It can be seen, but not read, nor deleted from a directory of root */
+		SYS(1, !results[0] && results[1] == 13 && results[2] == 13 &&
+		    results[3] == 2 && results[4] && results[5] == 13 ? 0L : 2L);
+	}
+	i = -1;
+	SYS(7, CARG(pid), P(&i), 0L, 0L);
+	check("access_extended, other user", i, 0);
+	FAIL("access_extended, too large", 12, 284, P(&ask), 16385L, P(results), 0L);
+	FAIL("access_extended, too small", 22, 284, P(&ask), 17L, P(results), 0L);
+	FAIL("access_extended, bad result", 14, 284, P(&ask), CARG(sizeof(ask)), 1L, 0L);
+	FAIL("access_extended, bad entries", 14, 284, 1L, CARG(sizeof(ask)), P(results), 0L);
+	ask.entries[1].name = 16;
+	FAIL("access_extended, name in an entry", 22, 284, P(&ask), CARG(sizeof(ask)),
+	     P(results), 0L);
+	ask.entries[1].name = 0;
+	ask.entries[0].name = 0;
+	FAIL("access_extended, no first name", 22, 284, P(&ask), CARG(sizeof(ask)), P(results), 0L);
+	SYS(10, P("/tmp/acc"));
 }
 
 struct attrlist {
@@ -4564,6 +4615,7 @@ static void run(const char *name, long (*fn)(long nr, ...))
 	test_waitid();
 	section("mounts");
 	test_mounts();
+	test_access_extended();
 	section("attributes");
 	test_attributes();
 	section("setting attributes");

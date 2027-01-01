@@ -198,7 +198,8 @@ EXPORT_SYMBOL_GPL(darwin_audit_ids);
 
 /*
  * Like the start time, this tells apart processes that had the same pid one after
- * the other. Like self_exec_id, it changes with the program.
+ * the other. Like self_exec_id, it changes with the program. libxpc stops the
+ * program if it is negative.
  */
 u32 darwin_pid_version(struct task_struct *task)
 {
@@ -207,7 +208,8 @@ u32 darwin_pid_version(struct task_struct *task)
 	guard(rcu)();
 	leader = task->group_leader;
 
-	return (hash_64(leader->start_time, 32) + (u32)READ_ONCE(leader->self_exec_id)) ?: 1;
+	return ((hash_64(leader->start_time, 32) + (u32)READ_ONCE(leader->self_exec_id)) &
+		S32_MAX) ?: 1;
 }
 EXPORT_SYMBOL_GPL(darwin_pid_version);
 

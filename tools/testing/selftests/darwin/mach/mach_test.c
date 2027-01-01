@@ -857,6 +857,11 @@ static void test_port_state(void)
 	check("set_attributes, too much", RPC(task, 3218, port, 1, 1, 1025), 18);
 	check("set_attributes, nothing", RPC(task, 3218, port, 1, 0), 5);
 	check("set_attributes, unknown", RPC(task, 3218, port, 9, 1, 1), 4);
+	/* What HIToolbox sets for the port of the events */
+	for (i = 4; i <= 6; i++) {
+		check("set_attributes, priority", RPC(task, 3218, port, i, 0), 0);
+		check("set_attributes, send right", RPC(task, 3218, task, i, 0), 17);
+	}
 	check("set_attributes, bad count", RPC(task, 3218, port, 1, 2, 1), -304);
 
 	check("thread_policy", RPC(MACH(27), 3616, 1, 1, 31, 0), 0);
@@ -1727,8 +1732,11 @@ static void test_processes(void)
 		name = bootstrap();
 		msg = (struct msg){ .bits = COPY_SEND | MAKE_SEND_ONCE << 8, .remote = name,
 				    .local = reply_port, .id = 100 };
-		if (mach_msg(&msg, SEND_MSG | RCV_MSG, 24, sizeof(msg), reply_port, 0))
+		if (mach_msg(&msg, SEND_MSG | RCV_MSG | 3 << 24, 24, sizeof(msg), reply_port, 0))
 			do_exit(1);
+		/* Whoever has the bootstrap port is process 1 for the others */
+		if (msg.body[20] != 1)
+			do_exit(6);
 		/* Semaphores, then the port of the parent */
 		if (msg.id != 200 || !(msg.bits & COMPLEX))
 			do_exit(2);
@@ -1742,6 +1750,7 @@ static void test_processes(void)
 	check("request", receive(port, 3 << 24, sizeof(in), 0), 0);
 	check("request id", in.id, 100);
 	check("request pid", in.body[10], pid);
+	check("request pid version, sign", in.body[12] >> 31, 0);
 	msg = (struct msg){ .bits = MOVE_SEND_ONCE | COMPLEX, .remote = in.remote, .id = 200,
 			    .body = { 3, sem, 0, COPY_SEND << 16, done, 0, COPY_SEND << 16,
 				      old, 0, COPY_SEND << 16 } };
@@ -2845,6 +2854,22 @@ static void test_shared_memory(void)
 	check("new memory", r[2 * PAGE / 4 - 1], 0);
 	RPC(task, VM_DEALLOCATE, ADDR(r), ADDR(2 * PAGE));
 	RPC(task, 3205, part);
+	/* Where the data is in its page is kept, for who asks for it */
+	part = memory_entry(p + 5, 0x40, 0x100003, 0, 0);
+	check("entry size from the data", ENTRY_SIZE, PAGE - 20);
+	check("map at the data",
+	      RPC_RIGHT(task, VM_MAP, COPY_SEND, part, ADDR(0), ADDR(0x40), ADDR(0),
+			0x100001, ADDR(0), 0, 3, 3, 1), 0);
+	r = (u32 *)RESULT_ADDR;
+	check("address of the data", (unsigned long)r % PAGE, 20);
+	check("the data", r[0], 5);
+	RPC(task, VM_DEALLOCATE, ADDR(r), ADDR(0x40));
+	r = map_entry(task, part, PAGE, 0, 0, 3, 3, 0);
+	check("address of the page", (unsigned long)r % PAGE, 0);
+	check("the page", r[5], 5);
+	RPC(task, VM_DEALLOCATE, ADDR(r), ADDR(PAGE));
+	RPC(task, 3205, part);
+	memory_entry(0, PAGE, 0x120003, 0, 4);
 	memory_entry((void *)PAGE, PAGE, 3, 0, 1);
 	memory_entry(p, 0, 3, 0, 4);
 	memory_entry(p, PAGE, 0x800003, 0, 18);
@@ -3192,6 +3217,16 @@ static void test_task_name(void)
 	check("task name type", port_type(name), TYPE(SEND));
 	check("task name is another port", name != task, 1);
 	check("task name, no control", RPC(name, 3204, 1), 4);
+	check("identity token", RPC(task, 3457), 0);
+	check("identity token, same process", RESULT_PORT, name);
+	RPC(task, 3206, name);
+	check("port of a token, name", RPC(name, 3458, 3), 0);
+	check("port of a token, name", RESULT_PORT, name);
+	RPC(task, 3206, name);
+	check("port of a token, control", RPC(name, 3458, 0), 0);
+	check("port of a token, control", RESULT_PORT, task);
+	RPC(task, 3206, task);
+	check("port of a token, unknown", RPC(name, 3458, 4), 4);
 	check("task name, no pid", MACH(46, (long)name, P(&pid)), 5);
 	check("task name, no process", MACH(44, (long)task, 99999L, P(&other)), 5);
 	check("task name, null", other, 0);
@@ -3201,7 +3236,11 @@ static void test_task_name(void)
 	if (!child) {
 		start_task();
 		UNIX(3, (long)end[0], P(&name), 1L);
+		/* A token from root does not give control to others */
+		MACH(44, (long)task, (long)UNIX(39), P(&other));
 		UNIX(23, 1000L);
+		if (RPC(other, 3458, 3) || RESULT_PORT != other || RPC(other, 3458, 0) != 53)
+			do_exit(2);
 		do_exit(MACH(44, (long)task, (long)UNIX(39), P(&name)) == 5 && !name ? 0 : 1);
 	}
 	check("task name of a child", MACH(44, (long)task, (long)child, P(&other)), 0);
@@ -3242,7 +3281,7 @@ static void test_random(void)
 	static const u32 ids[] = { 200, 206, 1000, 3201, 3204, 3205, 3206, 3207, 3208, 3214,
 				   3211, 3212, 3213, 3213, 3213, 3217, 3218, 3226, 3227, 3228, 3229,
 				   3240, 3241, 3242, 3403, 3403, 3404, 3409, 3410, 3414, 3418,
-				   3419, 3455,
+				   3419, 3455, 3457, 3458,
 				   3616, VM_ALLOCATE, VM_PROTECT, VM_MAP };
 	u32 words[16], i, j, n;
 	struct msg msg;

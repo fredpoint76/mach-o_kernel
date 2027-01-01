@@ -333,6 +333,7 @@ s64 darwin_fstatfs(struct darwin_call *call);
 s64 darwin_statfs64(struct darwin_call *call);
 s64 darwin_fstatfs64(struct darwin_call *call);
 s64 darwin_getfsstat(struct darwin_call *call);
+s64 darwin_access_extended(struct darwin_call *call);
 s64 darwin_getfsstat64(struct darwin_call *call);
 s64 darwin_getattrlist(struct darwin_call *call);
 s64 darwin_getattrlist_at(struct darwin_call *call, int dfd);
@@ -918,5 +919,11 @@ void darwin_to_linux_termios(struct ktermios *out,
 			     const struct darwin_termios64 *in);
 size_t darwin_fill_stat(union darwin_stat_buf *buf, const struct kstat *stat,
 			bool abi32, bool ino64);
+
+/* ioctl() of /dev/fsevents */
+#define D_FSEVENTS_CLONE	0x80187301U
+#define D_FSEVENTS_FILTER	0x800c7364U
+#define D_FSEVENTS_COMPACT	0x20007365U
+#define D_FSEVENTS_EXTENDED	0x20007366U
 
 #endif /* _KERNEL_DARWIN_INTERNAL_H */

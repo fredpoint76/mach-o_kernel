@@ -310,10 +310,25 @@ static bool is_covered(const struct path *mounted)
 }
 
 /*
+ * Whether one of the mounts before this one shows the same file system: there is
+ * no such thing as a bind mount on macOS, where libCarbonCore stops the program
+ * if two volumes have the same device number.
+ */
+static bool is_shown(const struct path *paths, const struct path *mounted)
+{
+	for (; paths != mounted; paths++)
+		if (paths->mnt->mnt_sb->s_dev == mounted->mnt->mnt_sb->s_dev &&
+		    !is_covered(paths))
+			return true;
+	return false;
+}
+
+/*
  * getfsstat(struct statfs *buf, int size, int flags)
  *
  * What is mounted, starting with the root of the process. Without a buffer, only
- * their number. Programs do not expect to find the same place twice.
+ * their number. Programs do not expect to find the same place or the same file
+ * system twice.
  */
 static s64 getfsstat(struct darwin_call *call, bool wide)
 {
@@ -334,7 +349,7 @@ static s64 getfsstat(struct darwin_call *call, bool wide)
 	for (const struct path *path = paths; path->mnt; path++) {
 		s64 ret = 0;
 
-		if (is_covered(path))
+		if (is_covered(path) || is_shown(paths, path))
 			continue;
 		if (call->args[0]) {
 			if (count == max)
@@ -836,4 +851,177 @@ s64 darwin_fileport_makefd(struct darwin_call *call)
 	ret = receive_fd(file, NULL, O_CLOEXEC);
 	fput(file);
 	return ret;
+}
+
+/* Several questions about what the process can do with files */
+
+struct access_entry {
+	u32	name;		/* From the start of the entries, 0 for the same file */
+	u32	flags;
+	u32	pad[2];
+};
+
+#define ACCESS_MAX_SIZE		SZ_16K
+#define ACCESS_MAX_ENTRIES	100
+
+/* Either the flags of access() or these ones */
+#define ACCESS_READ		BIT(9)
+#define ACCESS_WRITE		BIT(10)
+#define ACCESS_EXECUTE		BIT(11)
+#define ACCESS_DELETE		BIT(12)
+#define ACCESS_APPEND		BIT(13)
+#define ACCESS_REMOVE_FILE	BIT(14)
+#define ACCESS_READ_ATTRS	BIT(15)
+#define ACCESS_WRITE_ATTRS	BIT(16)
+#define ACCESS_READ_XATTRS	BIT(17)
+#define ACCESS_WRITE_XATTRS	BIT(18)
+#define ACCESS_READ_PERMS	BIT(19)
+#define ACCESS_WRITE_PERMS	BIT(20)
+#define ACCESS_CHOWN		BIT(21)
+#define ACCESS_EXTENDED		GENMASK(21, 9)
+
+/* As for access(), what counts is who started the program */
+static const struct cred *use_real_ids(void)
+{
+	struct cred *cred = prepare_creds();
+
+	if (!cred)
+		return NULL;
+	cred->fsuid = cred->uid;
+	cred->fsgid = cred->gid;
+	if (uid_eq(cred->uid, make_kuid(cred->user_ns, 0)))
+		cred->cap_effective = cred->cap_permitted;
+	else
+		cap_clear(cred->cap_effective);
+	return override_creds(cred);
+}
+
+static int may_delete_path(const struct path *path)
+{
+	const struct mnt_idmap *idmap = mnt_idmap(path->mnt);
+	struct dentry *parent;
+	int ret;
+
+	if (path->dentry == path->mnt->mnt_root)
+		return -EBUSY;
+	parent = dget_parent(path->dentry);
+	ret = inode_permission(idmap, d_inode(parent), MAY_WRITE | MAY_EXEC);
+	if (!ret && check_sticky(idmap, d_inode(parent), d_inode(path->dentry)))
+		ret = -EPERM;
+	dput(parent);
+	return ret;
+}
+
+static int check_access(const struct path *path, u32 flags)
+{
+	struct inode *inode = d_inode(path->dentry);
+	int mask = 0, ret;
+
+	if (!(flags & ACCESS_EXTENDED)) {
+		mask = flags & (MAY_READ | MAY_WRITE | MAY_EXEC);
+	} else {
+		if (flags & (ACCESS_READ | ACCESS_READ_XATTRS))
+			mask |= MAY_READ;
+		if (flags & (ACCESS_WRITE | ACCESS_APPEND | ACCESS_REMOVE_FILE |
+			     ACCESS_WRITE_XATTRS))
+			mask |= MAY_WRITE;
+		if (flags & ACCESS_EXECUTE)
+			mask |= MAY_EXEC;
+	}
+	if (mask & MAY_EXEC && S_ISREG(inode->i_mode) && path_noexec(path))
+		return -EACCES;
+	if (mask) {
+		ret = path_permission(path, mask | MAY_ACCESS);
+		if (ret)
+			return ret;
+	}
+	if (!(flags & ACCESS_EXTENDED))
+		flags = 0;
+	if (flags & (ACCESS_WRITE_ATTRS | ACCESS_WRITE_PERMS) &&
+	    !inode_owner_or_capable(mnt_idmap(path->mnt), inode))
+		return -EPERM;
+	if (flags & ACCESS_CHOWN &&
+	    !capable_wrt_inode_uidgid(mnt_idmap(path->mnt), inode, CAP_CHOWN))
+		return -EPERM;
+	if (flags & ACCESS_DELETE) {
+		ret = may_delete_path(path);
+		if (ret)
+			return ret;
+	}
+	if ((mask & MAY_WRITE && !special_file(inode->i_mode)) ||
+	    flags & (ACCESS_WRITE_ATTRS | ACCESS_WRITE_PERMS | ACCESS_CHOWN | ACCESS_DELETE))
+		if (__mnt_is_readonly(path->mnt))
+			return -EROFS;
+	return 0;
+}
+
+/* The names follow the entries, in any order. Returns the number of entries. */
+static int count_entries(const struct access_entry *entries, size_t size)
+{
+	size_t max = (size - 2) / sizeof(*entries), count = max;
+
+	for (size_t i = 0; i < count; i++) {
+		size_t end = entries[i].name / sizeof(*entries);
+
+		if (!end && i)
+			continue;
+		if (end <= i || end > max || entries[i].name >= size)
+			return -EINVAL;
+		count = min(count, end);
+	}
+	return count > ACCESS_MAX_ENTRIES ? -ENOMEM : count;
+}
+
+/* Whether the error is an answer, and not one of the whole call */
+static bool is_answer(int err)
+{
+	return !err || err == -ENOENT || err == -EACCES || err == -EPERM || err == -ENOTDIR;
+}
+
+/*
+ * access_extended(struct accessx_descriptor *entries, size_t size, int *results,
+ *		   uid_t unused)
+ *
+ * What accessx_np() calls, with one error for each entry.
+ */
+s64 darwin_access_extended(struct darwin_call *call)
+{
+	struct access_entry *entries __free(kfree) = NULL;
+	s32 results[ACCESS_MAX_ENTRIES];
+	u64 size = call->args[1];
+	const struct cred *old;
+	struct path path = {};
+	int count, err, ret = 0;
+
+	if (size > ACCESS_MAX_SIZE)
+		return -ENOMEM;
+	if (size < sizeof(*entries) + 2)
+		return -EINVAL;
+	entries = memdup_user_nul(user_ptr(call->args[0]), size - 1);
+	if (IS_ERR(entries))
+		return PTR_ERR(no_free_ptr(entries));
+	count = count_entries(entries, size);
+	if (count < 0)
+		return count;
+
+	old = use_real_ids();
+	if (!old)
+		return -ENOMEM;
+	for (int i = 0; i < count; i++) {
+		if (entries[i].name) {
+			path_put(&path);
+			path = (struct path){};
+			ret = kern_path((char *)entries + entries[i].name, LOOKUP_FOLLOW, &path);
+			if (!is_answer(ret))
+				break;
+		}
+		err = ret ?: check_access(&path, entries[i].flags);
+		results[i] = err ? darwin_errno(-err) : 0;
+	}
+	path_put(&path);
+	put_cred(revert_creds(old));
+	if (!is_answer(ret))
+		return ret;
+	return copy_to_user(user_ptr(call->args[2]), results, count * sizeof(*results)) ?
+		-EFAULT : 0;
 }

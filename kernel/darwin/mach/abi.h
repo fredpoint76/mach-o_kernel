@@ -123,6 +123,9 @@
 #define MACH_PORT_RECEIVE_STATUS		2
 #define MACH_PORT_RECEIVE_STATUS_COUNT	10
 #define MACH_PORT_LIMITS_INFO		1
+#define MACH_PORT_TEMPOWNER		4	/* These three only to set them */
+#define MACH_PORT_IMPORTANCE_RECEIVER	5
+#define MACH_PORT_DENAP_RECEIVER	6
 #define MACH_PORT_GUARD_INFO		8	/* Only to check it */
 #define MACH_PORT_GUARD_INFO_COUNT	2
 /* The longest of them, in words */
@@ -286,6 +289,10 @@ struct mig_ndr_record {
 #define MACH_NOTIFY_SEND_ONCE		71
 #define MACH_NOTIFY_DEAD_NAME		72
 
+/* What a task port is for, from the most to the least powerful */
+#define TASK_FLAVOR_CONTROL		0
+#define TASK_FLAVOR_NAME		3
+
 /* mach_port_t of task_get_special_port() */
 #define TASK_KERNEL_PORT		1
 #define TASK_HOST_PORT			2
@@ -378,6 +385,7 @@ struct mig_ndr_record {
 #define MAP_MEM_NAMED_CREATE		0x00020000	/* New memory */
 #define MAP_MEM_PURGABLE		0x00040000
 #define MAP_MEM_NAMED_REUSE		0x00080000	/* Give the parent, if it is the same */
+#define MAP_MEM_USE_DATA_ADDR		0x00100000	/* Keep where the data is in its page */
 #define MAP_MEM_VM_COPY			0x00200000	/* What is there now */
 #define MAP_MEM_VM_SHARE		0x00400000	/* Share it, whatever it is */
 /* vm_region(): flavor, size in words, how memory is shared */

@@ -717,8 +717,26 @@ static u32 trailer_size(u32 option)
 	return sizeof(struct mach_msg_trailer);
 }
 
-static void fill_trailer(struct mach_msg_trailer *trailer, const struct mach_message *msg,
-			 u32 size)
+/*
+ * For a program, launchd is whoever receives the messages to its bootstrap
+ * port. The libraries of macOS only believe answers of process 1.
+ */
+static bool from_launchd(struct mach_space *space, const struct mach_message *msg)
+{
+	struct mach_port *port;
+	bool ret = false;
+
+	mach_lock();
+	port = space->bootstrap.port;
+	if (mach_right_valid(&space->bootstrap) && port->kind == MACH_PORT_QUEUE &&
+	    port->space && port->space != space)
+		ret = port->space->key->pids[PIDTYPE_TGID] == msg->pid;
+	mach_unlock();
+	return ret;
+}
+
+static void fill_trailer(struct mach_space *space, struct mach_msg_trailer *trailer,
+			 const struct mach_message *msg, u32 size)
 {
 	struct user_namespace *ns = current_user_ns();
 
@@ -737,7 +755,7 @@ static void fill_trailer(struct mach_msg_trailer *trailer, const struct mach_mes
 	trailer->audit[2] = trailer->sender[1];
 	trailer->audit[3] = from_kuid_munged(ns, msg->uid);
 	trailer->audit[4] = from_kgid_munged(ns, msg->gid);
-	trailer->audit[5] = pid_vnr(msg->pid);
+	trailer->audit[5] = from_launchd(space, msg) ? 1 : pid_vnr(msg->pid);
 	trailer->audit[6] = msg->asid;
 	trailer->audit[7] = msg->pid_version;
 }
@@ -1007,7 +1025,7 @@ static u32 receive(struct mach_space *space, const struct msg_args *args, ktime_
 
 	err2 = map_out_of_line(msg);
 	err = err ?: err2;
-	fill_trailer(&trailer, msg, trailer_len);
+	fill_trailer(space, &trailer, msg, trailer_len);
 	if (copy_out(msg, user, &trailer) || copy_out_aux(msg, args))
 		err = MACH_RCV_INVALID_DATA;
 	mach_message_free(msg);

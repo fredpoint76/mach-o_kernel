@@ -130,6 +130,7 @@ struct mach_port {
 					u64		offset;
 					u64		size;
 					u32		prot;	/* The most it gives */
+					u32		data;	/* Its place in the page */
 				} memory;
 				struct {
 					struct pid		*thread;

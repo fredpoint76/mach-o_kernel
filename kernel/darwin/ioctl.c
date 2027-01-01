@@ -317,6 +317,12 @@ s64 darwin_ioctl(struct darwin_call *call)
 	case D_TIOCPTYUNLK:
 	case D_TIOCPTYGNAME:
 		return ptmx_ioctl(call, cmd);
+	case D_FSEVENTS_CLONE:
+	case D_FSEVENTS_FILTER:
+	case D_FSEVENTS_COMPACT:
+	case D_FSEVENTS_EXTENDED:
+		/* See fsevents.c */
+		return linux_ioctl(call, cmd, call->args[2]);
 	case D_FIODTYPE:
 		if (DARWIN_MACOS11)
 			return device_type(call);

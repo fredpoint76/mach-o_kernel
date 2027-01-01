@@ -1531,6 +1531,7 @@ static const struct darwin_sysent darwin_sysent[] = {
 	[273]	= HANDLER("i", darwin_sem_post),
 	[282]	= HANDLER("piiip", darwin_chmod_extended),
 	[283]	= HANDLER("iiiip", darwin_fchmod_extended),
+	[284]	= HANDLER("pppi", darwin_access_extended),
 	[293]	= HANDLER("ip", darwin_identitysvc),
 	[301]	= HANDLER("piiqi", darwin_psynch_mutexwait),
 	[302]	= HANDLER("piiqi", darwin_psynch_mutexdrop),

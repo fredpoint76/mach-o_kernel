@@ -305,8 +305,20 @@ static int port_set_attributes(struct call *call)
 	struct mach_port *port;
 	int ret;
 
-	if (call->args[1] != MACH_PORT_LIMITS_INFO)
+	switch (call->args[1]) {
+	case MACH_PORT_LIMITS_INFO:
+		break;
+	case MACH_PORT_TEMPOWNER:
+	case MACH_PORT_IMPORTANCE_RECEIVER:
+	case MACH_PORT_DENAP_RECEIVER:
+		/* How messages change the priority of who gets them: they don't here */
+		mach_lock();
+		mach_port_find_receive(call->space, call->args[0], &ret);
+		mach_unlock();
+		return ret;
+	default:
 		return KERN_INVALID_ARGUMENT;
+	}
 	if (!call->args[2])
 		return KERN_FAILURE;
 	if (call->args[3] > MACH_PORT_QLIMIT_MAX)
@@ -912,6 +924,68 @@ static int task_is_self(struct call *call)
 {
 	set_result(call, READ_ONCE(call->port->space) == call->space);
 	return KERN_SUCCESS;
+}
+
+/*
+ * A process gives this port to a service, for which the port that names the
+ * process is enough: it can't be used to control it.
+ */
+static int task_create_identity_token(struct call *call)
+{
+	struct mach_space *space;
+	int ret = KERN_SUCCESS;
+
+	mach_lock();
+	space = call->port->space;
+	if (space && !space->task_name)
+		space->task_name = mach_object_create(space, MACH_PORT_TASK_NAME);
+	if (space && space->task_name)
+		set_right(call, space->task_name);
+	else
+		ret = space ? KERN_RESOURCE_SHORTAGE : KERN_INVALID_ARGUMENT;
+	mach_unlock();
+	return ret;
+}
+
+/*
+ * The port that controls the process is only for whoever could get it with
+ * task_for_pid(). There are no ports with less power.
+ */
+static int task_identity_token_get_task_port(struct call *call)
+{
+	struct task_struct *task = NULL;
+	u32 flavor = call->args[0];
+	int ret = KERN_SUCCESS;
+
+	if (flavor > TASK_FLAVOR_NAME)
+		return KERN_INVALID_ARGUMENT;
+	if (flavor == TASK_FLAVOR_NAME) {
+		mach_lock();
+		set_right(call, call->port);
+		mach_unlock();
+		return KERN_SUCCESS;
+	}
+
+	mach_lock();
+	if (call->port->space)
+		task = get_pid_task(call->port->space->key->pids[PIDTYPE_TGID], PIDTYPE_TGID);
+	mach_unlock();
+	if (!task)
+		return KERN_INVALID_ARGUMENT;
+	if (!mach_control_begin(task)) {
+		put_task_struct(task);
+		return KERN_DENIED;
+	}
+	mach_lock();
+	/* Another program in the process has other ports */
+	if (call->port->space)
+		set_right(call, call->port->space->task);
+	else
+		ret = KERN_INVALID_ARGUMENT;
+	mach_unlock();
+	mach_control_end(task);
+	put_task_struct(task);
+	return ret;
 }
 
 static int semaphore_create(struct call *call)
@@ -1542,6 +1616,10 @@ static const struct service services[] = {
 	  .handler = task_is_self, .remote = true },
 	{ 3455,	MACH_PORT_TASK_NAME,	NO_RIGHT,	0,
 	  .handler = task_is_self, .remote = true },
+	{ 3457,	MACH_PORT_TASK,		NO_RIGHT,	0,
+	  .handler = task_create_identity_token, .remote = true },
+	{ 3458,	MACH_PORT_TASK_NAME,	NO_RIGHT,	1,
+	  .handler = task_identity_token_get_task_port, .remote = true },
 	{ 3600,	MACH_PORT_THREAD,	NO_RIGHT,	0, .handler = thread_terminate },
 	{ 3603,	MACH_PORT_THREAD,	NO_RIGHT,	2, .handler = thread_get_state },
 	{ 3605,	MACH_PORT_THREAD,	NO_RIGHT,	0, .handler = thread_suspend },

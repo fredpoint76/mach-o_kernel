@@ -96,6 +96,20 @@ static int spawned(void)
 	return ret;
 }
 
+/* Its number changes */
+static void make_fsevents(void)
+{
+	FILE *list = fopen("/proc/misc", "r");
+	char name[64];
+	int minor;
+
+	while (list && fscanf(list, "%d %63s", &minor, name) == 2)
+		if (!strcmp(name, "fsevents"))
+			mknod("/dev/fsevents", S_IFCHR | 0600, makedev(10, minor));
+	if (list)
+		fclose(list);
+}
+
 int main(int argc, char **argv)
 {
 	struct dirent *entry;
@@ -114,6 +128,9 @@ int main(int argc, char **argv)
 	/* The page cache of this one works as for a file system on a disk */
 	mkdir("/ram", 0755);
 	mount("ramfs", "/ram", "ramfs", 0, NULL);
+	/* Not shown to programs, which expect one place for each file system */
+	mkdir("/bound", 0755);
+	mount("/ram", "/bound", NULL, MS_BIND, NULL);
 	mkdir("/dir", 0755);
 	mkdir("/dir/sub", 0755);
 	mount("proc", "/proc", "proc", 0, NULL);
@@ -122,6 +139,7 @@ int main(int argc, char **argv)
 	mount("devpts", "/dev/pts", "devpts", 0, "mode=620,ptmxmode=666");
 	mknod("/dev/ptmx", S_IFCHR | 0666, makedev(5, 2));
 	mknod("/dev/tty", S_IFCHR | 0666, makedev(5, 0));
+	make_fsevents();
 	fd = open("/darwin_test.ko", O_RDONLY);
 	if (fd < 0 || syscall(SYS_finit_module, fd, "", 0)) {
 		printf("not ok darwin_test.ko: %s%s\n", strerror(errno),

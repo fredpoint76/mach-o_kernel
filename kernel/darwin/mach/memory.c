@@ -21,7 +21,8 @@
 #include "internal.h"
 
 /* Takes over the reference on @file */
-static int create(struct file *file, u64 offset, u64 size, u32 prot, struct mach_right *result)
+static int create(struct file *file, u64 offset, u64 size, u32 prot, u32 data,
+		  struct mach_right *result)
 {
 	struct mach_port *port;
 
@@ -32,6 +33,7 @@ static int create(struct file *file, u64 offset, u64 size, u32 prot, struct mach
 		port->memory.offset = offset;
 		port->memory.size = size;
 		port->memory.prot = prot;
+		port->memory.data = data;
 		*result = mach_make_send(port);
 		mach_port_put(port);
 	}
@@ -55,11 +57,11 @@ static int share_error(long err)
 }
 
 static bool is_same(const struct mach_port *port, struct file *file, u64 offset, u64 size,
-		    u32 prot)
+		    u32 prot, u32 data)
 {
 	return file_inode(port->memory.file) == file_inode(file) &&
 	       port->memory.offset == offset && port->memory.size == size &&
-	       port->memory.prot == prot;
+	       port->memory.prot == prot && port->memory.data == data;
 }
 
 /*
@@ -156,11 +158,13 @@ int mach_memory_create(struct mach_space *space, struct mach_port *port, u64 *si
 	unsigned long start, len;
 	loff_t position = 0;
 	struct file *file;
+	u32 data = 0;
 	int ret;
 
 	if (permission & MAP_MEM_FLAGS & ~(MAP_MEM_ONLY | MAP_MEM_NAMED_CREATE |
 					   MAP_MEM_PURGABLE | MAP_MEM_NAMED_REUSE |
-					   MAP_MEM_VM_COPY | MAP_MEM_VM_SHARE))
+					   MAP_MEM_USE_DATA_ADDR | MAP_MEM_VM_COPY |
+					   MAP_MEM_VM_SHARE))
 		return KERN_INVALID_VALUE;
 	result->type = MACH_MSG_TYPE_MOVE_SEND;
 	if (mach_right_valid(parent) && parent->port->kind == MACH_PORT_MEMORY)
@@ -171,6 +175,11 @@ int mach_memory_create(struct mach_space *space, struct mach_port *port, u64 *si
 	if (!mach_page_range(permission & MAP_MEM_NAMED_CREATE ? 0 : offset, *size, &start, &len) ||
 	    !len)
 		return KERN_INVALID_ARGUMENT;
+	if (permission & MAP_MEM_USE_DATA_ADDR) {
+		if (permission & MAP_MEM_NAMED_CREATE)
+			return KERN_INVALID_ARGUMENT;
+		data = offset_in_page(offset);
+	}
 
 	if (permission & MAP_MEM_VM_COPY) {
 		/* Whoever gets it can write to the copy, even if this can't be written */
@@ -202,15 +211,16 @@ int mach_memory_create(struct mach_space *space, struct mach_port *port, u64 *si
 	}
 	if (IS_ERR(file))
 		return share_error(PTR_ERR(file));
-	*size = len;
-	if (from && permission & MAP_MEM_NAMED_REUSE && is_same(from, file, position, len, prot)) {
+	*size = len - data;
+	if (from && permission & MAP_MEM_NAMED_REUSE &&
+	    is_same(from, file, position, len, prot, data)) {
 		fput(file);
 		mach_lock();
 		*result = mach_make_send(from);
 		mach_unlock();
 		return KERN_SUCCESS;
 	}
-	return create(file, position, len, prot, result);
+	return create(file, position, len, prot, data, result);
 }
 
 /* Map a part of @file, or zeroes, in the process that @port is for */
@@ -259,6 +269,7 @@ int mach_memory_map(struct mach_space *space, struct mach_port *task, struct mac
 {
 	unsigned long start, len;
 	struct file *file;
+	u32 into = 0;
 	int ret;
 
 	if (IS_ERR_OR_NULL(memory))
@@ -275,7 +286,16 @@ int mach_memory_map(struct mach_space *space, struct mach_port *task, struct mac
 		return KERN_INVALID_ARGUMENT;
 	if ((prot | max_prot) & ~memory->memory.prot)
 		return KERN_INVALID_RIGHT;
-	if (!mach_page_range(0, size, &start, &len) || !len)
+	if (!size)
+		return KERN_INVALID_ARGUMENT;
+	/* The address asked for can be that of the data, not of its page */
+	if (flags & VM_FLAGS_RETURN_DATA_ADDR) {
+		if (check_add_overflow(offset, (u64)memory->memory.data, &offset))
+			return KERN_INVALID_ARGUMENT;
+		into = offset_in_page(offset);
+	}
+	if (check_add_overflow(size, (u64)into, &size) ||
+	    !mach_page_range(0, size, &start, &len) || !len)
 		return KERN_INVALID_ARGUMENT;
 	offset = round_down(offset, PAGE_SIZE);
 	if (offset > memory->memory.size || len > memory->memory.size - offset)
@@ -293,6 +313,8 @@ int mach_memory_map(struct mach_space *space, struct mach_port *task, struct mac
 		return mach_vm_error(PTR_ERR(file));
 	ret = map_file(space, task, address, size, mask, flags, prot, inherit, file, offset, copy);
 	fput(file);
+	if (!ret)
+		*address += into;
 	return ret;
 }
 
